@@ -7,13 +7,14 @@ Item {
     property var currentValue
     property var chosenValue
 
-    readonly property bool canProceed: typeof(chosenValue) !== "undefined"
+    readonly property bool canProceed: _selectedIndex >= 0
 
-    property var chosenNickname
+    property var _chosenNickname
+    property int _selectedIndex: -1
 
     readonly property string displayedString: {
-        if (typeof(chosenNickname) !== "undefined") {
-            'Chosen <b>' + chosenNickname + '</b> for this action'
+        if (typeof(_chosenNickname) !== "undefined") {
+            'Chosen <b>' + _chosenNickname + '</b> for this action'
         } else {
             ""
         }
@@ -24,14 +25,16 @@ Item {
         width: parent.width
         height: Math.min(contentHeight, parent.height)
         model: UI.playersModel
-
+        spacing: UI.selectableLabelListSpacing
         delegate: SelectableLabel {
             width: root.width
-            height: 32
+            height: implicitHeight
             text: nickname
+            selected: _selectedIndex === index
             onClicked: {
-                chosenValue = number
-                chosenNickname = nickname
+                chosenValue     = number
+                _chosenNickname = nickname
+                _selectedIndex  = index
             }
         }
     }

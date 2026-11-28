@@ -10,7 +10,9 @@ Item {
     property var chosenValue
     property var model
 
-    readonly property bool canProceed: typeof(chosenValue) !== "undefined" && chosenValue != currentValue
+    property var _chosenIndex: -1
+
+    readonly property bool canProceed: _chosenIndex >= 0 && typeof(chosenValue) !== "undefined" && chosenValue != currentValue
 
     readonly property string displayedString: {
         if (canProceed) {
@@ -27,14 +29,17 @@ Item {
 
         boundsBehavior: Flickable.StopAtBounds
         model: root.model
-        spacing: 8
+        spacing: UI.selectableLabelListSpacing
 
         delegate: SelectableLabel {
             width: parent.width
-            height: 28
-            horizontalAlignment: Qt.AlignHCenter
+            height: implicitHeight
+            selected: index === root._chosenIndex
             text: modelData["name"]
-            onClicked: chosenValue = modelData["value"]
+            onClicked: {
+                chosenValue       = modelData["value"]
+                root._chosenIndex = index
+            }
         }
     }
 }

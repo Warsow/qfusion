@@ -106,12 +106,10 @@ Item {
                 width: groupsPage.width
                 height: Math.min(groupsPage.height, contentHeight)
                 model: activeCallvotesModel ? activeCallvotesModel.getGroupsModel() : undefined
-                spacing: 16
-
+                spacing: UI.selectableLabelListSpacing
                 delegate: SelectableLabel {
                     text: name
                     width: groupsPage.width
-                    horizontalAlignment: Qt.AlignHCenter
                     onClicked: {
                         UI.ui.playForwardSound()
                         activeCallvotesModel.setGroupFilter(group)
@@ -140,12 +138,10 @@ Item {
                 width: votesPage.width
                 height: Math.min(votesPage.height, contentHeight)
                 model: activeCallvotesModel
-                spacing: 12
-
+                spacing: UI.selectableLabelListSpacing
                 delegate: SelectableLabel {
                     text: name
                     width: votesPage.width
-                    horizontalAlignment: Qt.AlignHCenter
                     onClicked: {
                         UI.ui.playForwardSound()
                         stackView.switchRightTo(argsSelectionComponent, {
@@ -225,10 +221,11 @@ Item {
                     // Note: We intentionally use loose comparison in this component, as we compare numbers and strings
                     valueFormatter: v => (v != 0) ? "YES" : "NO"
                     delegate: RowLayout {
-                        spacing: 16
+                        spacing: 32
                         SelectableLabel {
-                            Layout.preferredWidth: implicitWidth
-                            Layout.preferredHeight: 32
+                            Layout.preferredWidth: 72
+                            horizontalAlignment: Qt.AlignRight
+                            backgroundSideMargin: 24
                             enabled: currentValue != 1
                             selected: chosenValue == 1
                             text: "yes"
@@ -238,8 +235,9 @@ Item {
                             }
                         }
                         SelectableLabel {
-                            Layout.preferredWidth: implicitWidth
-                            Layout.preferredHeight: 32
+                            Layout.preferredWidth: 72
+                            horizontalAlignment: Qt.AlignLeft
+                            backgroundSideMargin: 24
                             enabled: currentValue != 0
                             selected: chosenValue == 0
                             text: "no"

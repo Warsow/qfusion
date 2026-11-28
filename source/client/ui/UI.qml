@@ -68,6 +68,8 @@ QtObject {
     readonly property real labelLetterSpacing: 0.75
     readonly property int labelFontWeight: Font.Normal
 
+    readonly property real selectableLabelListSpacing: 16
+
     readonly property real scoreboardFontSize: 13
     readonly property real scoreboardLetterSpacing: 0.75
 

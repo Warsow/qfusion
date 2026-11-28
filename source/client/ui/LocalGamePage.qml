@@ -131,8 +131,9 @@ Item {
                 id: gametypesListView
                 model: UI.gametypesModel
                 interactive: false
-                delegate: LocalGameListDelegate {
-                    detailed: gametypePage.detailed
+                spacing: UI.selectableLabelListSpacing
+                delegate: SelectableLabel {
+                    horizontalAlignment: gametypePage.detailed ? Qt.AlignRight : Qt.AlignHCenter
                     width: gametypePage.expectedListItemWidth
                     text: title
                     selected: index === gametypePage.selectedIndex
@@ -244,8 +245,9 @@ Item {
             listComponent: ListView {
                 interactive: false
                 model: root.gametypeMapsList
-                delegate: LocalGameListDelegate {
-                    detailed: mapPage.detailed
+                spacing: UI.selectableLabelListSpacing
+                delegate: SelectableLabel {
+                    horizontalAlignment: mapPage.detailed ? Qt.AlignRight : Qt.AlignHCenter
                     width: mapPage.expectedListItemWidth
                     text: modelData["title"]
                     selected: index === mapPage.selectedIndex

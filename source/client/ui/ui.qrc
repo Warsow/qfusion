@@ -71,7 +71,6 @@
         <file>KeyboardSettings.qml</file>
         <file>LocalGamePage.qml</file>
         <file>LocalGameDetailArrangement.qml</file>
-        <file>LocalGameListDelegate.qml</file>
         <file>MainMenuButtonRow.qml</file>
         <file>MainMenuButtonTrail.qml</file>
         <file>MainMenuDecoratedLogo.qml</file>

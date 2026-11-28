@@ -107,39 +107,19 @@ Item {
                 anchors.right: parent.horizontalCenter
                 anchors.rightMargin: innerPaneMargin
                 interactive: false
-                delegate: UIFlashLabel {
+                spacing: UI.selectableLabelListSpacing
+                delegate: SelectableLabel {
                     id: weaponLabel
                     width: innerPaneWidth
-                    height: 36
+                    height: implicitHeight
                     horizontalAlignment: Qt.AlignRight
-                    verticalAlignment: Qt.AlignVCenter
-                    flashAlignment: Qt.AlignRight
-                    font.weight: Font.Bold
-                    color: enabled ? ((mouseArea.containsMouse || weaponsPane.selectedIndex === index) ?
-                        Material.accent : Material.foreground) : "grey"
-                    opacity: enabled ? 1.0 : 0.5
+                    font.capitalization: Font.Capitalize
                     text: UI.hudCommonDataModel.getWeaponFullName(index + 1)
                     enabled: separateCheckBox.checked
-                    MouseArea {
-                        id: mouseArea
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.right: parent.right
-                        width: parent.implicitWidth
-                        height: parent.height
-                        hoverEnabled: true
-                        onClicked: {
-                            UI.ui.playSwitchSound()
-                            weaponLabel.flash()
-                            weaponsPane.selectedIndex = index
-                        }
-                        onContainsMouseChanged: {
-                            if (containsMouse) {
-                                UI.ui.playHoverSound()
-                                weaponLabel.enter()
-                            } else {
-                                weaponLabel.leave()
-                            }
-                        }
+                    selected: weaponsPane.selectedIndex === index
+                    onClicked: {
+                        UI.ui.playSwitchSound()
+                        weaponsPane.selectedIndex = index
                     }
                 }
             }

@@ -86,8 +86,7 @@ Item {
 
             Column {
                 anchors.centerIn: parent
-                spacing: 12
-
+                spacing: UI.selectableLabelListSpacing
                 SelectableLabel {
                     width: listItemWidth
                     text: "Primary"
@@ -173,7 +172,7 @@ Item {
                         width: listItemWidth
                         height: contentHeight
                         anchors.centerIn: parent
-                        spacing: 12
+                        spacing: UI.selectableLabelListSpacing
                         model: selectedHudEditorModel.existingHuds
                         delegate: SelectableLabel {
                             width: listItemWidth
@@ -347,7 +346,7 @@ Item {
                             model: selectedHudEditorModel.existingHuds
                             width: listItemWidth
                             height: contentHeight
-                            spacing: 12
+                            spacing: UI.selectableLabelListSpacing
                             delegate: SelectableLabel {
                                 enabled: allowOverwritingCheckBox.checked || index === selectedHudEditorModel.existingHuds.length
                                 width: listItemWidth
