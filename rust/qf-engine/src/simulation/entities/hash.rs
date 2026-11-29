@@ -8,8 +8,8 @@ use std::fmt::Debug;
 use bevy_ecs::prelude::*;
 
 use super::components::{
-    Classname, Enabled, Level, Links, LumpIndex, Occupants, Outbox, Placement, Registry, Think,
-    Timing, TouchKind, UseKind, Volume,
+    Classname, Enabled, Level, Links, LumpIndex, Occupants, Outbox, Placement, Registry, ScriptRng,
+    Think, Timing, TouchKind, UseKind, Volume,
 };
 use super::movers::Movers;
 
@@ -43,6 +43,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
     let mut hash = Fnv(FNV_OFFSET);
     let level = world.resource::<Level>();
     hash.text(&(level.time_ms, level.tick, level.gravity.to_bits()));
+    hash.text(&world.resource::<ScriptRng>().rng.state());
 
     for slot in &world.resource::<Registry>().by_lump {
         let Some(entity) = *slot else {

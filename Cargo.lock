@@ -2010,6 +2010,7 @@ dependencies = [
  "cpal",
  "lewton",
  "qf-engine",
+ "qf-math",
  "rtrb",
 ]
 
@@ -2022,6 +2023,7 @@ dependencies = [
  "pollster",
  "qf-audio",
  "qf-engine",
+ "qf-math",
  "serde",
  "toml",
  "wgpu",
@@ -2034,9 +2036,17 @@ version = "0.1.0"
 dependencies = [
  "bevy_ecs",
  "image",
+ "qf-math",
  "rhai",
  "texture2ddecoder",
  "zip",
+]
+
+[[package]]
+name = "qf-math"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

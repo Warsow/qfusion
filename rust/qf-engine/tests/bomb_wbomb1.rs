@@ -9,8 +9,9 @@ use qf_engine::content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::game::{BOMB_SCRIPT, GameHost, Team};
 use qf_engine::simulation::bsp_world::BspWorld;
 use qf_engine::simulation::pmove::{
-    CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveWorld, Vec3,
+    CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveWorld,
 };
+use qf_math::Vec3;
 
 const ALPHA: usize = 0;
 const BETA: usize = 1;
@@ -48,16 +49,16 @@ fn plant_position(bsp: &Bsp) -> Vec3 {
         .find(|e| e.get("classname") == Some("trigger_capture_area"))
         .unwrap();
     let model = &bsp.models[trigger.get("model").unwrap()[1..].parse::<usize>().unwrap()];
-    let center = [
+    let center = Vec3::new(
         (model.mins[0] + model.maxs[0]) / 2.0,
         (model.mins[1] + model.maxs[1]) / 2.0,
         model.maxs[2],
-    ];
+    );
     let trace = BspWorld::new(bsp).trace(
         center,
         PLAYER_STAND_MINS,
         PLAYER_STAND_MAXS,
-        [center[0], center[1], model.mins[2] - 64.0],
+        Vec3::new(center[0], center[1], model.mins[2] - 64.0),
         CONTENTS_SOLID,
     );
     assert!(!trace.start_solid, "trigger center is solid");
@@ -112,7 +113,7 @@ fn defuse_wins_for_defenders() {
     let position = plant_and_arm(&mut h, &bsp);
     // The attacker leaves; the defender walks up to the bomb and defuses.
     h.held[ALPHA] = Some(h.spawn_of(ALPHA));
-    h.held[BETA] = Some([position[0] + 24.0, position[1], position[2]]);
+    h.held[BETA] = Some(Vec3::new(position[0] + 24.0, position[1], position[2]));
     h.run_until(10_000, |h| h.bomb_state() == "defused");
     assert_eq!(h.round_won(), Some((1, "bomb_defused".into())));
     assert_eq!(h.host.player(BETA).stats.get("defuses"), Some(&1));

@@ -10,6 +10,7 @@
 //! BSP collision is validated separately in `tests/bsp.rs` and `tests/pmove_bsp.rs`.
 
 use qf_engine::simulation::pmove::*;
+use qf_math::Vec3;
 
 const FIXTURE: &str = include_str!("fixtures/pmove_traces.csv");
 const RATES: &[f32] = &[125.0, 100.0, 62.5, 60.0, 50.0, 30.0];
@@ -75,7 +76,7 @@ impl PmoveWorld for HarnessWorld {
                 continue;
             }
             trace.fraction = fraction;
-            trace.end_position = std::array::from_fn(|i| start[i] + fraction * (end[i] - start[i]));
+            trace.end_position = start.lerp(end, fraction);
             trace.plane_normal = plane.normal;
             trace.surface_flags = plane.surface_flags;
             trace.contents = CONTENTS_SOLID;
@@ -84,8 +85,8 @@ impl PmoveWorld for HarnessWorld {
         }
 
         for obstacle in &self.boxes {
-            let expanded_mins: Vec3 = std::array::from_fn(|i| obstacle.mins[i] - maxs[i]);
-            let expanded_maxs: Vec3 = std::array::from_fn(|i| obstacle.maxs[i] - mins[i]);
+            let expanded_mins = obstacle.mins - maxs;
+            let expanded_maxs = obstacle.maxs - mins;
             let start_inside =
                 (0..3).all(|i| start[i] > expanded_mins[i] && start[i] < expanded_maxs[i]);
             let end_inside = (0..3).all(|i| end[i] > expanded_mins[i] && end[i] < expanded_maxs[i]);
@@ -135,8 +136,8 @@ impl PmoveWorld for HarnessWorld {
             }
 
             trace.fraction = enter;
-            trace.end_position = std::array::from_fn(|i| start[i] + enter * (end[i] - start[i]));
-            trace.plane_normal = [0.0; 3];
+            trace.end_position = start.lerp(end, enter);
+            trace.plane_normal = Vec3::ZERO;
             trace.plane_normal[axis] = hit_normal;
             trace.surface_flags = obstacle.surface_flags;
             trace.contents = CONTENTS_SOLID;
@@ -454,8 +455,8 @@ fn rows() -> Vec<Row> {
                     up_move: int(8) as i8,
                     angles: [int(9) as i16, int(10) as i16, int(11) as i16],
                 },
-                position: [float(12), float(13), float(14)],
-                velocity: [float(15), float(16), float(17)],
+                position: Vec3::new(float(12), float(13), float(14)),
+                velocity: Vec3::new(float(15), float(16), float(17)),
                 grounded: int(18) != 0,
                 water_level: int(19) as u8,
                 ladder: int(20) != 0,
@@ -484,14 +485,14 @@ fn event_name(event: PmEvent) -> &'static str {
 fn world_for(case: &Case) -> HarnessWorld {
     let mut planes = if case.geometry == Geometry::Slope {
         vec![CollisionPlane {
-            normal: [-0.24253562, 0.0, 0.9701425],
+            normal: Vec3::new(-0.24253562, 0.0, 0.9701425),
             distance: 0.0,
             surface_flags: 0,
             entity: 1,
         }]
     } else {
         vec![CollisionPlane {
-            normal: [0.0, 0.0, 1.0],
+            normal: Vec3::Z,
             distance: 0.0,
             surface_flags: 0,
             entity: 1,
@@ -499,7 +500,7 @@ fn world_for(case: &Case) -> HarnessWorld {
     };
     if case.wall {
         planes.push(CollisionPlane {
-            normal: [-1.0, 0.0, 0.0],
+            normal: -Vec3::X,
             distance: -110.0,
             surface_flags: if case.ladder { SURF_LADDER } else { 0 },
             entity: 2,
@@ -507,34 +508,34 @@ fn world_for(case: &Case) -> HarnessWorld {
     }
     let boxes = match case.geometry {
         Geometry::Step => vec![CollisionBox {
-            mins: [48.0, -128.0, 0.0],
-            maxs: [80.0, 128.0, 12.0],
+            mins: Vec3::new(48.0, -128.0, 0.0),
+            maxs: Vec3::new(80.0, 128.0, 12.0),
             surface_flags: 0,
             entity: 3,
         }],
         Geometry::Stairs => vec![
             CollisionBox {
-                mins: [48.0, -128.0, 0.0],
-                maxs: [72.0, 128.0, 6.0],
+                mins: Vec3::new(48.0, -128.0, 0.0),
+                maxs: Vec3::new(72.0, 128.0, 6.0),
                 surface_flags: 0,
                 entity: 3,
             },
             CollisionBox {
-                mins: [72.0, -128.0, 0.0],
-                maxs: [96.0, 128.0, 12.0],
+                mins: Vec3::new(72.0, -128.0, 0.0),
+                maxs: Vec3::new(96.0, 128.0, 12.0),
                 surface_flags: 0,
                 entity: 4,
             },
             CollisionBox {
-                mins: [96.0, -128.0, 0.0],
-                maxs: [120.0, 128.0, 18.0],
+                mins: Vec3::new(96.0, -128.0, 0.0),
+                maxs: Vec3::new(120.0, 128.0, 18.0),
                 surface_flags: 0,
                 entity: 5,
             },
         ],
         Geometry::BlockedStand => vec![CollisionBox {
-            mins: [-32.0, -64.0, 40.0],
-            maxs: [48.0, 64.0, 80.0],
+            mins: Vec3::new(-32.0, -64.0, 40.0),
+            maxs: Vec3::new(48.0, 64.0, 80.0),
             surface_flags: 0,
             entity: 3,
         }],
@@ -548,8 +549,8 @@ fn world_for(case: &Case) -> HarnessWorld {
 }
 
 fn initial_state(case: &Case) -> PmoveState {
-    let mut state = PmoveState::new([case.start_x, 0.0, case.start_z]);
-    state.velocity = [case.start_velocity_x, 0.0, case.start_velocity_z];
+    let mut state = PmoveState::new(Vec3::new(case.start_x, 0.0, case.start_z));
+    state.velocity = Vec3::new(case.start_velocity_x, 0.0, case.start_velocity_z);
     state.stats.features = PMFEAT_JUMP
         | PMFEAT_DASH
         | PMFEAT_WALLJUMP

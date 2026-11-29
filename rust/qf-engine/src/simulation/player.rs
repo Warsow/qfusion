@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use qf_math::{Vec3, ViewAngles};
+
 use crate::content::bsp::entities::Entity;
 
 pub const TICK_RATE_HZ: u32 = 125;
@@ -9,9 +11,9 @@ pub const NOCLIP_SPEED: f32 = 320.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoclipPlayer {
-    pub position: [f32; 3],
+    pub position: Vec3,
     /// Pitch, yaw, and roll in degrees.
-    pub view_angles: [f32; 3],
+    pub view_angles: ViewAngles,
 }
 
 impl NoclipPlayer {
@@ -27,7 +29,7 @@ impl NoclipPlayer {
                         return None;
                     }
 
-                    let position = parse_vector(entity.get("origin")?)?;
+                    let position = Vec3::parse(entity.get("origin")?)?;
                     let view_angles = parse_angles(entity)?;
                     Some((position, view_angles))
                 })
@@ -36,37 +38,22 @@ impl NoclipPlayer {
 
         Ok(Self {
             position: spawn.0,
-            view_angles: normalize_angles(spawn.1),
+            view_angles: ViewAngles::from_array(spawn.1).normalize(),
         })
     }
 
     pub fn step(&mut self, command: PlayerCommand) -> Result<(), StepError> {
         command.validate()?;
 
-        let view_angles = normalize_angles(command.view_angles);
-        let pitch = view_angles[0].to_radians();
-        let yaw = view_angles[1].to_radians();
-        let (sin_pitch, cos_pitch) = pitch.sin_cos();
-        let (sin_yaw, cos_yaw) = yaw.sin_cos();
-
-        let forward = [cos_pitch * cos_yaw, cos_pitch * sin_yaw, sin_pitch];
-        let right = [sin_yaw, -cos_yaw, 0.0];
-        let up = [-sin_pitch * cos_yaw, -sin_pitch * sin_yaw, cos_pitch];
-        let axes = [
-            command.forward.clamp(-1.0, 1.0),
-            command.right.clamp(-1.0, 1.0),
-            command.up.clamp(-1.0, 1.0),
-        ];
-        let mut wish = [0.0; 3];
-        for axis in 0..3 {
-            wish[axis] = forward[axis] * axes[0] + right[axis] * axes[1] + up[axis] * axes[2];
-        }
-        let length = dot(wish, wish).sqrt();
+        let view_angles = command.view_angles.normalize();
+        let basis = view_angles.to_vectors();
+        let wish = basis.forward * command.forward.clamp(-1.0, 1.0)
+            + basis.right * command.right.clamp(-1.0, 1.0)
+            + basis.up * command.up.clamp(-1.0, 1.0);
+        let length = wish.length();
         if length > 0.0 {
             let distance = NOCLIP_SPEED * TICK_DURATION.as_secs_f32() / length.max(1.0);
-            for (position, direction) in self.position.iter_mut().zip(wish) {
-                *position += direction * distance;
-            }
+            self.position += wish * distance;
         }
         self.view_angles = view_angles;
         Ok(())
@@ -78,14 +65,14 @@ pub struct PlayerCommand {
     pub forward: f32,
     pub right: f32,
     pub up: f32,
-    pub view_angles: [f32; 3],
+    pub view_angles: ViewAngles,
 }
 
 impl PlayerCommand {
     fn validate(self) -> Result<(), StepError> {
         if [self.forward, self.right, self.up]
             .into_iter()
-            .chain(self.view_angles)
+            .chain(self.view_angles.to_array())
             .all(f32::is_finite)
         {
             Ok(())
@@ -169,36 +156,12 @@ impl FixedStepSimulation {
     }
 }
 
-fn parse_vector(value: &str) -> Option<[f32; 3]> {
-    let values: Vec<_> = value
-        .split_ascii_whitespace()
-        .map(str::parse::<f32>)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let vector: [f32; 3] = values.try_into().ok()?;
-    vector
-        .iter()
-        .all(|value| value.is_finite())
-        .then_some(vector)
-}
-
 fn parse_angles(entity: &Entity) -> Option<[f32; 3]> {
     if let Some(angles) = entity.get("angles") {
-        return parse_vector(angles);
+        return Vec3::parse(angles).map(Vec3::to_array);
     }
     let yaw = entity.get("angle").unwrap_or("0").parse::<f32>().ok()?;
     yaw.is_finite().then_some([0.0, yaw, 0.0])
-}
-
-fn normalize_angles(mut angles: [f32; 3]) -> [f32; 3] {
-    angles[0] = angles[0].clamp(-89.0, 89.0);
-    angles[1] = angles[1].rem_euclid(360.0);
-    angles[2] = 0.0;
-    angles
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[cfg(test)]
@@ -218,8 +181,8 @@ mod tests {
 
     fn test_player() -> NoclipPlayer {
         NoclipPlayer {
-            position: [0.0; 3],
-            view_angles: [0.0; 3],
+            position: Vec3::ZERO,
+            view_angles: ViewAngles::ZERO,
         }
     }
 
@@ -234,8 +197,8 @@ mod tests {
             ),
         ];
         let player = NoclipPlayer::spawn(&entities).unwrap();
-        assert_eq!(player.position, [10.0, 20.0, 30.0]);
-        assert_eq!(player.view_angles, [15.0, 90.0, 0.0]);
+        assert_eq!(player.position, Vec3::new(10.0, 20.0, 30.0));
+        assert_eq!(player.view_angles, ViewAngles::new(15.0, 90.0, 0.0));
     }
 
     #[test]
@@ -246,8 +209,8 @@ mod tests {
             Some(("angle", "-90")),
         )];
         let player = NoclipPlayer::spawn(&entities).unwrap();
-        assert_eq!(player.position, [-5.0, 4.0, 9.0]);
-        assert_eq!(player.view_angles, [0.0, 270.0, 0.0]);
+        assert_eq!(player.position, Vec3::new(-5.0, 4.0, 9.0));
+        assert_eq!(player.view_angles, ViewAngles::new(0.0, 270.0, 0.0));
     }
 
     #[test]
@@ -290,13 +253,13 @@ mod tests {
         player
             .step(PlayerCommand {
                 forward: 1.0,
-                view_angles: [0.0, 90.0, 0.0],
+                view_angles: ViewAngles::new(0.0, 90.0, 0.0),
                 ..Default::default()
             })
             .unwrap();
         assert!(player.position[0].abs() < 1e-5);
         assert!((player.position[1] - NOCLIP_SPEED / TICK_RATE_HZ as f32).abs() < 1e-5);
-        assert_eq!(player.view_angles, [0.0, 90.0, 0.0]);
+        assert_eq!(player.view_angles, ViewAngles::new(0.0, 90.0, 0.0));
 
         let mut diagonal = test_player();
         diagonal
@@ -306,11 +269,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(
-            (dot(diagonal.position, diagonal.position).sqrt() - NOCLIP_SPEED / TICK_RATE_HZ as f32)
-                .abs()
-                < 1e-5
-        );
+        assert!((diagonal.position.length() - NOCLIP_SPEED / TICK_RATE_HZ as f32).abs() < 1e-5);
     }
 
     #[test]
@@ -319,7 +278,7 @@ mod tests {
         let command = PlayerCommand {
             forward: 1.0,
             right: 0.25,
-            view_angles: [5.0, 30.0, 0.0],
+            view_angles: ViewAngles::new(5.0, 30.0, 0.0),
             ..Default::default()
         };
         let mut thirty_hz = FixedStepSimulation::new(player);
@@ -342,9 +301,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(thirty_hz, one_forty_four_hz);
-        assert!(
-            (dot(thirty_hz.player.position, thirty_hz.player.position).sqrt() - 320.0).abs() < 0.01
-        );
+        assert!((thirty_hz.player.position.length() - 320.0).abs() < 0.01);
     }
 
     #[test]

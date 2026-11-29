@@ -11,10 +11,9 @@
 //! compared against recorded legacy traces. Trigger touching and entity
 //! interaction are game-side concerns: they plug in through [`PmoveTouch`].
 
+use qf_math::{Angles, Basis, Vec3, angle_to_short, short_to_angle};
+
 use super::directions::dir_to_byte;
-
-pub type Vec3 = [f32; 3];
-
 pub const GRAVITY: i32 = 850;
 pub const BASE_GRAVITY: i32 = 800;
 pub const GRAVITY_COMPENSATE: f32 = GRAVITY as f32 / BASE_GRAVITY as f32;
@@ -26,14 +25,14 @@ pub const DEFAULT_JUMP_SPEED: f32 = 280.0;
 pub const DEFAULT_DASH_SPEED: f32 = 450.0;
 pub const MAX_TOUCH: usize = 32;
 
-pub const PLAYER_STAND_MINS: Vec3 = [-16.0, -16.0, -24.0];
-pub const PLAYER_STAND_MAXS: Vec3 = [16.0, 16.0, 40.0];
+pub const PLAYER_STAND_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
+pub const PLAYER_STAND_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
 pub const PLAYER_STAND_VIEWHEIGHT: i32 = 30;
-pub const PLAYER_CROUCH_MINS: Vec3 = [-16.0, -16.0, -24.0];
-pub const PLAYER_CROUCH_MAXS: Vec3 = [16.0, 16.0, 16.0];
+pub const PLAYER_CROUCH_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
+pub const PLAYER_CROUCH_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
 pub const PLAYER_CROUCH_VIEWHEIGHT: i32 = 12;
-pub const PLAYER_GIB_MINS: Vec3 = [-16.0, -16.0, 0.0];
-pub const PLAYER_GIB_MAXS: Vec3 = [16.0, 16.0, 16.0];
+pub const PLAYER_GIB_MINS: Vec3 = Vec3::new(-16.0, -16.0, 0.0);
+pub const PLAYER_GIB_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
 pub const PLAYER_GIB_VIEWHEIGHT: i32 = 8;
 
 pub use crate::content::map::flags::{
@@ -165,7 +164,7 @@ impl PmTrace {
         Self {
             fraction: 1.0,
             end_position: end,
-            plane_normal: [0.0; 3],
+            plane_normal: Vec3::ZERO,
             surface_flags: 0,
             contents: 0,
             entity: -1,
@@ -224,7 +223,7 @@ impl PmoveState {
         Self {
             pm_type: PmType::Normal,
             origin,
-            velocity: [0.0; 3],
+            velocity: Vec3::ZERO,
             flags: 0,
             pm_time: 0,
             gravity: GRAVITY,
@@ -236,7 +235,7 @@ impl PmoveState {
                 dash_speed: DEFAULT_DASH_SPEED as i32,
                 ..PmoveStats::default()
             },
-            view_angles: [0.0; 3],
+            view_angles: Vec3::ZERO,
             view_height: PLAYER_STAND_VIEWHEIGHT as f32,
             mins: PLAYER_STAND_MINS,
             maxs: PLAYER_STAND_MAXS,
@@ -280,114 +279,15 @@ pub struct PmoveResult {
     pub step: f32,
 }
 
-pub fn angle_to_short(angle: f32) -> i32 {
-    ((angle * 65536.0 / 360.0) as i32) & 65535
-}
-
-pub fn short_to_angle(value: i16) -> f32 {
-    (f64::from(value) * (360.0 / 65536.0)) as f32
-}
-
-fn dot(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn dot2(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-fn ma(v: Vec3, scale: f32, dir: Vec3) -> Vec3 {
-    [
-        v[0] + scale * dir[0],
-        v[1] + scale * dir[1],
-        v[2] + scale * dir[2],
-    ]
-}
-
-fn scale(v: Vec3, s: f32) -> Vec3 {
-    [v[0] * s, v[1] * s, v[2] * s]
-}
-
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn length(v: Vec3) -> f32 {
-    dot(v, v).sqrt()
-}
-
-fn normalize(v: &mut Vec3) -> f32 {
-    let square = dot(*v, *v);
-    let mut len = 0.0;
-    if square > 0.0 {
-        len = square.sqrt();
-        let inverse = 1.0 / len;
-        v[0] *= inverse;
-        v[1] *= inverse;
-        v[2] *= inverse;
-    }
-    len
-}
-
-fn normalize2d(v: &mut Vec3) -> f32 {
-    let square = v[0] * v[0] + v[1] * v[1];
-    if square != 0.0 {
-        let len = (f64::from(square)).sqrt() as f32;
-        let inverse = 1.0 / len;
-        v[0] *= inverse;
-        v[1] *= inverse;
-        return len;
-    }
-    0.0
-}
-
-fn lerp(a: Vec3, fraction: f32, b: Vec3) -> Vec3 {
-    std::array::from_fn(|i| a[i] + fraction * (b[i] - a[i]))
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 /// `GS_ClipVelocity`.
 fn clip_velocity(velocity: Vec3, normal: Vec3, overbounce: f32) -> Vec3 {
-    let mut backoff = dot(velocity, normal);
+    let mut backoff = velocity.dot(normal);
     if backoff <= 0.0 {
         backoff *= overbounce;
     } else {
         backoff /= overbounce;
     }
-    std::array::from_fn(|i| velocity[i] - normal[i] * backoff)
-}
-
-/// `AngleVectors`: returns forward, right and up. Positive pitch looks down.
-pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let deg2rad = std::f32::consts::PI / 180.0;
-    let (sin_yaw, cos_yaw) = (deg2rad * angles[1]).sin_cos();
-    let (sin_pitch, cos_pitch) = (deg2rad * angles[0]).sin_cos();
-    let (sin_roll, cos_roll) = if angles[2] != 0.0 {
-        (deg2rad * angles[2]).sin_cos()
-    } else {
-        (0.0, 1.0)
-    };
-    let forward = [cos_pitch * cos_yaw, cos_pitch * sin_yaw, -sin_pitch];
-    let t = sin_roll * sin_pitch;
-    let right = [
-        -t * cos_yaw + -cos_roll * -sin_yaw,
-        -t * sin_yaw + -cos_roll * cos_yaw,
-        -sin_roll * cos_pitch,
-    ];
-    let t = cos_roll * sin_pitch;
-    let up = [
-        t * cos_yaw + -sin_roll * -sin_yaw,
-        t * sin_yaw + -sin_roll * cos_yaw,
-        cos_roll * cos_pitch,
-    ];
-    (forward, right, up)
+    Vec3::from_fn(|i| velocity[i] - normal[i] * backoff)
 }
 
 fn is_walkable(normal: Vec3) -> bool {
@@ -493,7 +393,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             rules,
             ps,
             touch_hook,
-            previous_velocity: [0.0; 3],
+            previous_velocity: Vec3::ZERO,
             cmd,
             contents_mask: 0,
             events: Vec::new(),
@@ -503,16 +403,16 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             water_type: 0,
             pm_ladder: false,
             step: 0.0,
-            origin: [0.0; 3],
-            velocity: [0.0; 3],
-            forward: [0.0; 3],
-            right: [0.0; 3],
-            up: [0.0; 3],
-            flat_forward: [0.0; 3],
+            origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            forward: Vec3::ZERO,
+            right: Vec3::ZERO,
+            up: Vec3::ZERO,
+            flat_forward: Vec3::ZERO,
             frame_time: 0.0,
             ground_surface_flags: 0,
-            ground_normal: [0.0; 3],
-            previous_origin: [0.0; 3],
+            ground_normal: Vec3::ZERO,
+            previous_origin: Vec3::ZERO,
             ladder: false,
             forward_push: 0.0,
             side_push: 0.0,
@@ -549,12 +449,12 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
     }
 
     fn player_touch_wall(&self, directions: usize, max_z_normal: f32) -> Vec3 {
-        let zero = [0.0; 3];
+        let zero = Vec3::ZERO;
         let (pm_mins, pm_maxs) = (self.ps.mins, self.ps.maxs);
 
         // Cheap early-out that must over-approximate every individual check below.
-        let mut mins = [pm_mins[0] - pm_maxs[0], pm_mins[1] - pm_maxs[0], 0.0];
-        let mut maxs = [pm_maxs[0] + pm_maxs[0], pm_maxs[1] + pm_maxs[0], 0.0];
+        let mut mins = Vec3::new(pm_mins[0] - pm_maxs[0], pm_mins[1] - pm_maxs[0], 0.0);
+        let mut maxs = Vec3::new(pm_maxs[0] + pm_maxs[0], pm_maxs[1] + pm_maxs[0], 0.0);
         if self.velocity[0] > 0.0 {
             maxs[0] += self.velocity[0] * 0.015;
         } else {
@@ -613,11 +513,11 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             };
             m += pm_maxs[0];
 
-            let dir = [
+            let dir = Vec3::new(
                 self.origin[0] + dx * m + self.velocity[0] * 0.015,
                 self.origin[1] + dy * m + self.velocity[1] * 0.015,
                 self.origin[2],
-            ];
+            );
             let trace = self.trace(self.origin, zero, zero, dir);
             if trace.all_solid {
                 return zero;
@@ -649,16 +549,16 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         }
 
         if self.rules.skip_collision {
-            self.origin = ma(self.origin, remaining_time, self.velocity);
+            self.origin = self.origin.ma(remaining_time, self.velocity);
             return blocked;
         }
 
-        let mut planes = [[0.0f32; 3]; MAX_CLIP_PLANES];
+        let mut planes = [Vec3::ZERO; MAX_CLIP_PLANES];
         let mut num_planes = 0;
         let (mins, maxs) = (self.ps.mins, self.ps.maxs);
 
         for _ in 0..4 {
-            let end = ma(self.origin, remaining_time, self.velocity);
+            let end = self.origin.ma(remaining_time, self.velocity);
             let trace = self.trace(self.origin, mins, maxs, end);
             if trace.all_solid {
                 self.origin = last_valid_origin;
@@ -681,14 +581,13 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
 
             let mut repeated = false;
             for plane in &planes[..num_planes] {
-                if f64::from(dot(trace.plane_normal, *plane))
-                    > 1.0 - SLIDEMOVE_PLANEINTERACT_EPSILON
+                if f64::from(trace.plane_normal.dot(*plane)) > 1.0 - SLIDEMOVE_PLANEINTERACT_EPSILON
                 {
-                    self.velocity = [
+                    self.velocity = Vec3::new(
                         trace.plane_normal[0] + self.velocity[0],
                         trace.plane_normal[1] + self.velocity[1],
                         trace.plane_normal[2] + self.velocity[2],
-                    ];
+                    );
                     repeated = true;
                     break;
                 }
@@ -697,14 +596,14 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                 continue;
             }
             if num_planes >= MAX_CLIP_PLANES {
-                self.velocity = [0.0; 3];
+                self.velocity = Vec3::ZERO;
                 return SLIDEMOVEFLAG_TRAPPED;
             }
             planes[num_planes] = trace.plane_normal;
             num_planes += 1;
 
             let touches =
-                |v: Vec3, plane: Vec3| f64::from(dot(v, plane)) >= SLIDEMOVE_PLANEINTERACT_EPSILON;
+                |v: Vec3, plane: Vec3| f64::from(v.dot(plane)) >= SLIDEMOVE_PLANEINTERACT_EPSILON;
             for i in 0..num_planes {
                 if touches(self.velocity, planes[i]) {
                     continue;
@@ -718,15 +617,15 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                     if touches(self.velocity, planes[i]) {
                         continue;
                     }
-                    let mut dir = cross(planes[i], planes[j]);
-                    normalize(&mut dir);
-                    let value = dot(dir, self.velocity);
-                    self.velocity = scale(dir, value);
+                    let mut dir = planes[i].cross(planes[j]);
+                    dir.normalize();
+                    let value = dir.dot(self.velocity);
+                    self.velocity = dir * value;
                     for k in 0..num_planes {
                         if j == k || i == k || touches(self.velocity, planes[k]) {
                             continue;
                         }
-                        self.velocity = [0.0; 3];
+                        self.velocity = Vec3::ZERO;
                         break;
                     }
                 }
@@ -795,7 +694,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             if f64::from(trace.plane_normal[2]) >= 1.0 - SLIDEMOVE_PLANEINTERACT_EPSILON {
                 self.velocity = start_v;
             } else {
-                normalize2d(&mut self.velocity);
+                self.velocity.normalize2d();
                 self.velocity[0] *= hspeed;
                 self.velocity[1] *= hspeed;
             }
@@ -806,7 +705,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
     }
 
     fn friction(&mut self) {
-        let speed = dot(self.velocity, self.velocity);
+        let speed = self.velocity.dot(self.velocity);
         if speed < 1.0 {
             self.velocity[0] = 0.0;
             self.velocity[1] = 0.0;
@@ -844,15 +743,15 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
 
         let new_speed = speed - drop;
         if new_speed <= 0.0 {
-            self.velocity = [0.0; 3];
+            self.velocity = Vec3::ZERO;
         } else {
-            self.velocity = scale(self.velocity, new_speed / speed);
+            self.velocity *= new_speed / speed;
         }
     }
 
     fn accelerate(&mut self, wish_dir: Vec3, wish_speed: f32, accel: f32) {
-        let real_speed = length(self.velocity);
-        let current_speed = dot(self.velocity, wish_dir);
+        let real_speed = self.velocity.length();
+        let current_speed = self.velocity.dot(wish_dir);
         let add_speed = wish_speed - current_speed;
         if add_speed <= 0.0 {
             return;
@@ -870,12 +769,12 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             accel_speed *= PM_CROUCHSLIDE_CONTROL;
         }
 
-        self.velocity = ma(self.velocity, accel_speed, wish_dir);
+        self.velocity = self.velocity.ma(accel_speed, wish_dir);
 
         if crouch_slide {
-            let new_speed = length(self.velocity);
+            let new_speed = self.velocity.length();
             if new_speed > wish_speed && new_speed != 0.0 {
-                self.velocity = scale(self.velocity, wish_speed.max(real_speed) / new_speed);
+                self.velocity *= wish_speed.max(real_speed) / new_speed;
             }
         }
     }
@@ -894,7 +793,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
 
         let mut cur_vel = self.velocity;
         cur_vel[2] = 0.0;
-        let cur_speed = length(cur_vel);
+        let cur_speed = cur_vel.length();
 
         if wish_speed > cur_speed * 1.01 {
             let accel_speed =
@@ -910,9 +809,9 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             wish_speed = cur_speed.max(self.max_player_speed)
                 + BUNNY_ACCEL * f * self.max_player_speed * self.frame_time;
         }
-        let wish_vel = scale(wish_dir, wish_speed);
-        let mut accel_dir = sub(wish_vel, cur_vel);
-        let add_speed = normalize(&mut accel_dir);
+        let wish_vel = wish_dir * wish_speed;
+        let mut accel_dir = wish_vel - cur_vel;
+        let add_speed = accel_dir.normalize();
 
         let mut accel_speed = TURN_ACCEL * self.max_player_speed * self.frame_time;
         if accel_speed > add_speed {
@@ -921,14 +820,14 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
 
         if BACK_TO_SIDE_RATIO < 1.0 {
             let mut cur_dir = cur_vel;
-            normalize(&mut cur_dir);
-            let d = dot(accel_dir, cur_dir);
+            cur_dir.normalize();
+            let d = accel_dir.dot(cur_dir);
             if d < 0.0 {
-                accel_dir = ma(accel_dir, -(1.0 - BACK_TO_SIDE_RATIO) * d, cur_dir);
+                accel_dir = accel_dir.ma(-(1.0 - BACK_TO_SIDE_RATIO) * d, cur_dir);
             }
         }
 
-        self.velocity = ma(self.velocity, accel_speed, accel_dir);
+        self.velocity = self.velocity.ma(accel_speed, accel_dir);
     }
 
     fn air_control(&mut self, wish_dir: Vec3, wish_speed: f32) {
@@ -937,9 +836,9 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         }
         let z_speed = self.velocity[2];
         self.velocity[2] = 0.0;
-        let speed = normalize(&mut self.velocity);
+        let speed = self.velocity.normalize();
 
-        let d = dot(self.velocity, wish_dir);
+        let d = self.velocity.dot(wish_dir);
         let k = 32.0 * PM_AIRCONTROL * d * d * self.frame_time;
 
         if d > 0.0 {
@@ -947,7 +846,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             for i in 0..2 {
                 self.velocity[i] = self.velocity[i] * speed + wish_dir[i] * k;
             }
-            normalize(&mut self.velocity);
+            self.velocity.normalize();
         }
 
         for i in 0..2 {
@@ -975,9 +874,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
     }
 
     fn water_move(&mut self) {
-        let mut wish_vel: Vec3 = std::array::from_fn(|i| {
-            self.forward[i] * self.forward_push + self.right[i] * self.side_push
-        });
+        let mut wish_vel =
+            Vec3::from_fn(|i| self.forward[i] * self.forward_push + self.right[i] * self.side_push);
         if self.forward_push == 0.0 && self.side_push == 0.0 && self.up_push == 0.0 {
             wish_vel[2] -= 60.0;
         } else {
@@ -987,7 +885,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         self.add_currents(&mut wish_vel);
 
         let mut wish_dir = wish_vel;
-        let mut wish_speed = normalize(&mut wish_dir);
+        let mut wish_speed = wish_dir.normalize();
         if wish_speed > self.max_player_speed {
             wish_speed = self.max_player_speed;
         }
@@ -1005,15 +903,15 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         let fmove = self.forward_push;
         let smove = self.side_push;
 
-        let mut wish_vel = [
+        let mut wish_vel = Vec3::new(
             self.forward[0] * fmove + self.right[0] * smove,
             self.forward[1] * fmove + self.right[1] * smove,
             0.0,
-        ];
+        );
         self.add_currents(&mut wish_vel);
 
         let mut wish_dir = wish_vel;
-        let mut wish_speed = normalize(&mut wish_dir);
+        let mut wish_speed = wish_dir.normalize();
 
         let max_speed = if self.ps.stats.crouch_time != 0 {
             self.max_crouched_speed
@@ -1064,7 +962,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             self.step_slide_move();
         } else if self.feature(PMFEAT_AIRCONTROL) && !self.feature(PMFEAT_FWDBUNNY) {
             let wish_speed2 = wish_speed;
-            let mut accel = if dot(self.velocity, wish_dir) < 0.0
+            let mut accel = if self.velocity.dot(wish_dir) < 0.0
                 && !self.flag(PMF_WALLJUMPING)
                 && self.ps.stats.knockback <= 0
             {
@@ -1091,8 +989,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             self.step_slide_move();
         } else {
             let mut inhibit = false;
-            let accelerating = dot(self.velocity, wish_dir) > 0.0;
-            let decelerating = dot(self.velocity, wish_dir) < -0.0;
+            let accelerating = self.velocity.dot(wish_dir) > 0.0;
+            let decelerating = self.velocity.dot(wish_dir) < -0.0;
 
             if self.flag(PMF_WALLJUMPING)
                 && self.ps.stats.wall_jump_time
@@ -1166,7 +1064,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         for z in 0..3 {
             for y in 0..3 {
                 for x in 0..3 {
-                    let mut shift = [SIDE_SHIFT_SIGNS[x], SIDE_SHIFT_SIGNS[y], Z_SHIFT_SIGNS[z]];
+                    let mut shift =
+                        Vec3::new(SIDE_SHIFT_SIGNS[x], SIDE_SHIFT_SIGNS[y], Z_SHIFT_SIGNS[z]);
                     let shifts = usize::from(x > 0) + usize::from(y > 0) + usize::from(z > 0);
                     if shifts > 0 {
                         let mut s = SHIFT_DISTANCE;
@@ -1175,13 +1074,13 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                         } else if shifts == 3 {
                             s *= one_over_sqrt3;
                         }
-                        shift = scale(shift, s);
+                        shift *= s;
                     }
-                    let shifted = [
+                    let shifted = Vec3::new(
                         given[0] + shift[0],
                         given[1] + shift[1],
                         given[2] + shift[2],
-                    ];
+                    );
                     if self.good_position(shifted) {
                         return (
                             if shifts > 0 {
@@ -1215,11 +1114,11 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             self.ground_entity = -1;
         } else {
             let trace = if !self.rules.skip_collision {
-                let point = [
+                let point = Vec3::new(
                     self.origin[0],
                     self.origin[1],
                     (f64::from(self.origin[2]) - 0.25) as f32,
-                ];
+                );
                 self.trace(self.origin, self.ps.mins, self.ps.maxs, point)
             } else {
                 PmTrace::miss(self.origin)
@@ -1253,7 +1152,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         let sample2 = (self.ps.view_height - self.ps.mins[2]) as i32;
         let sample1 = sample2 / 2;
         let below = self.origin[2] + self.ps.mins[2];
-        let mut point = [self.origin[0], self.origin[1], below + 1.0];
+        let mut point = Vec3::new(self.origin[0], self.origin[1], below + 1.0);
         let contents = self.world.point_contents(point);
         if contents & MASK_WATER != 0 {
             self.water_type = contents;
@@ -1282,7 +1181,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
     fn clip_to_ground_when_leaving(&mut self) {
         if self.ground_normal[2] > 0.0
             && self.velocity[2] < 0.0
-            && dot2(self.ground_normal, self.velocity) > 0.0
+            && self.ground_normal.dot2(self.velocity) > 0.0
         {
             self.velocity = clip_velocity(self.velocity, self.ground_normal, PM_OVERBOUNCE);
         }
@@ -1362,19 +1261,19 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                 PM_DASHUPSPEED + self.velocity[2]
             };
 
-            let mut dash_dir = ma([0.0; 3], self.forward_push, self.flat_forward);
-            dash_dir = ma(dash_dir, self.side_push, self.right);
+            let mut dash_dir = Vec3::ZERO.ma(self.forward_push, self.flat_forward);
+            dash_dir = dash_dir.ma(self.side_push, self.right);
             dash_dir[2] = 0.0;
-            if length(dash_dir) < 0.01 {
+            if dash_dir.length() < 0.01 {
                 dash_dir = self.flat_forward;
             }
-            normalize(&mut dash_dir);
+            dash_dir.normalize();
 
-            let actual_velocity = normalize2d(&mut self.velocity);
+            let actual_velocity = self.velocity.normalize2d();
             dash_dir = if actual_velocity <= self.dash_player_speed {
-                scale(dash_dir, self.dash_player_speed)
+                dash_dir * self.dash_player_speed
             } else {
-                scale(dash_dir, actual_velocity)
+                dash_dir * actual_velocity
             };
 
             self.velocity = dash_dir;
@@ -1421,8 +1320,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             && self.ps.stats.wall_jump_time <= 0
             && !self.rules.skip_collision
         {
-            let point = [self.origin[0], self.origin[1], self.origin[2] - STEP_SIZE];
-            let h_speed = length([self.velocity[0], self.velocity[1], 0.0]);
+            let point = Vec3::new(self.origin[0], self.origin[1], self.origin[2] - STEP_SIZE);
+            let h_speed = Vec3::new(self.velocity[0], self.velocity[1], 0.0).length();
             let trace = self.trace(self.origin, self.ps.mins, self.ps.maxs, point);
 
             // Not within a step of the ground, unless jumping or moving fast upwards.
@@ -1432,20 +1331,20 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                 || (!is_walkable(trace.plane_normal) && !trace.start_solid)
             {
                 let normal = self.player_touch_wall(20, 0.3);
-                if length(normal) == 0.0 {
+                if normal.length() == 0.0 {
                     return;
                 }
 
                 if !self.flag(PMF_SPECIAL_HELD) && !self.flag(PMF_WALLJUMPING) {
                     let old_up_velocity = self.velocity[2];
                     self.velocity[2] = 0.0;
-                    let mut h_speed = normalize2d(&mut self.velocity);
+                    let mut h_speed = self.velocity.normalize2d();
 
                     if self.ps.stats.stun > 0 {
                         self.velocity = clip_velocity(self.velocity, normal, 1.0);
-                        self.velocity = ma(self.velocity, PM_FAILEDWJBOUNCEFACTOR, normal);
-                        normalize(&mut self.velocity);
-                        self.velocity = scale(self.velocity, h_speed);
+                        self.velocity = self.velocity.ma(PM_FAILEDWJBOUNCEFACTOR, normal);
+                        self.velocity.normalize();
+                        self.velocity *= h_speed;
                         self.velocity[2] =
                             if old_up_velocity + PM_FAILEDWJUPSPEED > PM_FAILEDWJUPSPEED {
                                 old_up_velocity
@@ -1454,13 +1353,13 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                             };
                     } else {
                         self.velocity = clip_velocity(self.velocity, normal, 1.0005);
-                        self.velocity = ma(self.velocity, PM_WJBOUNCEFACTOR, normal);
+                        self.velocity = self.velocity.ma(PM_WJBOUNCEFACTOR, normal);
                         let min_speed = (self.max_walk_speed + self.max_player_speed) * 0.5;
                         if h_speed < min_speed {
                             h_speed = min_speed;
                         }
-                        normalize(&mut self.velocity);
-                        self.velocity = scale(self.velocity, h_speed);
+                        self.velocity.normalize();
+                        self.velocity *= h_speed;
                         self.velocity[2] = if old_up_velocity > PM_WJUPSPEED {
                             old_up_velocity
                         } else {
@@ -1491,7 +1390,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         if !self.feature(PMFEAT_CROUCHSLIDING) {
             return;
         }
-        let h_speed = length([self.velocity[0], self.velocity[1], 0.0]);
+        let h_speed = self.velocity.length_xy();
         if self.up_push < 0.0 && h_speed > self.max_walk_speed {
             if self.ps.stats.crouch_slide_time > 0 || self.ground_entity != -1 {
                 return;
@@ -1512,7 +1411,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         self.ladder = false;
 
         if !self.rules.skip_collision && !self.rules.skip_ladders {
-            let spot = ma(self.origin, 1.0, self.flat_forward);
+            let spot = self.origin.ma(1.0, self.flat_forward);
             let trace = self.trace(self.origin, self.ps.mins, self.ps.maxs, spot);
             if trace.fraction < 1.0 && trace.surface_flags & SURF_LADDER != 0 {
                 self.ladder = true;
@@ -1523,7 +1422,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         if self.water_level != 2 {
             return;
         }
-        let mut spot = ma(self.origin, 30.0, self.flat_forward);
+        let mut spot = self.origin.ma(30.0, self.flat_forward);
         spot[2] += 4.0;
         if self.world.point_contents(spot) & CONTENTS_SOLID == 0 {
             return;
@@ -1533,7 +1432,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             return;
         }
 
-        self.velocity = scale(self.flat_forward, 50.0);
+        self.velocity = self.flat_forward * 50.0;
         self.velocity[2] = 350.0;
         self.ps.flags |= PMF_TIME_WATERJUMP;
         self.ps.pm_time = 255;
@@ -1546,9 +1445,9 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             max_speed *= 2.0;
         }
 
-        let speed = length(self.velocity);
+        let speed = self.velocity.length();
         if speed < 1.0 {
-            self.velocity = [0.0; 3];
+            self.velocity = Vec3::ZERO;
         } else {
             let friction = PM_FRICTION * 1.5;
             let control = if speed < PM_DECELERATE {
@@ -1561,7 +1460,7 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             if new_speed < 0.0 {
                 new_speed = 0.0;
             }
-            self.velocity = scale(self.velocity, new_speed / speed);
+            self.velocity *= new_speed / speed;
         }
 
         let (mut fmove, mut smove) = (self.forward_push, self.side_push);
@@ -1569,19 +1468,18 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             fmove *= 2.0;
             smove *= 2.0;
         }
-        normalize(&mut self.forward);
-        normalize(&mut self.right);
+        self.forward.normalize();
+        self.right.normalize();
 
-        let mut wish_vel: Vec3 =
-            std::array::from_fn(|i| self.forward[i] * fmove + self.right[i] * smove);
+        let mut wish_vel = Vec3::from_fn(|i| self.forward[i] * fmove + self.right[i] * smove);
         wish_vel[2] += self.up_push;
         let mut wish_dir = wish_vel;
-        let mut wish_speed = normalize(&mut wish_dir);
+        let mut wish_speed = wish_dir.normalize();
         if wish_speed > max_speed {
             wish_speed = max_speed;
         }
 
-        let add_speed = wish_speed - dot(self.velocity, wish_dir);
+        let add_speed = wish_speed - self.velocity.dot(wish_dir);
         if add_speed > 0.0 {
             let mut accel_speed = PM_ACCELERATE * self.frame_time * wish_speed;
             if accel_speed > add_speed {
@@ -1593,11 +1491,11 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         }
 
         if clip {
-            let end = std::array::from_fn(|i| self.origin[i] + self.frame_time * self.velocity[i]);
+            let end = Vec3::from_fn(|i| self.origin[i] + self.frame_time * self.velocity[i]);
             let trace = self.trace(self.origin, self.ps.mins, self.ps.maxs, end);
             self.origin = trace.end_position;
         } else {
-            self.origin = ma(self.origin, self.frame_time, self.velocity);
+            self.origin = self.origin.ma(self.frame_time, self.velocity);
         }
     }
 
@@ -1619,8 +1517,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
         let height = PLAYER_STAND_VIEWHEIGHT as f32
             - fraction * (PLAYER_STAND_VIEWHEIGHT - PLAYER_CROUCH_VIEWHEIGHT) as f32;
         (
-            lerp(PLAYER_STAND_MINS, fraction, PLAYER_CROUCH_MINS),
-            lerp(PLAYER_STAND_MAXS, fraction, PLAYER_CROUCH_MAXS),
+            PLAYER_STAND_MINS.lerp(PLAYER_CROUCH_MINS, fraction),
+            PLAYER_STAND_MAXS.lerp(PLAYER_CROUCH_MAXS, fraction),
             height,
         )
     }
@@ -1708,12 +1606,13 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
             self.ps.view_angles[i] = short_to_angle(temp as i16);
         }
 
-        let (forward, right, up) = angle_vectors(self.ps.view_angles);
+        let Basis { forward, right, up } =
+            Angles::from_array(self.ps.view_angles.to_array()).to_vectors();
         self.forward = forward;
         self.right = right;
         self.up = up;
-        self.flat_forward = [forward[0], forward[1], 0.0];
-        normalize(&mut self.flat_forward);
+        self.flat_forward = Vec3::new(forward[0], forward[1], 0.0);
+        self.flat_forward.normalize();
     }
 
     fn begin_move(&mut self) {
@@ -1931,7 +1830,8 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                     angles[0] -= 360.0;
                 }
                 angles[0] /= 3.0;
-                let (forward, right, up) = angle_vectors(angles);
+                let Basis { forward, right, up } =
+                    Angles::from_array(angles.to_array()).to_vectors();
                 self.forward = forward;
                 self.right = right;
                 self.up = up;
@@ -1940,12 +1840,12 @@ impl<'a, W: PmoveWorld> Mover<'a, W> {
                 self.flat_forward = if forward[2] == -1.0 {
                     up
                 } else if forward[2] == 1.0 {
-                    [-up[0], -up[1], -up[2]]
+                    -up
                 } else {
                     forward
                 };
                 self.flat_forward[2] = 0.0;
-                normalize(&mut self.flat_forward);
+                self.flat_forward.normalize();
 
                 self.move_walk();
             }

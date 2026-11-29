@@ -1,7 +1,10 @@
 # Unifying `GameHost` and `Sim` (plan)
 
-Status: **plan for decision**. Follow-up to `docs/ECS_AND_SCRIPTING.md` (Option B, migration
-steps 1-10 landed). No code accompanies this document.
+Status: **core migration implemented incrementally**. Follow-up to
+`docs/ECS_AND_SCRIPTING.md` (Option B). The remaining split is now an ordered cleanup:
+gametype player fields, physics state and script state share one ECS world, `GameHost.tick`
+runs the ECS fixed tick and Rhai rules, and `MoverWorld` is a per-tick spatial projection over
+ECS mover poses rather than owned mover truth.
 
 ## 1. Where we are
 

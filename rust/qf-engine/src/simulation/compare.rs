@@ -8,7 +8,9 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write as _};
 
-use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld, Vec3};
+use qf_math::Vec3;
+
+use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld};
 use super::recording::{Recording, TickResult};
 
 /// Content bits a point query can report in the Rust world; movement only reads these.
@@ -345,7 +347,11 @@ impl Tokens<'_> {
     }
 
     fn vec3(&mut self, what: &str) -> Result<Vec3, String> {
-        Ok([self.parse(what)?, self.parse(what)?, self.parse(what)?])
+        Ok(Vec3::new(
+            self.parse(what)?,
+            self.parse(what)?,
+            self.parse(what)?,
+        ))
     }
 }
 
@@ -506,7 +512,7 @@ pub fn classify(
                 }
                 let same_answer = rr.start_solid == lr.start_solid
                     && rr.all_solid == lr.all_solid
-                    && (rr.fraction - lr.fraction).abs() * dist(*rs, *re) <= tol.position
+                    && (rr.fraction - lr.fraction).abs() * rs.distance(*re) <= tol.position
                     && near(rr.end_position, lr.end_position, tol.position)
                     && (rr.fraction >= 1.0 && lr.fraction >= 1.0
                         || near(rr.plane_normal, lr.plane_normal, tol.normal)
@@ -580,10 +586,6 @@ pub fn classify(
             .collect::<Vec<_>>()
             .join(", "),
     }
-}
-
-fn dist(a: Vec3, b: Vec3) -> f32 {
-    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt()
 }
 
 /// Everything the report writers need.
@@ -799,8 +801,8 @@ mod tests {
 
     fn result(x: f32) -> TickResult {
         TickResult {
-            origin: [x, 0.0, 24.0],
-            velocity: [x, 0.0, 0.0],
+            origin: Vec3::new(x, 0.0, 24.0),
+            velocity: Vec3::new(x, 0.0, 0.0),
             grounded: true,
             flags: 4,
             pm_time: 0,
@@ -853,14 +855,14 @@ mod tests {
 
     fn call(fraction: f32, normal: Vec3) -> TraceCall {
         TraceCall::Box {
-            start: [0.0, 0.0, 30.0],
-            mins: [-16.0, -16.0, -24.0],
-            maxs: [16.0, 16.0, 40.0],
-            end: [0.0, 0.0, 20.0],
+            start: Vec3::new(0.0, 0.0, 30.0),
+            mins: Vec3::new(-16.0, -16.0, -24.0),
+            maxs: Vec3::new(16.0, 16.0, 40.0),
+            end: Vec3::new(0.0, 0.0, 20.0),
             mask: 3,
             result: PmTrace {
                 fraction,
-                end_position: [0.0, 0.0, 30.0 - 10.0 * fraction],
+                end_position: Vec3::new(0.0, 0.0, 30.0 - 10.0 * fraction),
                 plane_normal: normal,
                 surface_flags: 0,
                 contents: 1,
@@ -883,7 +885,7 @@ mod tests {
     #[test]
     fn classifies_collision_control_flow_and_integration() {
         let tol = Tolerances::default();
-        let up = [0.0, 0.0, 1.0];
+        let up = Vec3::Z;
         let hit = vec![call(0.5, up)];
         assert_eq!(
             classify(&hit, &hit, &some_diff(), &tol),
@@ -907,11 +909,11 @@ mod tests {
     #[test]
     fn trace_log_round_trips() {
         let log = vec![
-            (3, call(0.25, [0.0, 0.0, 1.0])),
+            (3, call(0.25, Vec3::Z)),
             (
                 3,
                 TraceCall::Point {
-                    point: [1.0, 2.0, 3.5],
+                    point: Vec3::new(1.0, 2.0, 3.5),
                     contents: 8,
                 },
             ),

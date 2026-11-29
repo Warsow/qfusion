@@ -104,7 +104,7 @@ impl<S: SoundSource> AudioSystem<S> {
         self.handle.send(Command::SetMasterVolume(volume));
     }
 
-    pub fn set_listener(&mut self, origin: [f32; 3], yaw_degrees: f32) {
+    pub fn set_listener(&mut self, origin: qf_math::Vec3, yaw_degrees: f32) {
         self.handle.send(Command::SetListener(Listener::from_yaw(
             origin,
             yaw_degrees,
@@ -246,7 +246,7 @@ impl<S: SoundSource> AudioSystem<S> {
                 attenuation,
             } if attenuation > 0.0 => (
                 Placement::World {
-                    origin,
+                    origin: origin.to_array(),
                     rolloff: attenuation,
                 },
                 if looping {
@@ -342,7 +342,7 @@ mod tests {
         sys.handle_event(&SoundEvent::Play {
             sound: SoundName::Path(name.into()),
             position: SoundPosition::World {
-                origin,
+                origin: origin.into(),
                 attenuation: ATTN_NORM,
             },
             volume: 1.0,
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn spatial_event_is_audible_panned_and_attenuated() {
         let (mut sys, mut mixer) = system(&[("sounds/a.wav", tone())]);
-        sys.set_listener([0.0; 3], 0.0);
+        sys.set_listener(qf_math::Vec3::ZERO, 0.0);
         sys.set_master_volume(1.0);
         play_world(&mut sys, "sounds/a", [0.0, -250.0, 0.0]);
         let out = render(&mut mixer, 64);

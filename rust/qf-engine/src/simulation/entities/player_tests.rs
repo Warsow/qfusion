@@ -8,9 +8,9 @@ struct Models;
 impl BrushModels for Models {
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
         match index {
-            0 => Some(([0.0; 3], [0.0; 3])),
-            1 => Some(([-32.0, -32.0, -8.0], [32.0, 32.0, 8.0])),
-            2 => Some(([200.0, -64.0, 0.0], [232.0, 64.0, 128.0])),
+            0 => Some((Vec3::ZERO, Vec3::ZERO)),
+            1 => Some((Vec3::new(-32.0, -32.0, -8.0), Vec3::new(32.0, 32.0, 8.0))),
+            2 => Some((Vec3::new(200.0, -64.0, 0.0), Vec3::new(232.0, 64.0, 128.0))),
             _ => None,
         }
     }
@@ -35,8 +35,8 @@ impl PmoveWorld for Floor {
         let fraction = from / (from - to);
         let mut hit = PmTrace::miss(end);
         hit.fraction = fraction;
-        hit.end_position = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * fraction);
-        hit.plane_normal = [0.0, 0.0, 1.0];
+        hit.end_position = start.lerp(end, fraction);
+        hit.plane_normal = Vec3::Z;
         hit.contents = CONTENTS_SOLID;
         hit
     }
@@ -83,16 +83,16 @@ fn command(tick: usize) -> WalkCommand {
         right: if tick % 90 < 20 { 0.5 } else { 0.0 },
         up: if tick % 70 == 5 { 1.0 } else { 0.0 },
         special: tick % 110 == 40,
-        view_angles: [0.0, (tick as f32 * 0.7).sin() * 25.0, 0.0],
+        view_angles: qf_math::ViewAngles::new(0.0, (tick as f32 * 0.7).sin() * 25.0, 0.0),
     }
 }
 
 fn walker() -> WalkPlayer {
     let mut player = WalkPlayer::from_noclip(&crate::simulation::player::NoclipPlayer {
-        position: [-140.0, 0.0, 0.0],
-        view_angles: [0.0; 3],
+        position: Vec3::new(-140.0, 0.0, 0.0),
+        view_angles: qf_math::ViewAngles::ZERO,
     });
-    player.state.origin = [-140.0, 0.0, 24.0];
+    player.state.origin = Vec3::new(-140.0, 0.0, 24.0);
     player
 }
 

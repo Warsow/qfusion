@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use qf_engine::content::bsp::entities::Entity;
 use qf_engine::game::{GameHost, Team, Value};
-use qf_engine::simulation::pmove::{PmTrace, PmoveWorld, Vec3};
+use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
+use qf_math::Vec3;
 
 /// Infinite floor at z = 0.
 struct Floor;
@@ -20,8 +21,8 @@ impl PmoveWorld for Floor {
         } else if to < 0.0 {
             let fraction = from / (from - to);
             trace.fraction = fraction;
-            trace.plane_normal = [0.0, 0.0, 1.0];
-            trace.end_position = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * fraction);
+            trace.plane_normal = Vec3::Z;
+            trace.end_position = start.lerp(end, fraction);
         }
         trace
     }
@@ -72,8 +73,8 @@ fn script_discovers_entities_and_spawns_players() {
     host.start_match().unwrap();
     let events = host.take_events();
     let spawn = events.iter().find(|e| e.kind == "spawn").unwrap();
-    assert_eq!(spawn.vec3("origin"), Some([10.0, 20.0, 24.0]));
-    assert_eq!(host.player(id).origin, [10.0, 20.0, 24.0]);
+    assert_eq!(spawn.vec3("origin"), Some(Vec3::new(10.0, 20.0, 24.0)));
+    assert_eq!(host.player(id).origin, Vec3::new(10.0, 20.0, 24.0));
 }
 
 #[test]
@@ -244,8 +245,8 @@ fn weapon_events_route_damage_through_the_script() {
     let events = [
         WeaponEvent::Impact {
             weapon: WeaponId::Electrobolt,
-            origin: [0.0; 3],
-            normal: [0.0, 0.0, 1.0],
+            origin: Vec3::ZERO,
+            normal: Vec3::Z,
             victim: Some(id),
         },
         WeaponEvent::Damage {

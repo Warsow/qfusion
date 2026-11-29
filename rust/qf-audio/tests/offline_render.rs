@@ -43,7 +43,7 @@ fn real_content_renders_and_pans() {
         "unexpected reports: {reports:#?}"
     );
 
-    audio.set_listener([0.0; 3], 0.0);
+    audio.set_listener(qf_math::Vec3::ZERO, 0.0);
     audio.handle_event(&SoundEvent::Play {
         sound: SoundName::Player(PlayerSound::Dash),
         position: SoundPosition::Local,
@@ -59,7 +59,7 @@ fn real_content_renders_and_pans() {
     audio.handle_event(&SoundEvent::Play {
         sound: SoundName::Path("sounds/world/tele_in".into()),
         position: SoundPosition::World {
-            origin: [0.0, -400.0, 0.0],
+            origin: qf_math::Vec3::new(0.0, -400.0, 0.0),
             attenuation: ATTN_IDLE,
         },
         volume: 1.0,
@@ -94,7 +94,7 @@ fn speaker_names_resolve_and_ambient_loop_runs() {
     for event in speakers.initial_events() {
         audio.handle_event(&event);
     }
-    audio.set_listener([100.0, 0.0, 0.0], 0.0);
+    audio.set_listener(qf_math::Vec3::new(100.0, 0.0, 0.0), 0.0);
     let mut out = vec![0.0; RATE as usize * 2];
     for _ in 0..30 {
         mixer.render(&mut out);

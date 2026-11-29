@@ -8,21 +8,16 @@ use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
 use qf_engine::simulation::player::NoclipPlayer;
 use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
 use qf_engine::simulation::walk::{ModeSimulation, MovementMode, WalkCommand};
+use qf_math::Vec3;
 
-struct Boxes(Vec<([f32; 3], [f32; 3])>);
+struct Boxes(Vec<(Vec3, Vec3)>);
 
 impl BrushModels for Boxes {
-    fn model_bounds(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
+    fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
         self.0.get(index).copied()
     }
 
-    fn box_touches_model(
-        &self,
-        index: usize,
-        origin: [f32; 3],
-        mins: [f32; 3],
-        maxs: [f32; 3],
-    ) -> bool {
+    fn box_touches_model(&self, index: usize, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
         let (lo, hi) = self.0[index];
         (0..3).all(|a| mins[a] <= hi[a] + origin[a] && maxs[a] >= lo[a] + origin[a])
     }
@@ -31,11 +26,11 @@ impl BrushModels for Boxes {
 struct EmptyWorld;
 
 impl PmoveWorld for EmptyWorld {
-    fn trace(&self, _: [f32; 3], _: [f32; 3], _: [f32; 3], end: [f32; 3], _: u32) -> PmTrace {
+    fn trace(&self, _: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
         PmTrace::miss(end)
     }
 
-    fn point_contents(&self, _: [f32; 3]) -> u32 {
+    fn point_contents(&self, _: Vec3) -> u32 {
         0
     }
 }
@@ -51,8 +46,8 @@ fn ent(properties: &[(&str, &str)]) -> Entity {
 
 fn walking_sim(position: [f32; 3], entities: MapEntities) -> ModeSimulation {
     let mut sim = ModeSimulation::new(NoclipPlayer {
-        position,
-        view_angles: [0.0; 3],
+        position: Vec3::from_array(position),
+        view_angles: qf_math::ViewAngles::ZERO,
     });
     sim.toggle_mode();
     sim.set_entities(entities);
@@ -61,15 +56,18 @@ fn walking_sim(position: [f32; 3], entities: MapEntities) -> ModeSimulation {
 
 fn state_of(sim: &ModeSimulation) -> ([f32; 3], [f32; 3]) {
     match sim.mode() {
-        MovementMode::Walk(player) => (player.state.origin, player.state.velocity),
+        MovementMode::Walk(player) => (
+            player.state.origin.to_array(),
+            player.state.velocity.to_array(),
+        ),
         MovementMode::Noclip(_) => unreachable!(),
     }
 }
 
 fn pad_scene() -> (Boxes, Vec<Entity>) {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = vec![
         ent(&[("classname", "worldspawn"), ("gravity", "800")]),
@@ -123,8 +121,8 @@ fn jump_pad_launch_is_independent_of_frame_grouping() {
 #[test]
 fn teleporter_moves_and_turns_the_walking_player() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = vec![
         ent(&[("classname", "worldspawn")]),
@@ -270,7 +268,7 @@ fn all_official_maps_with_movers_run_headlessly() {
             }
             let command = WalkCommand {
                 forward: 1.0,
-                view_angles: [0.0, (tick / 100) as f32 * 40.0, 0.0],
+                view_angles: qf_math::ViewAngles::new(0.0, (tick / 100) as f32 * 40.0, 0.0),
                 ..WalkCommand::default()
             };
             sim.advance_frame_with_entities(&world, &bsp, Duration::from_millis(8), command)
@@ -282,10 +280,7 @@ fn all_official_maps_with_movers_run_headlessly() {
             );
             for pose in sim.entities().unwrap().mover_poses() {
                 assert!(
-                    pose.origin
-                        .iter()
-                        .chain(&pose.angles)
-                        .all(|v| v.is_finite()),
+                    pose.origin.is_finite() && pose.angles.is_finite(),
                     "{map_name} tick {tick}: {pose:?}"
                 );
             }
@@ -367,7 +362,7 @@ fn real_wbomb1_entities_spawn() {
     assert_eq!(pads.len(), 2);
     for pad in pads {
         let velocity = map.push_velocity(pad).unwrap();
-        assert!(velocity.iter().all(|c| c.is_finite()));
+        assert!(velocity.is_finite());
         assert!(velocity[2] > 0.0, "pad {pad} velocity {velocity:?}");
     }
     assert!(!map.unsupported_classnames().contains_key("trigger_push"));

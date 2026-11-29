@@ -170,15 +170,15 @@ pub const DIRECTIONS: [[f32; 3]; DIRECTION_COUNT] = [
 ];
 
 /// Port of the legacy `DirToByte` best-match search.
-pub fn dir_to_byte(dir: [f32; 3]) -> u8 {
-    if dir == [0.0; 3] {
+pub fn dir_to_byte(dir: qf_math::Vec3) -> u8 {
+    if dir.is_zero() {
         return DIRECTION_COUNT as u8;
     }
-    let normalized = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] == 1.0;
+    let normalized = dir.length_squared() == 1.0;
     let mut best = 0;
     let mut best_dot = 0.0;
     for (index, candidate) in DIRECTIONS.iter().enumerate() {
-        let dot = dir[0] * candidate[0] + dir[1] * candidate[1] + dir[2] * candidate[2];
+        let dot = dir.dot(qf_math::Vec3::from_array(*candidate));
         if dot == 1.0 && normalized {
             return index as u8;
         }

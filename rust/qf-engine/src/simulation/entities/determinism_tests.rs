@@ -10,8 +10,8 @@ struct Models;
 impl BrushModels for Models {
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
         match index {
-            0 => Some(([0.0; 3], [0.0; 3])),
-            1 => Some(([0.0; 3], [64.0, 64.0, 128.0])),
+            0 => Some((Vec3::ZERO, Vec3::ZERO)),
+            1 => Some((Vec3::ZERO, Vec3::new(64.0, 64.0, 128.0))),
             _ => None,
         }
     }

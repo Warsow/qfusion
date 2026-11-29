@@ -8,20 +8,17 @@
 //! behave exactly as through [`PlayerTouch`](super::PlayerTouch).
 
 use bevy_ecs::prelude::*;
+use qf_math::Vec3;
 
 use crate::game::Inventory;
 use crate::simulation::player::{PlayerCommand, StepError};
 use crate::simulation::pmove::{PmoveState, PmoveTouch, PredictedEvent, TouchContext};
 use crate::simulation::walk::{TickOutcome, WalkCommand, WalkPlayer};
 
-use super::components::{Player, PlayerPresence};
+use super::components::{Player, PlayerPresence, Slot};
 use super::movers::{self, MoverWorld};
 use super::schedule::{Borrowed, take_predicted};
 use super::{BrushModels, logic};
-
-/// Player slot; systems visit players in ascending slot order.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Slot(pub u8);
 
 /// The usercmd applied by the next tick.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
@@ -151,7 +148,7 @@ pub(super) fn movement(world: &mut World) {
                 match step {
                     Ok(()) => {
                         walker.state.origin = flier.position;
-                        walker.state.velocity = [0.0; 3];
+                        walker.state.velocity = Vec3::ZERO;
                         walker.view_angles = flier.view_angles;
                         walker.ground_entity = None;
                         walker.touched.clear();

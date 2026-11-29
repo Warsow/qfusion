@@ -4,9 +4,10 @@ use qf_engine::content::bsp::entities::Entity;
 use qf_engine::game::{PlayerInput, WeaponEvent, WeaponId};
 use qf_engine::simulation::entities::{BrushModels, MapEntities};
 use qf_engine::simulation::player::NoclipPlayer;
-use qf_engine::simulation::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld, Vec3};
+use qf_engine::simulation::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 use qf_engine::simulation::sim::{Sim, SimEvent};
 use qf_engine::simulation::walk::{WalkCommand, WalkPlayer};
+use qf_math::Vec3;
 
 struct Models;
 
@@ -32,8 +33,8 @@ impl PmoveWorld for Floor {
         let fraction = from / (from - to);
         let mut hit = PmTrace::miss(end);
         hit.fraction = fraction;
-        hit.end_position = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * fraction);
-        hit.plane_normal = [0.0, 0.0, 1.0];
+        hit.end_position = start.lerp(end, fraction);
+        hit.plane_normal = Vec3::Z;
         hit.contents = CONTENTS_SOLID;
         hit
     }
@@ -52,14 +53,18 @@ fn sim(weapon: WeaponId, pitch_up: f32) -> Sim {
     let mut sim = Sim::new(MapEntities::spawn(&lump, &Models), 5);
     for (slot, x) in [(0, 0.0), (1, 300.0)] {
         let noclip = NoclipPlayer {
-            position: [x, 0.0, 24.0],
-            view_angles: [0.0; 3],
+            position: Vec3::new(x, 0.0, 24.0),
+            view_angles: qf_math::ViewAngles::ZERO,
         };
         sim.add_player(slot, WalkPlayer::from_noclip(&noclip));
         sim.push_input(
             slot,
             WalkCommand {
-                view_angles: [if slot == 0 { pitch_up } else { 0.0 }, 0.0, 0.0],
+                view_angles: qf_math::ViewAngles::new(
+                    if slot == 0 { pitch_up } else { 0.0 },
+                    0.0,
+                    0.0,
+                ),
                 ..WalkCommand::default()
             },
         );

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use qf_engine::game::{GameEvent, GameHost, Value};
-use qf_engine::simulation::pmove::Vec3;
+use qf_math::Vec3;
 
 /// Drives a `GameHost` at the fixed tick with scripted player positions.
 pub struct Harness {
@@ -23,7 +23,7 @@ impl Harness {
         for (id, position) in self.held.clone().into_iter().enumerate() {
             if let Some(position) = position {
                 self.host
-                    .set_player_motion(id, position, [0.0; 3], 0.0, 0.0);
+                    .set_player_motion(id, position, Vec3::ZERO, 0.0, 0.0);
             }
         }
         self.host.tick().unwrap();

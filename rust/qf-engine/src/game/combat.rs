@@ -1,13 +1,64 @@
 use std::collections::BTreeMap;
 
+use qf_math::{Angles, Vec3};
+
 use super::inventory::Inventory;
-use crate::simulation::pmove::Vec3;
 
 /// Armor absorbs this fraction of incoming damage and degrades by the same amount
 /// (`ARMOR_PROTECTION`/`ARMOR_DEGRADATION` in gs_public.h).
 pub const ARMOR_FRACTION: f32 = 0.66;
 pub const START_HEALTH: f32 = 100.0;
 pub const START_ARMOR: f32 = 100.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageCause {
+    Weapon,
+    Blast,
+    Trigger,
+    Crush,
+    Telefrag,
+    World,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DamageRequest {
+    pub victim: usize,
+    pub attacker: Option<usize>,
+    pub amount: f32,
+    pub cause: DamageCause,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DamageOutcome {
+    pub health: f32,
+    pub armor: f32,
+    pub alive: bool,
+    pub died: bool,
+}
+
+/// Pure armor/health damage math. ECS owns the values; this function never
+/// mutates ECS or calls a rules script.
+pub fn apply_damage_amount(alive: bool, health: f32, armor: f32, damage: f32) -> DamageOutcome {
+    if !alive || damage <= 0.0 {
+        return DamageOutcome {
+            health,
+            armor,
+            alive,
+            died: false,
+        };
+    }
+    let max_save = damage.min(armor / ARMOR_FRACTION);
+    let save = max_save * ARMOR_FRACTION;
+    let armor = (armor - save).max(0.0);
+    let health = (health - (damage - save)).max(0.0);
+    let died = health <= 0.0;
+    DamageOutcome {
+        health,
+        armor,
+        alive: !died,
+        died,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Team {
@@ -64,8 +115,8 @@ impl Player {
             alive: false,
             health: 0.0,
             armor: 0.0,
-            origin: [0.0; 3],
-            velocity: [0.0; 3],
+            origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
             inventory: Inventory::default(),
@@ -79,29 +130,16 @@ impl Player {
     }
 
     pub fn forward(&self) -> Vec3 {
-        let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-        [
-            pitch.cos() * yaw.cos(),
-            pitch.cos() * yaw.sin(),
-            -pitch.sin(),
-        ]
+        Angles::new(self.pitch, self.yaw, 0.0).to_vectors().forward
     }
 
     /// Applies damage through armor and returns `true` if the player died.
     pub fn take_damage(&mut self, damage: f32) -> bool {
-        if !self.alive || damage <= 0.0 {
-            return false;
-        }
-        let max_save = damage.min(self.armor / ARMOR_FRACTION);
-        let save = max_save * ARMOR_FRACTION;
-        self.armor = (self.armor - save).max(0.0);
-        self.health -= damage - save;
-        if self.health <= 0.0 {
-            self.health = 0.0;
-            self.alive = false;
-            return true;
-        }
-        false
+        let outcome = apply_damage_amount(self.alive, self.health, self.armor, damage);
+        self.health = outcome.health;
+        self.armor = outcome.armor;
+        self.alive = outcome.alive;
+        outcome.died
     }
 }
 

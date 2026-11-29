@@ -13,7 +13,6 @@ mod item_models;
 mod keybinds;
 mod loadout;
 mod local_sim;
-mod math;
 mod menu;
 mod model_render;
 mod pickup_view;
@@ -196,7 +195,7 @@ impl App {
             mouse_delta: [0.0; 2],
             last_frame: None,
             fullscreen: false,
-            fov: math::DEFAULT_FOV_X,
+            fov: render::DEFAULT_FOV_X,
         };
         app.start_audio();
         if let Some(path) = record_path {
@@ -208,7 +207,11 @@ impl App {
     /// Starts recording walking ticks. Recording only copies each tick's command and result,
     /// so it cannot change the simulation.
     fn start_recording(&mut self, path: Option<PathBuf>) {
-        let Some(walk) = self.simulation.walk() else {
+        let Some(walk) = (if let Some(bomb) = &self.bomb {
+            bomb.walk()
+        } else {
+            self.simulation.walk()
+        }) else {
             self.hud_record.show_message("REC NEED WALK");
             eprintln!("recording needs walk mode");
             return;
@@ -224,7 +227,9 @@ impl App {
             &initial,
         ));
         self.record_path = Some(path.unwrap_or_else(default_recording_path));
-        self.simulation.set_tick_logging(true);
+        if self.bomb.is_none() {
+            self.simulation.set_tick_logging(true);
+        }
         self.hud_record.set_recording(0);
         println!("recording started");
     }
@@ -234,11 +239,17 @@ impl App {
         let Some(recorder) = &mut self.recorder else {
             return;
         };
-        for entry in self.simulation.take_tick_log() {
-            recorder.push(&entry);
+        if self.bomb.is_none() {
+            for entry in self.simulation.take_tick_log() {
+                recorder.push(&entry);
+            }
         }
         let ticks = recorder.tick_count();
-        if self.simulation.is_walking() {
+        let is_walking = self
+            .bomb
+            .as_ref()
+            .map_or_else(|| self.simulation.is_walking(), |bomb| bomb.is_walking());
+        if is_walking {
             self.hud_record.set_recording(ticks);
         } else {
             self.stop_recording();
@@ -246,7 +257,9 @@ impl App {
     }
 
     fn stop_recording(&mut self) {
-        self.simulation.set_tick_logging(false);
+        if self.bomb.is_none() {
+            self.simulation.set_tick_logging(false);
+        }
         let (Some(recorder), Some(path)) = (self.recorder.take(), self.record_path.take()) else {
             return;
         };
@@ -409,7 +422,7 @@ impl App {
             }
             menu::UiAction::SetTeam(choice) => {
                 if let Some(bomb) = &mut self.bomb {
-                    bomb.set_team(choice, &mut self.simulation);
+                    bomb.set_team(choice);
                 }
                 self.menu.close();
                 self.set_mouse_grab(true);
@@ -475,7 +488,12 @@ impl ApplicationHandler for App {
             return;
         };
         let mut submodels: Vec<(usize, WorldMesh)> = Vec::new();
-        for pose in self.simulation.movers() {
+        let mover_poses = if let Some(bomb) = &self.bomb {
+            bomb.movers()
+        } else {
+            self.simulation.movers()
+        };
+        for pose in mover_poses {
             if submodels.iter().all(|(m, _)| *m != pose.model) {
                 match self.bsp.model_mesh(pose.model) {
                     Ok(mesh) => submodels.push((pose.model, mesh)),
@@ -748,7 +766,11 @@ impl ApplicationHandler for App {
                 view_angles[1] -= dx as f32 * degrees;
                 view_angles[0] =
                     (view_angles[0] - dy as f32 * degrees).clamp(-MAX_PITCH, MAX_PITCH);
-                let up = if self.simulation.is_walking() {
+                let is_walking = self
+                    .bomb
+                    .as_ref()
+                    .map_or_else(|| self.simulation.is_walking(), |bomb| bomb.is_walking());
+                let up = if is_walking {
                     self.key_axis(KeyCode::Space, KeyCode::KeyC)
                 } else {
                     self.key_axis(KeyCode::KeyR, KeyCode::KeyF)
@@ -769,40 +791,48 @@ impl ApplicationHandler for App {
                     special: in_game
                         && (self.right_mouse_down
                             || self.pressed_keys.contains(&KeyCode::ShiftLeft)),
-                    view_angles,
+                    view_angles: qf_math::ViewAngles::from_array(view_angles),
                 };
                 self.view_angles = view_angles;
                 let world = BspWorld::new(&self.bsp);
                 let can_shoot = self.bomb.as_ref().is_none_or(|bomb| bomb.can_shoot());
-                self.simulation.set_alive(can_shoot);
-                if let Some(bomb) = &mut self.bomb {
-                    bomb.apply_movement_lock(&mut self.simulation);
-                }
-                let frame = match self.simulation.advance(
-                    &world,
-                    &*self.bsp,
-                    elapsed,
-                    command,
-                    &mut self.weapon_input,
-                ) {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        eprintln!("player simulation failed: {error}");
-                        event_loop.exit();
-                        return;
-                    }
-                };
-                let mut respawned = false;
-                if let Some(bomb) = &mut self.bomb {
-                    bomb.apply_weapon_events(&frame.weapons);
-                    match bomb.advance(frame.ticks, &mut self.simulation) {
-                        Ok(spawned) => respawned = spawned,
+                let (frame, respawned) = if let Some(bomb) = &mut self.bomb {
+                    bomb.set_alive(can_shoot);
+                    bomb.apply_movement_lock();
+                    match bomb.advance_frame(elapsed, command, &mut self.weapon_input) {
+                        Ok((frame, respawned)) => (
+                            local_sim::FrameEvents {
+                                ticks: frame.ticks,
+                                triggers: frame.triggers,
+                                weapons: frame.weapons,
+                                movement: frame.movement,
+                            },
+                            respawned,
+                        ),
                         Err(error) => {
                             eprintln!("{error}");
                             event_loop.exit();
                             return;
                         }
                     }
+                } else {
+                    self.simulation.set_alive(can_shoot);
+                    match self.simulation.advance(
+                        &world,
+                        &*self.bsp,
+                        elapsed,
+                        command,
+                        &mut self.weapon_input,
+                    ) {
+                        Ok(frame) => (frame, false),
+                        Err(error) => {
+                            eprintln!("player simulation failed: {error}");
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                };
+                if let Some(bomb) = &mut self.bomb {
                     let explosions = std::mem::take(&mut bomb.explosions);
                     if let Some(audio) = &mut self.audio {
                         audio.play_explosions(&explosions);
@@ -813,14 +843,22 @@ impl ApplicationHandler for App {
                 let teleported = trigger_events
                     .iter()
                     .any(|event| matches!(event, TriggerEvent::Teleport { .. }));
-                let (eye, sim_angles) = self.simulation.view();
+                let (eye, sim_angles) = if let Some(bomb) = &self.bomb {
+                    bomb.view()
+                } else {
+                    self.simulation.view()
+                };
                 self.view_angles =
                     view_after_frame(self.view_angles, sim_angles, teleported || respawned);
                 for event in &trigger_events {
                     println!("trigger: {event:?}");
                 }
                 if let Some(audio) = &mut self.audio {
-                    let mover_poses = self.simulation.movers();
+                    let mover_poses = if let Some(bomb) = &self.bomb {
+                        bomb.movers()
+                    } else {
+                        self.simulation.movers()
+                    };
                     audio.update(
                         eye,
                         self.view_angles[1],
@@ -831,11 +869,19 @@ impl ApplicationHandler for App {
                     );
                 }
                 let pickup_changes = self.pickups.update(eye, elapsed);
-                self.weapon_hud.snapshot = self
-                    .simulation
-                    .inventory()
-                    .map(weapon_hud::WeaponSnapshot::from_inventory);
-                let projectiles = self.simulation.projectiles();
+                self.weapon_hud.snapshot = if let Some(bomb) = &self.bomb {
+                    bomb.inventory()
+                        .map(|inventory| weapon_hud::WeaponSnapshot::from_inventory(&inventory))
+                } else {
+                    self.simulation
+                        .inventory()
+                        .map(weapon_hud::WeaponSnapshot::from_inventory)
+                };
+                let projectiles = if let Some(bomb) = &self.bomb {
+                    bomb.projectiles()
+                } else {
+                    self.simulation.projectiles()
+                };
                 if let Some(r) = &mut self.renderer {
                     for (entity, visible) in pickup_changes {
                         r.set_entity_visible(entity, visible);
@@ -851,7 +897,11 @@ impl ApplicationHandler for App {
                         scale,
                     };
                     self.hud_ups.update(&hud::HudState {
-                        velocity: self.simulation.velocity(),
+                        velocity: if let Some(bomb) = &self.bomb {
+                            bomb.velocity()
+                        } else {
+                            self.simulation.velocity()
+                        },
                         frame_seconds: elapsed.as_secs_f32(),
                     });
                     self.hud_canvas.clear();
@@ -865,11 +915,11 @@ impl ApplicationHandler for App {
                         [width, height],
                     );
                     self.hud_record.update(&hud::HudState {
-                        velocity: [0.0; 3],
+                        velocity: qf_math::Vec3::ZERO,
                         frame_seconds: elapsed.as_secs_f32(),
                     });
                     self.hud_fps.update(&hud::HudState {
-                        velocity: [0.0; 3],
+                        velocity: qf_math::Vec3::ZERO,
                         frame_seconds: elapsed.as_secs_f32(),
                     });
                     self.hud_ups.draw(&screen, &mut self.hud_canvas);
@@ -887,7 +937,11 @@ impl ApplicationHandler for App {
                     if let Some(editor) = &self.hud_editor {
                         editor.draw(&screen, &mut self.hud_canvas);
                     }
-                    let movers = self.simulation.movers();
+                    let movers = if let Some(bomb) = &self.bomb {
+                        bomb.movers()
+                    } else {
+                        self.simulation.movers()
+                    };
                     r.render(eye, self.view_angles, &movers, &self.hud_canvas);
                 }
                 if let Some(w) = &self.window {
@@ -986,7 +1040,7 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
     let mut freeplay = false;
     let mut screenshot: Option<Screenshot> = None;
     let mut fullscreen = false;
-    let mut fov = math::DEFAULT_FOV_X;
+    let mut fov = render::DEFAULT_FOV_X;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fullscreen" => fullscreen = true,
@@ -1120,8 +1174,8 @@ fn take_screenshot(options: &Options, shot: &Screenshot) -> Result<(), Box<dyn s
         &content,
         &options.bsp,
         &options.mesh,
-        shot.eye.unwrap_or(eye),
-        shot.angles.unwrap_or(angles),
+        shot.eye.unwrap_or(eye.to_array()),
+        shot.angles.unwrap_or(angles.to_array()),
         shot.size,
         options.fov,
     )

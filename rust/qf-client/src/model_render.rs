@@ -11,8 +11,9 @@ use qf_engine::content::image::{Rgba8Image, load_mip_chain};
 use qf_engine::content::md3::{self, Md3Surface};
 use qf_engine::content::shader::{Blend, MapSource, Shader};
 
+use qf_math::{Mat4, Vec3, Vec4};
+
 use crate::item_models::model_for_classname;
-use crate::math::Mat4;
 use crate::world::{Content, DEPTH_FORMAT, blend_factor, upload_texture};
 
 const SPIN_DEG_PER_SEC: f32 = 90.0;
@@ -27,7 +28,7 @@ pub struct Prop {
     pub model: String,
     /// Position of the entity in the map's entity lump (usize::MAX when not from a lump).
     pub entity: usize,
-    pub origin: [f32; 3],
+    pub origin: Vec3,
     pub yaw_degrees: f32,
     /// Items spin and bob; flags and indicators stand still.
     pub animated: bool,
@@ -43,7 +44,7 @@ impl Prop {
         Some(Self {
             model,
             entity: usize::MAX,
-            origin,
+            origin: Vec3::from_array(origin),
             yaw_degrees,
             animated,
             light: GridLight::default(),
@@ -56,31 +57,21 @@ pub fn props_from_entities(lump: &[Entity], grid: &LightGrid) -> Vec<Prop> {
     lump.iter()
         .enumerate()
         .filter_map(|(entity, e)| {
-            let origin = parse_floats::<3>(e.get("origin")?)?;
+            let origin = Vec3::parse(e.get("origin")?)?;
             let yaw = e
                 .get("angle")
                 .and_then(|a| a.trim().parse::<f32>().ok())
                 .unwrap_or(0.0);
-            let mut prop = Prop::for_classname(e.get("classname")?, origin, yaw)?;
+            let mut prop = Prop::for_classname(e.get("classname")?, origin.to_array(), yaw)?;
             prop.entity = entity;
-            prop.light = grid.sample([origin[0], origin[1], origin[2] + LIGHT_SAMPLE_HEIGHT]);
+            prop.light = grid.sample(origin + Vec3::Z * LIGHT_SAMPLE_HEIGHT);
             Some(prop)
         })
         .collect()
 }
 
-fn point4(v: [f32; 3]) -> [f32; 4] {
-    [v[0], v[1], v[2], 0.0]
-}
-
-fn parse_floats<const N: usize>(text: &str) -> Option<[f32; N]> {
-    let v: Vec<f32> = text
-        .split_ascii_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let a: [f32; N] = v.try_into().ok()?;
-    a.iter().all(|c| c.is_finite()).then_some(a)
+fn point4(v: Vec3) -> Vec4 {
+    Vec4::from_vec3(v, 0.0)
 }
 
 #[repr(C)]
@@ -103,9 +94,9 @@ struct ViewUniform {
 struct InstanceUniform {
     model: Mat4,
     tint: [f32; 4],
-    light_dir: [f32; 4],
-    ambient: [f32; 4],
-    diffuse: [f32; 4],
+    light_dir: Vec4,
+    ambient: Vec4,
+    diffuse: Vec4,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -396,14 +387,7 @@ fn prop_matrix(prop: &Prop, time: f32) -> Mat4 {
     } else {
         (prop.yaw_degrees, 0.0)
     };
-    let (s, c) = yaw.to_radians().sin_cos();
-    let [x, y, z] = prop.origin;
-    [
-        [c, s, 0.0, 0.0],
-        [-s, c, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [x, y, z + bob, 1.0],
-    ]
+    Mat4::from_translation_rotation_z(prop.origin + Vec3::Z * bob, yaw.to_radians())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,8 +438,8 @@ fn build_surface(
         .zip(surface.frame_normals(0))
         .zip(&surface.uvs)
         .map(|((&position, &normal), &uv)| ModelVertex {
-            position,
-            normal,
+            position: position.to_array(),
+            normal: normal.to_array(),
             uv,
         })
         .collect();

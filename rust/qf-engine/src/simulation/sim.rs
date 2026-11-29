@@ -7,9 +7,12 @@
 //! many ticks to run, as [`ModeSimulation`](super::walk::ModeSimulation) does with its
 //! accumulator. It is GPU- and window-free.
 
+use qf_math::Vec3;
+use qf_math::ViewAngles;
+
 use super::entities::{BrushModels, MapEntities, MoverPose, TriggerEvent};
 use super::player::{StepError, TICK_DURATION};
-use super::pmove::{PmoveWorld, PredictedEvent, Vec3};
+use super::pmove::{PmoveWorld, PredictedEvent};
 use super::walk::{WalkCommand, WalkPlayer};
 use crate::game::{PlayerInput, Projectile, WeaponEvent, WeaponId};
 
@@ -47,7 +50,7 @@ impl From<(u8, PredictedEvent)> for SimEvent {
 pub struct PlayerView {
     pub slot: u8,
     pub eye: Vec3,
-    pub view_angles: Vec3,
+    pub view_angles: ViewAngles,
     pub origin: Vec3,
     pub velocity: Vec3,
     pub ground_entity: Option<i32>,
@@ -72,7 +75,7 @@ pub enum LogOp {
     Add {
         slot: u8,
         origin: Vec3,
-        view_angles: Vec3,
+        view_angles: ViewAngles,
     },
     Remove(u8),
     Input(u8, WalkCommand),
@@ -207,7 +210,9 @@ impl Sim {
         models: &dyn BrushModels,
     ) -> Result<(), StepError> {
         let time_ms = (self.map.tick() as i64 + 1) * TICK_DURATION.as_millis() as i64;
+        self.map.sync_gametype_to_physics();
         let result = self.map.tick_players(collision, models, time_ms);
+        self.map.sync_physics_to_gametype();
         self.events.extend(
             self.map
                 .take_player_events()

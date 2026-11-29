@@ -1,0 +1,11 @@
+[package]
+name = "qf-math"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+bytemuck = ["dep:bytemuck"]
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }

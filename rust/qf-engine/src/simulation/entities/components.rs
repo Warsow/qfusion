@@ -4,11 +4,17 @@
 //! interface in `mod.rs`.
 
 use bevy_ecs::prelude::*;
+use qf_math::Vec3;
 
 use super::{Destination, Occupant, TriggerEvent};
-use crate::game::vec::Rng;
+use crate::game::Rng;
 use crate::simulation::player::TICK_DURATION;
-use crate::simulation::pmove::{PmoveState, PredictedEvent, TouchContext, Vec3};
+use crate::simulation::pmove::{PmoveState, PredictedEvent, TouchContext};
+
+/// Stable engine-facing player slot. Shared by physics and gametype entities,
+/// so there is no separate roster entity per player.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Slot(pub u8);
 
 /// Position of the entity in the map's entity lump (the legacy edict number
 /// for map entities).
@@ -161,6 +167,21 @@ pub(super) struct SimRng {
 impl SimRng {
     pub fn stream(&self, tick: u64, purpose: u32) -> Rng {
         Rng::substream(self.seed, tick, purpose)
+    }
+}
+
+/// Statefully advancing RNG used by Rhai gametype rules. It lives in the ECS
+/// world, has no wall-clock dependency, and is hashed for replay checkpoints.
+#[derive(Resource)]
+pub(super) struct ScriptRng {
+    pub rng: Rng,
+}
+
+impl ScriptRng {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rng: Rng::new(seed),
+        }
     }
 }
 

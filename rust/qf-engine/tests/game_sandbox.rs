@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use qf_engine::game::{GameHost, Team, Value};
-use qf_engine::simulation::pmove::{PmTrace, PmoveWorld, Vec3};
+use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
+use qf_math::Vec3;
 
 struct Empty;
 
@@ -116,9 +117,9 @@ fn radius_damage_picks_living_players_in_range_with_falloff() {
     for _ in 0..3 {
         host.add_player(Team::Alpha).unwrap();
     }
-    host.set_player_motion(0, [0.0, 0.0, -8.0], [0.0; 3], 0.0, 0.0);
-    host.set_player_motion(1, [0.0, 0.0, 42.0], [0.0; 3], 0.0, 0.0);
-    host.set_player_motion(2, [500.0, 0.0, 0.0], [0.0; 3], 0.0, 0.0);
+    host.set_player_motion(0, Vec3::new(0.0, 0.0, -8.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(0.0, 0.0, 42.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(2, Vec3::new(500.0, 0.0, 0.0), Vec3::ZERO, 0.0, 0.0);
     host.tick().unwrap();
     let events = host.take_events();
     let hits: Vec<_> = events.iter().filter(|e| e.kind == "hit").collect();

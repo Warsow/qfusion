@@ -63,8 +63,8 @@ fn step(
 fn jump_pad_velocity_matches_legacy_formula() {
     // Pad centre (0,0,0), target 300 units east and 128 up, gravity 800.
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-32.0, -32.0, -8.0], [32.0, 32.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-32.0, -32.0, -8.0), Vec3::new(32.0, 32.0, 8.0)),
     ]);
     let entities = [
         ent(&[("classname", "worldspawn"), ("gravity", "800")]),
@@ -91,7 +91,10 @@ fn jump_pad_velocity_matches_legacy_formula() {
 
 #[test]
 fn jump_pad_without_target_uses_angle_and_speed() {
-    let boxes = Boxes(vec![([0.0; 3], [0.0; 3]), ([-8.0; 3], [8.0; 3])]);
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::splat(-8.0), Vec3::splat(8.0)),
+    ]);
     let entities = [
         ent(&[
             ("classname", "trigger_push"),
@@ -106,14 +109,17 @@ fn jump_pad_without_target_uses_angle_and_speed() {
         ]),
     ];
     let map = MapEntities::spawn(&entities, &boxes);
-    assert_eq!(map.push_velocity(0), Some([0.0, 0.0, 10_000.0]));
+    assert_eq!(map.push_velocity(0), Some(Vec3::new(0.0, 0.0, 10_000.0)));
     let side = map.push_velocity(1).unwrap();
     assert!(side[0].abs() < 1e-3 && (side[1] - 500.0).abs() < 1e-3);
 }
 
 #[test]
 fn jump_pad_not_below_target_is_removed_with_warning() {
-    let boxes = Boxes(vec![([0.0; 3], [0.0; 3]), ([-8.0; 3], [8.0; 3])]);
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::splat(-8.0), Vec3::splat(8.0)),
+    ]);
     let entities = [
         ent(&[
             ("classname", "trigger_push"),
@@ -134,8 +140,8 @@ fn jump_pad_not_below_target_is_removed_with_warning() {
 #[test]
 fn player_on_jump_pad_is_launched_deterministically() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [
         ent(&[("classname", "worldspawn"), ("gravity", "800")]),
@@ -155,7 +161,7 @@ fn player_on_jump_pad_is_launched_deterministically() {
         .unwrap();
     let run = || {
         let mut map = MapEntities::spawn(&entities, &boxes);
-        let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+        let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
         state.flags |= PMF_ON_GROUND;
         let events = step(&mut map, &boxes, &mut state, 8);
         (state, events, map.drain_events())
@@ -178,8 +184,8 @@ fn player_on_jump_pad_is_launched_deterministically() {
 #[test]
 fn jump_pad_rearms_after_wait_and_ignores_spectators() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [ent(&[
         ("classname", "trigger_push"),
@@ -187,31 +193,31 @@ fn jump_pad_rearms_after_wait_and_ignores_spectators() {
         ("angle", "-1"),
     ])];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert_eq!(map.drain_events().len(), 1);
     // Within the 100 ms default wait: no second push.
     for tick in 2..=13 {
-        state = PmoveState::new([0.0, 0.0, 24.0]);
+        state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
         step(&mut map, &boxes, &mut state, tick * 8);
     }
     assert!(map.drain_events().is_empty());
-    state = PmoveState::new([0.0, 0.0, 24.0]);
+    state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 14 * 8);
     assert_eq!(map.drain_events().len(), 1);
 
-    let mut spectator = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut spectator = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     spectator.pm_type = PmType::Spectator;
     step(&mut map, &boxes, &mut spectator, 40 * 8);
     assert!(map.drain_events().is_empty());
-    assert_eq!(spectator.velocity, [0.0; 3]);
+    assert_eq!(spectator.velocity, Vec3::ZERO);
 }
 
 #[test]
 fn push_once_removes_itself() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [ent(&[
         ("classname", "trigger_push"),
@@ -220,7 +226,7 @@ fn push_once_removes_itself() {
         ("spawnflags", "1"),
     ])];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert_eq!(map.trigger_count(), 0);
 }
@@ -228,8 +234,8 @@ fn push_once_removes_itself() {
 #[test]
 fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [
         ent(&[
@@ -245,16 +251,16 @@ fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
         ]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
-    state.velocity = [300.0, 400.0, -700.0];
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
+    state.velocity = Vec3::new(300.0, 400.0, -700.0);
     let events = step(&mut map, &boxes, &mut state, 8);
     assert!(events.is_empty());
-    assert_eq!(state.origin, [1000.0, 2000.0, 3000.0]);
+    assert_eq!(state.origin, Vec3::new(1000.0, 2000.0, 3000.0));
     // 500 ups horizontal speed before the move, aimed along yaw 90.
     assert!(state.velocity[0].abs() < 1e-2);
     assert!((state.velocity[1] - 500.0).abs() < 1e-2);
     assert_eq!(state.velocity[2], 0.0);
-    assert_eq!(state.view_angles, [0.0, 90.0, 0.0]);
+    assert_eq!(state.view_angles, Vec3::new(0.0, 90.0, 0.0));
     assert!(state.flags & PMF_TIME_TELEPORT != 0);
     assert_eq!(state.pm_time, 1);
     // Delta angles make the next command's view equal the destination view.
@@ -268,8 +274,8 @@ fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
 #[test]
 fn teleport_destination_info_teleport_destination_is_raised_16() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [
         ent(&[
@@ -284,14 +290,17 @@ fn teleport_destination_info_teleport_destination_is_raised_16() {
         ]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
-    assert_eq!(state.origin, [0.0, 0.0, 116.0]);
+    assert_eq!(state.origin, Vec3::new(0.0, 0.0, 116.0));
 }
 
 #[test]
 fn teleporter_without_valid_target_is_not_spawned() {
-    let boxes = Boxes(vec![([0.0; 3], [0.0; 3]), ([-8.0; 3], [8.0; 3])]);
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::splat(-8.0), Vec3::splat(8.0)),
+    ]);
     let entities = [
         ent(&[("classname", "trigger_teleport"), ("model", "*1")]),
         ent(&[
@@ -308,8 +317,8 @@ fn teleporter_without_valid_target_is_not_spawned() {
 #[test]
 fn hurt_volume_reports_damage_every_wait_interval() {
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ]);
     let entities = [
         ent(&[
@@ -324,7 +333,7 @@ fn hurt_volume_reports_damage_every_wait_interval() {
         ]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert_eq!(
         map.drain_events(),
@@ -354,16 +363,16 @@ fn hurt_volume_reports_damage_every_wait_interval() {
 fn swept_box_catches_fast_movement_through_a_thin_trigger() {
     // Legacy swept bounds: a trigger crossed within one tick is still touched.
     let boxes = Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([90.0, -64.0, -64.0], [91.0, 64.0, 64.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(90.0, -64.0, -64.0), Vec3::new(91.0, 64.0, 64.0)),
     ]);
     let entities = [ent(&[("classname", "trigger_hurt"), ("model", "*1")])];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 0.0]);
-    state.origin = [200.0, 0.0, 0.0];
+    let mut state = PmoveState::new(Vec3::ZERO);
+    state.origin = Vec3::new(200.0, 0.0, 0.0);
     let context = TouchContext {
-        previous_origin: [0.0, 0.0, 0.0],
-        previous_velocity: [0.0; 3],
+        previous_origin: Vec3::ZERO,
+        previous_velocity: Vec3::ZERO,
         command_angles: [0; 3],
     };
     let mut events = Vec::new();
@@ -373,7 +382,7 @@ fn swept_box_catches_fast_movement_through_a_thin_trigger() {
 
 #[test]
 fn unsupported_classnames_are_counted() {
-    let boxes = Boxes(vec![([0.0; 3], [0.0; 3])]);
+    let boxes = Boxes(vec![(Vec3::ZERO, Vec3::ZERO)]);
     let entities = [
         ent(&[("classname", "worldspawn")]),
         ent(&[("classname", "item_health_small")]),
@@ -398,8 +407,8 @@ fn atof_parses_prefixes() {
 
 fn room() -> Boxes {
     Boxes(vec![
-        ([0.0; 3], [0.0; 3]),
-        ([-64.0, -64.0, -8.0], [64.0, 64.0, 8.0]),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
     ])
 }
 
@@ -425,7 +434,7 @@ fn trigger_multiple_fires_chain_and_honours_wait() {
         ent(&[("classname", "target_kill"), ("targetname", "b")]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert_eq!(
         map.drain_events(),
@@ -464,7 +473,7 @@ fn trigger_once_frees_itself_and_not_player_flag_blocks() {
         ]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert_eq!(map.drain_events(), vec![used(0, 1)]);
     assert!(map.triggers_of("trigger_once").is_empty());
@@ -486,7 +495,7 @@ fn triggered_multiple_starts_disabled_until_used() {
         ent(&[("classname", "target_relay"), ("targetname", "a")]),
     ];
     let mut map = MapEntities::spawn(&entities, &boxes);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     assert!(map.drain_events().is_empty());
     assert!(map.activate(0, 16));
@@ -613,9 +622,9 @@ fn teleporting_telefrags_overlapping_occupants_only() {
     let mut map = MapEntities::spawn(&entities, &boxes);
     let occupant = |id, x| Occupant {
         id,
-        origin: [x, 2000.0, 3000.0],
-        mins: [-16.0, -16.0, -24.0],
-        maxs: [16.0, 16.0, 40.0],
+        origin: Vec3::new(x, 2000.0, 3000.0),
+        mins: Vec3::new(-16.0, -16.0, -24.0),
+        maxs: Vec3::new(16.0, 16.0, 40.0),
     };
     // 1 overlaps, 2 only touches faces with the player's box, 3 is far away.
     map.set_occupants(vec![
@@ -623,7 +632,7 @@ fn teleporting_telefrags_overlapping_occupants_only() {
         occupant(2, 1032.0),
         occupant(3, 0.0),
     ]);
-    let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
     step(&mut map, &boxes, &mut state, 8);
     let events = map.drain_events();
     assert!(matches!(
@@ -662,19 +671,19 @@ fn target_teleporter_and_killbox_act_on_player_and_occupants() {
     let mut map = MapEntities::spawn(&entities, &boxes);
     map.set_occupants(vec![Occupant {
         id: 9,
-        origin: [0.0, 0.0, 0.0],
-        mins: [-16.0, -16.0, -24.0],
-        maxs: [16.0, 16.0, 40.0],
+        origin: Vec3::ZERO,
+        mins: Vec3::new(-16.0, -16.0, -24.0),
+        maxs: Vec3::new(16.0, 16.0, 40.0),
     }]);
 
     // Without a player in the tick the teleporter has nobody to move.
     assert!(map.activate(0, 0));
     assert!(map.drain_events().is_empty());
 
-    let mut state = PmoveState::new([500.0, 0.0, 24.0]);
+    let mut state = PmoveState::new(Vec3::new(500.0, 0.0, 24.0));
     let context = TouchContext {
         previous_origin: state.origin,
-        previous_velocity: [0.0; 3],
+        previous_velocity: Vec3::ZERO,
         command_angles: [0; 3],
     };
     // The killbox touch hook path: use it through a player tick via a relay-free use.
@@ -779,7 +788,7 @@ fn event_stream_is_deterministic() {
             ]),
         ];
         let mut map = MapEntities::spawn(&entities, &boxes);
-        let mut state = PmoveState::new([0.0, 0.0, 24.0]);
+        let mut state = PmoveState::new(Vec3::new(0.0, 0.0, 24.0));
         let mut all = Vec::new();
         for tick in 1..100 {
             step(&mut map, &boxes, &mut state, tick * 8);

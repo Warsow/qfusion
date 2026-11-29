@@ -8,7 +8,8 @@ use std::sync::Arc;
 use common::Harness;
 use qf_engine::content::bsp::entities::Entity;
 use qf_engine::game::{BOMB_SCRIPT, GameHost, Team};
-use qf_engine::simulation::pmove::{PmTrace, PmoveWorld, Vec3};
+use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
+use qf_math::Vec3;
 
 /// Infinite floor at z = 0.
 struct Floor;
@@ -25,8 +26,8 @@ impl PmoveWorld for Floor {
         } else if to < 0.0 {
             let fraction = from / (from - to);
             trace.fraction = fraction;
-            trace.plane_normal = [0.0, 0.0, 1.0];
-            trace.end_position = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * fraction);
+            trace.plane_normal = Vec3::Z;
+            trace.end_position = start.lerp(end, fraction);
         }
         trace
     }
@@ -91,10 +92,10 @@ fn plants_by_proximity_and_the_bomb_wins_the_round() {
     let spawn = h.spawn_of(0);
     assert_eq!(
         spawn,
-        [0.0, 0.0, 24.0],
+        Vec3::new(0.0, 0.0, 24.0),
         "attackers use the betaspawn entities"
     );
-    h.held = vec![Some([300.0, 0.0, 24.0]), Some(h.spawn_of(1))];
+    h.held = vec![Some(Vec3::new(300.0, 0.0, 24.0)), Some(h.spawn_of(1))];
     h.run_until(2_000, |h| h.bomb_state() == "planting");
     h.run_until(6_000, |h| h.bomb_state() == "armed");
     h.run_until(40_000, |h| h.bomb_state() == "exploded");
@@ -120,8 +121,13 @@ fn moving_too_fast_prevents_planting() {
     let mut h = harness(&map());
     h.start_round();
     for _ in 0..200 {
-        h.host
-            .set_player_motion(0, [300.0, 0.0, 24.0], [500.0, 0.0, 0.0], 0.0, 0.0);
+        h.host.set_player_motion(
+            0,
+            Vec3::new(300.0, 0.0, 24.0),
+            Vec3::new(500.0, 0.0, 0.0),
+            0.0,
+            0.0,
+        );
         h.host.tick().unwrap();
         h.events.extend(h.host.take_events());
     }
@@ -132,12 +138,15 @@ fn moving_too_fast_prevents_planting() {
 fn drop_command_tosses_the_bomb_and_a_teammate_can_pick_it_up_after_the_delay() {
     let mut h = harness(&map());
     h.start_round();
-    h.held = vec![Some([-900.0, 0.0, 24.0]), Some([1000.0, 0.0, 24.0])];
+    h.held = vec![
+        Some(Vec3::new(-900.0, 0.0, 24.0)),
+        Some(Vec3::new(1000.0, 0.0, 24.0)),
+    ];
     h.tick();
     assert!(h.host.command(0, "drop", "").unwrap());
     h.run_until(2_000, |h| h.bomb_state() == "dropped");
     let at = h.find("bomb_dropped")[0].vec3("origin").unwrap();
-    h.held[0] = Some([at[0] + 183.0, at[1], 24.0]);
+    h.held[0] = Some(Vec3::new(at[0] + 183.0, at[1], 24.0));
     h.run_until(3_000, |h| h.bomb_state() == "carried");
     assert_eq!(h.find("bomb_picked_up").len(), 1);
 }
@@ -205,15 +214,15 @@ mod replay {
         r.input(Op::StartMatch).unwrap();
         for tick in 0..6_000 {
             let carrier = if tick > 2_600 {
-                [300.0, 0.0, 24.0]
+                Vec3::new(300.0, 0.0, 24.0)
             } else {
-                [0.0, 0.0, 24.0]
+                Vec3::new(0.0, 0.0, 24.0)
             };
-            for (id, origin) in [(0, carrier), (1, [1000.0, 0.0, 24.0])] {
+            for (id, origin) in [(0, carrier), (1, Vec3::new(1000.0, 0.0, 24.0))] {
                 r.input(Op::Motion {
                     id,
                     origin,
-                    velocity: [0.0; 3],
+                    velocity: Vec3::ZERO,
                     yaw: 0.0,
                     pitch: 0.0,
                 })
@@ -274,4 +283,5 @@ fn golden_checkpoint_hashes_are_platform_independent() {
     assert_eq!(sample, GOLDEN);
 }
 
-const GOLDEN: [u64; 3] = [0xc7badb2d887d1931, 0xede3e44e60e4e6bd, 0x61760baeb52962ee];
+// ECS-unified clock/RNG and canonical state hash.
+const GOLDEN: [u64; 3] = [0x44f54ba4ec7ce071, 0x8c5f5e8fb264d6f3, 0x9ddcc55bc9fc9a1d];

@@ -7,6 +7,7 @@
 use crate::content::bsp::entities::Entity;
 use crate::simulation::entities::TriggerEvent;
 use crate::simulation::pmove::{PmEvent, PredictedEvent};
+use qf_math::Vec3;
 
 pub const ATTN_NONE: f32 = 0.0;
 pub const ATTN_DISTANT: f32 = 0.5;
@@ -50,7 +51,7 @@ pub enum SoundPosition {
     Local,
     /// Positioned in the world with the legacy distance rolloff factor. An
     /// attenuation of zero behaves like `Local`.
-    World { origin: [f32; 3], attenuation: f32 },
+    World { origin: Vec3, attenuation: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,7 +117,7 @@ pub fn sound_for_pmove_event(event: PredictedEvent) -> SoundEvent {
 
 /// Sounds for gameplay triggers. The trigger system (jump pads, teleporters) calls
 /// these when it fires so the client only ever consumes [`SoundEvent`]s.
-pub fn jump_pad_sounds(origin: [f32; 3]) -> [SoundEvent; 2] {
+pub fn jump_pad_sounds(origin: Vec3) -> [SoundEvent; 2] {
     [
         local(SoundName::Player(PlayerSound::Jump), SoundChannel::Body),
         SoundEvent::Play {
@@ -131,7 +132,7 @@ pub fn jump_pad_sounds(origin: [f32; 3]) -> [SoundEvent; 2] {
     ]
 }
 
-pub fn teleport_sound(origin: [f32; 3], entering: bool) -> SoundEvent {
+pub fn teleport_sound(origin: Vec3, entering: bool) -> SoundEvent {
     SoundEvent::Play {
         sound: SoundName::Path(
             if entering {
@@ -152,11 +153,7 @@ pub fn teleport_sound(origin: [f32; 3], entering: bool) -> SoundEvent {
 
 /// Sounds for a trigger event. `from` is the player's position before the frame ran
 /// and `to` the position after it (they differ for teleporters).
-pub fn sounds_for_trigger_event(
-    event: &TriggerEvent,
-    from: [f32; 3],
-    to: [f32; 3],
-) -> Vec<SoundEvent> {
+pub fn sounds_for_trigger_event(event: &TriggerEvent, from: Vec3, to: Vec3) -> Vec<SoundEvent> {
     match event {
         // The player's jump voice comes from the pmove JumpPad event.
         TriggerEvent::JumpPad { .. } => {
@@ -181,7 +178,7 @@ pub struct Speaker {
     /// Index into the map entity list; stable key for loop state and triggering.
     pub entity: usize,
     pub targetname: Option<String>,
-    pub origin: [f32; 3],
+    pub origin: Vec3,
     pub noise: String,
     pub volume: f32,
     pub attenuation: f32,
@@ -228,14 +225,8 @@ pub struct SpeakerSet {
     pub warnings: Vec<SpeakerWarning>,
 }
 
-fn parse_origin(value: &str) -> Option<[f32; 3]> {
-    let mut parts = value.split_whitespace().map(|p| p.parse::<f32>());
-    let origin = [
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    ];
-    (parts.next().is_none() && origin.iter().all(|v| v.is_finite())).then_some(origin)
+fn parse_origin(value: &str) -> Option<Vec3> {
+    Vec3::parse(value)
 }
 
 impl SpeakerSet {
@@ -305,7 +296,7 @@ impl SpeakerSet {
 
     /// Activates every speaker with this targetname. Looping speakers toggle; others
     /// play once. `activator_origin` is used for the RELATIVE flag.
-    pub fn trigger(&mut self, targetname: &str, activator_origin: [f32; 3]) -> Vec<SoundEvent> {
+    pub fn trigger(&mut self, targetname: &str, activator_origin: Vec3) -> Vec<SoundEvent> {
         let mut events = Vec::new();
         for speaker in &mut self.speakers {
             if speaker.targetname.as_deref() != Some(targetname) {
@@ -362,7 +353,7 @@ pub struct MoverSound {
     pub entity: usize,
     pub model: usize,
     /// Center of the brush model at rest, relative to the pose origin.
-    pub center: [f32; 3],
+    pub center: Vec3,
     pub start: Option<String>,
     pub stop: Option<String>,
     pub moving: Option<String>,
@@ -378,7 +369,7 @@ pub struct MoverSounds {
 
 #[derive(Debug, Default, Clone)]
 struct MoverState {
-    last: Option<([f32; 3], [f32; 3])>,
+    last: Option<(Vec3, Vec3)>,
     moving: bool,
     idle: f32,
 }
@@ -416,8 +407,8 @@ impl MoverSounds {
             else {
                 continue;
             };
-            let center = bounds.get(model).map_or([0.0; 3], |(mins, maxs)| {
-                std::array::from_fn(|i| (mins[i] + maxs[i]) * 0.5)
+            let center = bounds.get(model).map_or(Vec3::ZERO, |(mins, maxs)| {
+                (Vec3::from_array(*mins) + Vec3::from_array(*maxs)) * 0.5
             });
             let sound = MoverSound {
                 entity: index,
@@ -454,7 +445,7 @@ impl MoverSounds {
             let changed = state.last.is_some_and(|last| last != now);
             state.last = Some(now);
             let position = SoundPosition::World {
-                origin: std::array::from_fn(|i| pose.origin[i] + mover.center[i]),
+                origin: pose.origin + mover.center,
                 attenuation: ATTN_STATIC,
             };
             let play = |name: &Option<String>| {
@@ -505,8 +496,8 @@ mod tests {
         MoverPose {
             entity,
             model: 1,
-            origin: [0.0, 0.0, z],
-            angles: [0.0; 3],
+            origin: qf_math::Vec3::new(0.0, 0.0, z),
+            angles: qf_math::Vec3::ZERO,
         }
     }
 
@@ -565,7 +556,7 @@ mod tests {
         assert_eq!(set.speakers.len(), 1);
         let s = &set.speakers[0];
         assert_eq!(s.entity, 1);
-        assert_eq!(s.origin, [10.0, 20.0, 30.0]);
+        assert_eq!(s.origin, Vec3::new(10.0, 20.0, 30.0));
         assert_eq!(s.attenuation, 3.0);
         assert!(s.is_looping() && s.looping_on);
         assert_eq!(set.initial_events().len(), 1);
@@ -599,12 +590,12 @@ mod tests {
             { "classname" "target_speaker" "origin" "1 0 0" "noise" "shot" "targetname" "t" }"#,
         );
         assert!(set.initial_events().is_empty());
-        let first = set.trigger("t", [0.0; 3]);
+        let first = set.trigger("t", Vec3::ZERO);
         assert!(matches!(first[0], SoundEvent::LoopStart { key: 0, .. }));
         assert!(matches!(first[1], SoundEvent::Play { .. }));
-        let second = set.trigger("t", [0.0; 3]);
+        let second = set.trigger("t", Vec3::ZERO);
         assert_eq!(second[0], SoundEvent::LoopStop { key: 0 });
-        assert!(set.trigger("other", [0.0; 3]).is_empty());
+        assert!(set.trigger("other", Vec3::ZERO).is_empty());
     }
 
     #[test]
@@ -612,7 +603,7 @@ mod tests {
         let mut set = speakers(
             r#"{ "classname" "target_speaker" "origin" "9 9 9" "noise" "x" "targetname" "t" "spawnflags" "16" }"#,
         );
-        let SoundEvent::Play { position, .. } = &set.trigger("t", [0.0; 3])[0] else {
+        let SoundEvent::Play { position, .. } = &set.trigger("t", Vec3::ZERO)[0] else {
             panic!("expected play");
         };
         assert_eq!(*position, SoundPosition::Local);
@@ -637,22 +628,25 @@ mod tests {
     fn trigger_events_map_to_sounds() {
         let pad = TriggerEvent::JumpPad {
             entity: 0,
-            velocity: [0.0; 3],
+            velocity: qf_math::Vec3::ZERO,
         };
-        assert_eq!(sounds_for_trigger_event(&pad, [1.0; 3], [2.0; 3]).len(), 1);
+        assert_eq!(
+            sounds_for_trigger_event(&pad, Vec3::ONE, Vec3::splat(2.0)).len(),
+            1
+        );
         let tele = TriggerEvent::Teleport {
             entity: 0,
             destination: crate::simulation::entities::Destination {
-                origin: [0.0; 3],
-                angles: [0.0; 3],
+                origin: qf_math::Vec3::ZERO,
+                angles: qf_math::Vec3::ZERO,
             },
-            velocity: [0.0; 3],
+            velocity: qf_math::Vec3::ZERO,
         };
-        let sounds = sounds_for_trigger_event(&tele, [1.0; 3], [2.0; 3]);
-        assert_eq!(sounds[0], teleport_sound([1.0; 3], false));
-        assert_eq!(sounds[1], teleport_sound([2.0; 3], true));
+        let sounds = sounds_for_trigger_event(&tele, Vec3::ONE, Vec3::splat(2.0));
+        assert_eq!(sounds[0], teleport_sound(Vec3::ONE, false));
+        assert_eq!(sounds[1], teleport_sound(Vec3::splat(2.0), true));
         let kill = TriggerEvent::Kill { entity: 0 };
-        assert!(sounds_for_trigger_event(&kill, [0.0; 3], [0.0; 3]).is_empty());
+        assert!(sounds_for_trigger_event(&kill, Vec3::ZERO, Vec3::ZERO).is_empty());
     }
 
     #[test]

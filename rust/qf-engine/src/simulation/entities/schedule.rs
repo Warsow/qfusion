@@ -13,8 +13,9 @@ use std::ptr::NonNull;
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{IntoScheduleConfigs, Schedule, ScheduleLabel, SingleThreadedExecutor};
+use qf_math::Vec3;
 
-use crate::simulation::pmove::{PmoveState, PmoveWorld, PredictedEvent, Vec3};
+use crate::simulation::pmove::{PmoveState, PmoveWorld, PredictedEvent};
 
 use super::components::{Outbox, Player};
 use super::movers::PushedPlayer;

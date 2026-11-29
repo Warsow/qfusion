@@ -8,13 +8,13 @@
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
+use qf_math::{Bounds, Vec3};
 
 use crate::content::bsp::entities::Entity as LumpEntity;
-use crate::simulation::pmove::Vec3;
 
 use super::components::{
     Classname, Enabled, Level, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player,
-    Registry, SimRng, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
+    Registry, ScriptRng, SimRng, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::{
     atof, atoi, class_is, freed_at_spawn, links_of, movedir, passes_gametype_filter, placement_of,
@@ -72,6 +72,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
         gravity,
     });
     world.init_resource::<SimRng>();
+    world.insert_resource(ScriptRng::new(0));
     world.init_resource::<Player>();
     world.init_resource::<Occupants>();
     world.init_resource::<PendingTouches>();
@@ -217,13 +218,14 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
             .model_bounds(model)
             .ok_or("brush model out of range")?;
         let origin = placement_of(self.entity).origin;
+        let abs = Bounds::at(origin, mins, maxs).expanded_scalar(1.0);
         Ok(Volume {
             model,
             origin,
             mins,
             maxs,
-            absmin: std::array::from_fn(|axis| origin[axis] + mins[axis] - 1.0),
-            absmax: std::array::from_fn(|axis| origin[axis] + maxs[axis] + 1.0),
+            absmin: abs.mins,
+            absmax: abs.maxs,
         })
     }
 
@@ -247,7 +249,7 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
             None => {
                 let speed = self.entity.get("speed").map_or(0.0, atof);
                 let speed = if speed != 0.0 { speed } else { 1000.0 };
-                movedir(self.entity).map(|component| component * (speed * 10.0))
+                movedir(self.entity) * (speed * 10.0)
             }
             Some(target) => {
                 let target = self
@@ -427,7 +429,7 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
 
 /// `trigger_push_setup`: ballistic velocity from the pad centre to the target.
 fn jump_pad_velocity(pad: &Volume, target: Vec3, gravity: f32) -> Option<Vec3> {
-    let center: Vec3 = std::array::from_fn(|axis| (pad.absmin[axis] + pad.absmax[axis]) * 0.5);
+    let center = Bounds::new(pad.absmin, pad.absmax).center();
     let height = target[2] - center[2];
     // The legacy arithmetic promotes to double through `0.5 * level.gravity`.
     let time = (f64::from(height) / (0.5 * f64::from(gravity))).sqrt() as f32;
@@ -435,8 +437,8 @@ fn jump_pad_velocity(pad: &Volume, target: Vec3, gravity: f32) -> Option<Vec3> {
         return None;
     }
 
-    let mut velocity = [target[0] - center[0], target[1] - center[1], 0.0];
-    let distance = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+    let mut velocity = Vec3::new(target[0] - center[0], target[1] - center[1], 0.0);
+    let distance = velocity.length_xy();
     if distance > 0.0 {
         velocity[0] /= distance;
         velocity[1] /= distance;

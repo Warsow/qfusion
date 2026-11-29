@@ -113,12 +113,17 @@ impl GameSound {
             self.system.handle_event(&event);
         }
         let from = self.last_eye.replace(eye).unwrap_or(eye);
-        self.system.set_listener(eye, yaw);
+        self.system
+            .set_listener(qf_math::Vec3::from_array(eye), yaw);
         for event in movement {
             self.system.handle_event(&sound_for_pmove_event(event));
         }
         for trigger in triggers {
-            for event in sounds_for_trigger_event(trigger, from, eye) {
+            for event in sounds_for_trigger_event(
+                trigger,
+                qf_math::Vec3::from_array(from),
+                qf_math::Vec3::from_array(eye),
+            ) {
                 self.system.handle_event(&event);
             }
         }
@@ -126,7 +131,7 @@ impl GameSound {
     }
 
     /// Plays the strong rocket explosion at each origin (`EV_EXPLOSION2` in the legacy client).
-    pub fn play_explosions(&mut self, origins: &[[f32; 3]]) {
+    pub fn play_explosions(&mut self, origins: &[qf_math::Vec3]) {
         for &origin in origins {
             self.system.handle_event(&SoundEvent::Play {
                 sound: SoundName::Path(EXPLOSION_SOUND.into()),
@@ -154,7 +159,10 @@ impl GameSound {
     /// Fires `target_speaker` entities with this targetname (for a future trigger system).
     #[allow(dead_code)]
     pub fn trigger(&mut self, targetname: &str, activator_origin: [f32; 3]) {
-        for event in self.speakers.trigger(targetname, activator_origin) {
+        for event in self
+            .speakers
+            .trigger(targetname, qf_math::Vec3::from_array(activator_origin))
+        {
             self.system.handle_event(&event);
         }
     }

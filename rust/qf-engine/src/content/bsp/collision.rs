@@ -1,3 +1,5 @@
+use qf_math::{Pose, Vec3};
+
 use super::patch::PatchCollide;
 use super::{Brush, Bsp, Plane};
 
@@ -6,7 +8,7 @@ const DIST_EPSILON: f32 = 1.0 / 32.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
     pub fraction: f32,
-    pub end_position: [f32; 3],
+    pub end_position: Vec3,
     pub plane: Option<TracePlane>,
     pub contents: u32,
     pub surface_flags: u32,
@@ -17,7 +19,7 @@ pub struct Trace {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TracePlane {
-    pub normal: [f32; 3],
+    pub normal: Vec3,
     pub dist: f32,
 }
 
@@ -39,25 +41,7 @@ impl std::error::Error for TraceError {}
 ///
 /// `axis` holds the rows of the world-to-model rotation (`AnglesToAxis`:
 /// forward, left, up). `None` means unrotated.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModelPose {
-    pub origin: [f32; 3],
-    pub axis: Option<[[f32; 3]; 3]>,
-}
-
-impl ModelPose {
-    pub fn translated(origin: [f32; 3]) -> Self {
-        Self { origin, axis: None }
-    }
-
-    fn world_to_local(&self, point: [f32; 3]) -> [f32; 3] {
-        let shifted = std::array::from_fn(|axis| point[axis] - self.origin[axis]);
-        match self.axis {
-            Some(rows) => std::array::from_fn(|row| dot(rows[row], shifted)),
-            None => shifted,
-        }
-    }
-}
+pub type ModelPose = Pose;
 
 #[derive(Clone, Copy)]
 struct Segment {
@@ -96,7 +80,7 @@ impl Bsp {
 
         let mut result = Trace {
             fraction: 1.0,
-            end_position: end,
+            end_position: Vec3::from_array(end),
             plane: None,
             contents: 0,
             surface_flags: 0,
@@ -171,9 +155,10 @@ impl Bsp {
 
             let node = &self.nodes[segment.node as usize];
             let plane = &self.planes[node.plane];
-            let t1 = dot(plane.normal, segment.start) - plane.dist;
-            let t2 = dot(plane.normal, segment.end) - plane.dist;
-            let offset = dot_abs(plane.normal, extents);
+            let n = Vec3::from_array(plane.normal);
+            let t1 = n.dot(Vec3::from_array(segment.start)) - plane.dist;
+            let t2 = n.dot(Vec3::from_array(segment.end)) - plane.dist;
+            let offset = n.abs().dot(Vec3::from_array(extents));
 
             if t1 >= offset && t2 >= offset {
                 stack.push(Segment {
@@ -209,8 +194,10 @@ impl Bsp {
             };
             let near_fraction = near_fraction.clamp(0.0, 1.0);
             let far_fraction = far_fraction.clamp(0.0, 1.0);
-            let near_mid = lerp(segment.start, segment.end, near_fraction);
-            let far_mid = lerp(segment.start, segment.end, far_fraction);
+            let seg_start = Vec3::from_array(segment.start);
+            let seg_end = Vec3::from_array(segment.end);
+            let near_mid = seg_start.lerp(seg_end, near_fraction).to_array();
+            let far_mid = seg_start.lerp(seg_end, far_fraction).to_array();
             let mid_fraction = segment.start_fraction
                 + (segment.end_fraction - segment.start_fraction) * near_fraction;
             let far_mid_fraction = segment.start_fraction
@@ -233,7 +220,8 @@ impl Bsp {
         }
 
         if result.fraction < 1.0 {
-            result.end_position = lerp(start, end, result.fraction);
+            result.end_position =
+                Vec3::from_array(start).lerp(Vec3::from_array(end), result.fraction);
         }
         Ok(result)
     }
@@ -263,8 +251,9 @@ impl Bsp {
             }
             let node = &self.nodes[node as usize];
             let plane = &self.planes[node.plane];
-            let distance = dot(plane.normal, center) - plane.dist;
-            let offset = dot_abs(plane.normal, half);
+            let n = Vec3::from_array(plane.normal);
+            let distance = n.dot(Vec3::from_array(center)) - plane.dist;
+            let offset = n.abs().dot(Vec3::from_array(half));
             if distance >= offset {
                 stack.push(node.children[0]);
             } else if distance < -offset {
@@ -280,7 +269,7 @@ impl Bsp {
         let solid = |planes: &mut dyn Iterator<Item = &Plane>| {
             for plane in planes {
                 let support = support_point(origin, mins, maxs, plane.normal);
-                if dot(plane.normal, support) > plane.dist {
+                if Vec3::from_array(plane.normal).dot(Vec3::from_array(support)) > plane.dist {
                     return false;
                 }
             }
@@ -323,7 +312,7 @@ impl Bsp {
                 }
             }
         }
-        result.end_position = origin;
+        result.end_position = Vec3::from_array(origin);
         result
     }
 
@@ -332,7 +321,7 @@ impl Bsp {
         trace.all_solid = true;
         trace.fraction = 0.0;
         trace.contents = contents;
-        trace.end_position = origin;
+        trace.end_position = Vec3::from_array(origin);
         trace
     }
 
@@ -363,7 +352,7 @@ impl Bsp {
         }
         let trace = self.trace_model(
             model,
-            &ModelPose::translated(origin),
+            &ModelPose::translated(Vec3::from_array(origin)),
             ([0.0; 3], [0.0; 3], mins, maxs),
             contents_mask,
         );
@@ -390,7 +379,7 @@ impl Bsp {
             .chain(end.iter())
             .chain(mins.iter())
             .chain(maxs.iter())
-            .chain(pose.origin.iter())
+            .chain(pose.origin.to_array().iter())
             .any(|x| !x.is_finite())
         {
             return Err(TraceError::NonFiniteInput);
@@ -400,7 +389,7 @@ impl Bsp {
         }
         let mut result = Trace {
             fraction: 1.0,
-            end_position: end,
+            end_position: Vec3::from_array(end),
             plane: None,
             contents: 0,
             surface_flags: 0,
@@ -415,22 +404,21 @@ impl Bsp {
             return Ok(result);
         };
 
-        let start_local = pose.world_to_local(start);
-        let end_local = pose.world_to_local(end);
+        let start_local = pose
+            .world_to_local_point(Vec3::from_array(start))
+            .to_array();
+        let end_local = pose.world_to_local_point(Vec3::from_array(end)).to_array();
         let local_sweep = (start_local, end_local, mins, maxs);
         self.clip_model(model, local_sweep, contents_mask, &mut result);
 
         if result.fraction < 1.0 {
-            if let (Some(plane), Some(axis)) = (result.plane.as_mut(), pose.axis) {
-                plane.normal = std::array::from_fn(|column| {
-                    axis[0][column] * plane.normal[0]
-                        + axis[1][column] * plane.normal[1]
-                        + axis[2][column] * plane.normal[2]
-                });
+            if let Some(plane) = result.plane.as_mut() {
+                plane.normal = pose.local_to_world_dir(plane.normal);
             }
-            result.end_position = lerp(start, end, result.fraction);
+            result.end_position =
+                Vec3::from_array(start).lerp(Vec3::from_array(end), result.fraction);
         } else {
-            result.end_position = end;
+            result.end_position = Vec3::from_array(end);
         }
         Ok(result)
     }
@@ -496,11 +484,19 @@ impl Bsp {
         trace: &mut Trace,
     ) {
         let (start, end, mins, maxs) = sweep;
-        if !sweep_overlaps(sweep, patch.mins, patch.maxs) {
+        if !sweep_overlaps(
+            sweep,
+            patch.bounds.mins.to_array(),
+            patch.bounds.maxs.to_array(),
+        ) {
             return;
         }
         for facet in &patch.facets {
-            if !sweep_overlaps(sweep, facet.mins, facet.maxs) {
+            if !sweep_overlaps(
+                sweep,
+                facet.bounds.mins.to_array(),
+                facet.bounds.maxs.to_array(),
+            ) {
                 continue;
             }
             self.clip_planes(
@@ -536,8 +532,9 @@ impl Bsp {
             any_side = true;
             let start_support = support_point(start, mins, maxs, plane.normal);
             let end_support = support_point(end, mins, maxs, plane.normal);
-            let d1 = dot(plane.normal, start_support) - plane.dist;
-            let d2 = dot(plane.normal, end_support) - plane.dist;
+            let normal = Vec3::from_array(plane.normal);
+            let d1 = normal.dot(Vec3::from_array(start_support)) - plane.dist;
+            let d2 = normal.dot(Vec3::from_array(end_support)) - plane.dist;
 
             if d2 > 0.0 {
                 get_out = true;
@@ -587,7 +584,7 @@ impl Bsp {
             let shader_ref = &self.shaders[shader];
             trace.fraction = enter_fraction.max(0.0);
             trace.plane = lead_plane.map(|p| TracePlane {
-                normal: p.normal,
+                normal: Vec3::from_array(p.normal),
                 dist: p.dist,
             });
             trace.surface_flags = shader_ref.surface_flags as u32;
@@ -620,18 +617,6 @@ fn support_point(origin: [f32; 3], mins: [f32; 3], maxs: [f32; 3], normal: [f32;
     })
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn dot_abs(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0].abs() * b[0] + a[1].abs() * b[1] + a[2].abs() * b[2]
-}
-
-fn lerp(a: [f32; 3], b: [f32; 3], fraction: f32) -> [f32; 3] {
-    std::array::from_fn(|axis| a[axis] + fraction * (b[axis] - a[axis]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,7 +631,7 @@ mod tests {
     ) -> Trace {
         let mut trace = Trace {
             fraction: 1.0,
-            end_position: end,
+            end_position: Vec3::from_array(end),
             plane: None,
             contents: 0,
             surface_flags: 0,
@@ -670,7 +655,8 @@ mod tests {
             }
         }
         if trace.fraction < 1.0 {
-            trace.end_position = lerp(start, end, trace.fraction);
+            trace.end_position =
+                Vec3::from_array(start).lerp(Vec3::from_array(end), trace.fraction);
         }
         trace
     }
@@ -742,8 +728,9 @@ mod tests {
             assert!((tree.fraction - scan.fraction).abs() <= 1e-5);
             assert!(
                 tree.end_position
+                    .to_array()
                     .iter()
-                    .zip(scan.end_position)
+                    .zip(scan.end_position.to_array())
                     .all(|(a, b)| (a - b).abs() <= 0.05)
             );
             assert_eq!(

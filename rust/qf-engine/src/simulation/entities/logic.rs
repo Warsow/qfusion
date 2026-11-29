@@ -3,10 +3,11 @@
 //! execution is explicit and deterministic.
 
 use bevy_ecs::prelude::*;
+use qf_math::{Angles, Bounds, Vec3};
 
 use crate::simulation::pmove::{
     PMF_JUMPPAD_TIME, PMF_ON_GROUND, PMF_TIME_TELEPORT, PMF_WALLJUMPCOUNT, PmEvent, PmType,
-    PmoveState, PredictedEvent, TouchContext, Vec3, angle_vectors,
+    PmoveState, PredictedEvent, TouchContext,
 };
 
 use super::components::{
@@ -207,9 +208,8 @@ pub(super) fn use_entity(world: &mut World, entity: Entity) {
             let Some(volume) = world.get::<Volume>(entity).copied() else {
                 return;
             };
-            let mins = std::array::from_fn(|axis| volume.origin[axis] + volume.mins[axis]);
-            let maxs = std::array::from_fn(|axis| volume.origin[axis] + volume.maxs[axis]);
-            kill_box(world, lump, mins, maxs, true);
+            let b = Bounds::at(volume.origin, volume.mins, volume.maxs);
+            kill_box(world, lump, b.mins, b.maxs, true);
         }
     }
 }
@@ -254,7 +254,7 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
         return;
     };
     let velocity = teleport_player(&mut player.state, &player.context, &destination);
-    let (mins, maxs) = absolute_box(&player.state);
+    let bounds = absolute_box(&player.state);
     world.resource_mut::<Player>().0 = Some(player);
     emit(
         world,
@@ -264,7 +264,7 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
             velocity,
         },
     );
-    kill_box(world, lump, mins, maxs, false);
+    kill_box(world, lump, bounds.mins, bounds.maxs, false);
 }
 
 /// `G_TeleportPlayer` for the movement state; returns the new velocity.
@@ -274,10 +274,11 @@ fn teleport_player(
     destination: &Destination,
 ) -> Vec3 {
     // Racesow behaviour: only the horizontal speed before the move is kept.
-    let previous = context.previous_velocity;
-    let speed = (previous[0] * previous[0] + previous[1] * previous[1]).sqrt();
-    let (forward, _, _) = angle_vectors(destination.angles);
-    state.velocity = forward.map(|component| component * speed);
+    let speed = context.previous_velocity.length_xy();
+    let forward = Angles::from_array(destination.angles.to_array())
+        .to_vectors()
+        .forward;
+    state.velocity = forward * speed;
     state.view_angles = destination.angles;
     state.origin = destination.origin;
     state.flags |= PMF_TIME_TELEPORT;
@@ -285,24 +286,18 @@ fn teleport_player(
     state.velocity
 }
 
-fn absolute_box(state: &PmoveState) -> (Vec3, Vec3) {
-    (
-        std::array::from_fn(|axis| state.origin[axis] + state.mins[axis]),
-        std::array::from_fn(|axis| state.origin[axis] + state.maxs[axis]),
-    )
-}
-
-fn boxes_overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    (0..3).all(|axis| a.0[axis] < b.1[axis] && a.1[axis] > b.0[axis])
+fn absolute_box(state: &PmoveState) -> Bounds {
+    Bounds::at(state.origin, state.mins, state.maxs)
 }
 
 /// `KillBox`: every other solid player inside the box is telefragged. Touching
 /// faces do not count. `include_player` also reports the local player.
 fn kill_box(world: &mut World, source: usize, mins: Vec3, maxs: Vec3, include_player: bool) {
+    let kill_bounds = Bounds::new(mins, maxs);
     let mut victims = Vec::new();
     if include_player
         && let Some(player) = world.resource::<Player>().0
-        && boxes_overlap((mins, maxs), absolute_box(&player.state))
+        && kill_bounds.overlaps_open(&absolute_box(&player.state))
     {
         victims.push(Victim::Player);
     }
@@ -312,11 +307,11 @@ fn kill_box(world: &mut World, source: usize, mins: Vec3, maxs: Vec3, include_pl
             .0
             .iter()
             .filter(|occupant| {
-                let occupant_box = (
-                    std::array::from_fn(|axis| occupant.origin[axis] + occupant.mins[axis]),
-                    std::array::from_fn(|axis| occupant.origin[axis] + occupant.maxs[axis]),
-                );
-                boxes_overlap((mins, maxs), occupant_box)
+                kill_bounds.overlaps_open(&Bounds::at(
+                    occupant.origin,
+                    occupant.mins,
+                    occupant.maxs,
+                ))
             })
             .map(|occupant| Victim::Occupant(occupant.id)),
     );
@@ -483,8 +478,8 @@ fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
 
 /// Search box of `G_PMoveTouchTriggers`, covering the path since `previous`.
 pub(super) fn swept_bounds(state: &PmoveState, previous: Vec3) -> (Vec3, Vec3) {
-    let mut mins = [0.0; 3];
-    let mut maxs = [0.0; 3];
+    let mut mins = Vec3::ZERO;
+    let mut maxs = Vec3::ZERO;
     for axis in 0..3 {
         let current = state.origin[axis];
         if previous[axis] < current {

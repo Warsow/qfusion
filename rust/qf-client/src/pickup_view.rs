@@ -9,6 +9,7 @@ use std::time::Duration;
 use qf_engine::content::bsp::entities::Entity;
 use qf_engine::game::pickups::{PickupEvent, Pickups};
 use qf_engine::game::{Player, Team};
+use qf_math::Vec3;
 
 /// Standing eye height above the player origin (`PLAYER_STAND_VIEWHEIGHT`).
 const EYE_HEIGHT: f32 = 30.0;
@@ -37,7 +38,7 @@ impl PickupView {
     pub fn update(&mut self, eye: [f32; 3], elapsed: Duration) -> Vec<(usize, bool)> {
         self.now_ms += elapsed.as_secs_f64() * 1000.0;
         let now = self.now_ms as u64;
-        self.player.origin = [eye[0], eye[1], eye[2] - EYE_HEIGHT];
+        self.player.origin = Vec3::new(eye[0], eye[1], eye[2] - EYE_HEIGHT);
         let mut events = self.pickups.update(now);
         events.extend(self.pickups.touch(now, 0, &mut self.player));
         events

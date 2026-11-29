@@ -7,6 +7,8 @@
 
 use std::f32::consts::TAU;
 
+use qf_math::Vec3;
+
 const CELL_SIZE: usize = 8;
 const DEFAULT_GRID_SIZE: [f32; 3] = [64.0, 64.0, 128.0];
 
@@ -19,18 +21,18 @@ struct Cell {
 /// Light sampled at a point; colours are in 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridLight {
-    pub direction: [f32; 3],
-    pub ambient: [f32; 3],
-    pub diffuse: [f32; 3],
+    pub direction: Vec3,
+    pub ambient: Vec3,
+    pub diffuse: Vec3,
 }
 
 impl Default for GridLight {
     /// What the legacy renderer uses without a grid: a fixed direction, flat light.
     fn default() -> Self {
         Self {
-            direction: normalize([0.1, 0.2, 0.7]),
-            ambient: [0.55; 3],
-            diffuse: [0.45; 3],
+            direction: Vec3::new(0.1, 0.2, 0.7).normalized_or(Vec3::Z),
+            ambient: Vec3::splat(0.55),
+            diffuse: Vec3::splat(0.45),
         }
     }
 }
@@ -83,7 +85,7 @@ impl LightGrid {
     }
 
     /// Trilinear light at `origin` (`R_LightForOrigin` without dynamic lights).
-    pub fn sample(&self, origin: [f32; 3]) -> GridLight {
+    pub fn sample(&self, origin: Vec3) -> GridLight {
         if self.cells.is_empty() {
             return GridLight::default();
         }
@@ -121,9 +123,9 @@ impl LightGrid {
             }
         }
         let scale = 1.0 / 255.0;
-        let color = clamp_color(color.map(|c| c * scale));
+        let color = Vec3::from_array(clamp_color(color.map(|c| c * scale)));
         GridLight {
-            direction: normalize(direction),
+            direction: Vec3::from_array(direction).normalized_or(Vec3::Z),
             ambient: color,
             diffuse: color,
         }
@@ -134,15 +136,6 @@ impl LightGrid {
 fn clamp_color(c: [f32; 3]) -> [f32; 3] {
     let max = c[0].max(c[1]).max(c[2]);
     if max > 1.0 { c.map(|v| v / max) } else { c }
-}
-
-fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        v.map(|c| c / len)
-    } else {
-        [0.0, 0.0, 1.0]
-    }
 }
 
 /// `R_LatLongToNorm` with the legacy 256-entry sine table.
@@ -175,7 +168,7 @@ mod tests {
     fn empty_grid_uses_default_light() {
         let grid = LightGrid::parse(&[], [0.0; 3], [64.0; 3], None);
         assert!(grid.is_empty());
-        assert_eq!(grid.sample([1.0; 3]), GridLight::default());
+        assert_eq!(grid.sample(Vec3::ONE), GridLight::default());
     }
 
     #[test]
@@ -199,9 +192,14 @@ mod tests {
             Some([64.0, 64.0, 128.0]),
         );
         assert_eq!(grid.bounds, [3, 1, 1]);
-        let mid = grid.sample([96.0, 64.0, 128.0]);
+        let mid = grid.sample(Vec3::new(96.0, 64.0, 128.0));
         assert!((mid.ambient[0] - 100.0 / 255.0).abs() < 1e-4);
-        let far = grid.sample([5000.0, 5000.0, 5000.0]);
-        assert!(far.ambient.iter().all(|c| (0.0..=1.0).contains(c)));
+        let far = grid.sample(Vec3::splat(5000.0));
+        assert!(
+            far.ambient
+                .to_array()
+                .iter()
+                .all(|c| (0.0..=1.0).contains(c))
+        );
     }
 }

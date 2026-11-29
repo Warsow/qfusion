@@ -11,16 +11,17 @@
 
 use std::collections::BTreeMap;
 
+use qf_math::{Bounds, Vec3};
+
 use crate::content::bsp::entities::Entity;
-use crate::simulation::pmove::Vec3;
 
 use super::combat::{Player, START_HEALTH};
 use super::items::{ARMOR_GA_MAX, ARMOR_YA_MAX, ItemDef, ItemId, ItemKind, item_by_classname};
 
-const ITEM_MINS: Vec3 = [-15.0, -15.0, -15.0];
-const ITEM_MAXS: Vec3 = [15.0, 15.0, 31.0];
-const PLAYER_MINS: Vec3 = [-16.0, -16.0, -24.0];
-const PLAYER_MAXS: Vec3 = [16.0, 16.0, 40.0];
+const ITEM_MINS: Vec3 = Vec3::new(-15.0, -15.0, -15.0);
+const ITEM_MAXS: Vec3 = Vec3::new(15.0, 15.0, 31.0);
+const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
+const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
 const MAX_HEALTH_IGNORING_LIMIT: f32 = 200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +71,10 @@ impl Pickups {
             match item_by_classname(&lower) {
                 Some(item) => items.push(Pickup {
                     item,
-                    origin: ent.get("origin").and_then(parse_vec3).unwrap_or([0.0; 3]),
+                    origin: ent
+                        .get("origin")
+                        .and_then(Vec3::parse)
+                        .unwrap_or(Vec3::ZERO),
                     entity,
                     state: PickupState::Available,
                 }),
@@ -119,17 +123,13 @@ impl Pickups {
         if !player.alive {
             return events;
         }
-        let (mins, maxs) = (
-            add(player.origin, PLAYER_MINS),
-            add(player.origin, PLAYER_MAXS),
-        );
+        let player_bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
         for (index, pickup) in self.items.iter_mut().enumerate() {
             if pickup.state != PickupState::Available {
                 continue;
             }
-            let (item_mins, item_maxs) =
-                (add(pickup.origin, ITEM_MINS), add(pickup.origin, ITEM_MAXS));
-            if !overlaps(mins, maxs, item_mins, item_maxs) {
+            let item_bounds = Bounds::at(pickup.origin, ITEM_MINS, ITEM_MAXS);
+            if !player_bounds.intersects(&item_bounds) {
                 continue;
             }
             let def = pickup.item.def();
@@ -150,24 +150,6 @@ fn is_item_classname(classname: &str) -> bool {
     ["weapon_", "ammo_", "item_"]
         .iter()
         .any(|prefix| classname.starts_with(prefix))
-}
-
-fn parse_vec3(text: &str) -> Option<Vec3> {
-    let parts: Vec<f32> = text
-        .split_ascii_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let vector: Vec3 = parts.try_into().ok()?;
-    vector.iter().all(|c| c.is_finite()).then_some(vector)
-}
-
-fn add(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|axis| a[axis] + b[axis])
-}
-
-fn overlaps(a_mins: Vec3, a_maxs: Vec3, b_mins: Vec3, b_maxs: Vec3) -> bool {
-    (0..3).all(|axis| a_mins[axis] <= b_maxs[axis] && a_maxs[axis] >= b_mins[axis])
 }
 
 /// Armor tier ceiling for the current armor (`GS_Armor_TagForCount`).
@@ -275,7 +257,7 @@ mod tests {
     #[test]
     fn touch_collects_and_respawns() {
         let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut player = player_at([10.0, 0.0, 24.0]);
+        let mut player = player_at(Vec3::new(10.0, 0.0, 24.0));
         let events = pickups.touch(1_000, 0, &mut player);
         assert_eq!(events.len(), 1);
         assert!(player.inventory.owns(WeaponId::RocketLauncher));
@@ -295,9 +277,9 @@ mod tests {
     #[test]
     fn far_or_dead_players_collect_nothing() {
         let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut far = player_at([100.0, 0.0, 24.0]);
+        let mut far = player_at(Vec3::new(100.0, 0.0, 24.0));
         assert!(pickups.touch(0, 0, &mut far).is_empty());
-        let mut dead = player_at([0.0, 0.0, 24.0]);
+        let mut dead = player_at(Vec3::new(0.0, 0.0, 24.0));
         dead.alive = false;
         assert!(pickups.touch(0, 0, &mut dead).is_empty());
     }
@@ -305,7 +287,7 @@ mod tests {
     #[test]
     fn full_players_leave_items_in_the_world() {
         let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut player = player_at([0.0, 0.0, 24.0]);
+        let mut player = player_at(Vec3::new(0.0, 0.0, 24.0));
         player.inventory.give_weapon(WeaponId::RocketLauncher, 10);
         assert!(pickups.touch(0, 0, &mut player).is_empty());
         assert_eq!(pickups.all()[0].state, PickupState::Available);
@@ -316,7 +298,7 @@ mod tests {
         let ya = item_by_classname("item_armor_ya").unwrap().def();
         let ga = item_by_classname("item_armor_ga").unwrap().def();
         let shard = item_by_classname("item_armor_shard").unwrap().def();
-        let mut player = player_at([0.0; 3]);
+        let mut player = player_at(Vec3::ZERO);
         assert!(apply_item(&mut player, ya));
         assert_eq!(player.armor, 75.0);
         assert!(apply_item(&mut player, ya));
@@ -332,7 +314,7 @@ mod tests {
         let medium = item_by_classname("item_health_medium").unwrap().def();
         let small = item_by_classname("item_health_small").unwrap().def();
         let mega = item_by_classname("item_health_mega").unwrap().def();
-        let mut player = player_at([0.0; 3]);
+        let mut player = player_at(Vec3::ZERO);
         player.health = 90.0;
         assert!(apply_item(&mut player, medium));
         assert_eq!(player.health, 100.0);
@@ -346,7 +328,7 @@ mod tests {
     #[test]
     fn powerups_add_seconds() {
         let quad = item_by_classname("item_quad").unwrap().def();
-        let mut player = player_at([0.0; 3]);
+        let mut player = player_at(Vec3::ZERO);
         assert!(apply_item(&mut player, quad));
         assert_eq!(
             player

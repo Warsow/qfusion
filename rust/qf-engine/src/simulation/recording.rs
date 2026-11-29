@@ -7,11 +7,14 @@
 
 use std::fmt::{self, Write as _};
 
+use qf_math::Vec3;
+
 use super::player::{NoclipPlayer, StepError, TICK_DURATION};
 use super::pmove::{
     PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveStats, PmoveTouch, PmoveWorld,
-    PredictedEvent, TouchContext, Vec3, pmove, pmove_with_touch,
+    PredictedEvent, TouchContext, pmove, pmove_with_touch,
 };
+
 use super::walk::{ModeSimulation, MovementMode, TickLogEntry, WalkCommand};
 
 pub const FORMAT_NAME: &str = "qfusion-movement-recording";
@@ -294,12 +297,12 @@ impl Recording {
         let _ = writeln!(out, "tick_rate_hz {}", self.tick_rate_hz);
         let _ = writeln!(out, "touch_hook {}", u8::from(self.touch_hook));
         let _ = writeln!(out, "generator {}", self.generator);
-        let _ = writeln!(out, "start_origin {}", join(&s.origin));
-        let _ = writeln!(out, "start_velocity {}", join(&s.velocity));
-        let _ = writeln!(out, "start_view_angles {}", join(&s.view_angles));
+        let _ = writeln!(out, "start_origin {}", join(&s.origin.to_array()));
+        let _ = writeln!(out, "start_velocity {}", join(&s.velocity.to_array()));
+        let _ = writeln!(out, "start_view_angles {}", join(&s.view_angles.to_array()));
         let _ = writeln!(out, "start_view_height {}", s.view_height);
-        let _ = writeln!(out, "start_mins {}", join(&s.mins));
-        let _ = writeln!(out, "start_maxs {}", join(&s.maxs));
+        let _ = writeln!(out, "start_mins {}", join(&s.mins.to_array()));
+        let _ = writeln!(out, "start_maxs {}", join(&s.maxs.to_array()));
         let _ = writeln!(out, "start_flags {}", s.flags);
         let _ = writeln!(out, "start_pm_time {}", s.pm_time);
         let _ = writeln!(out, "start_gravity {}", s.gravity);
@@ -371,7 +374,7 @@ impl Recording {
             ));
         }
 
-        let mut state = PmoveState::new([0.0; 3]);
+        let mut state = PmoveState::new(Vec3::ZERO);
         state.stats = PmoveStats::default();
         let mut map = MapIdentity::default();
         let mut tick_rate_hz = 125;
@@ -402,12 +405,14 @@ impl Recording {
                 "tick_rate_hz" => tick_rate_hz = value.parse().map_err(|_| bad(key))?,
                 "touch_hook" => touch_hook = value == "1",
                 "generator" => generator = value.to_string(),
-                "start_origin" => state.origin = vec3(value).ok_or_else(|| bad(key))?,
-                "start_velocity" => state.velocity = vec3(value).ok_or_else(|| bad(key))?,
-                "start_view_angles" => state.view_angles = vec3(value).ok_or_else(|| bad(key))?,
+                "start_origin" => state.origin = Vec3::parse(value).ok_or_else(|| bad(key))?,
+                "start_velocity" => state.velocity = Vec3::parse(value).ok_or_else(|| bad(key))?,
+                "start_view_angles" => {
+                    state.view_angles = Vec3::parse(value).ok_or_else(|| bad(key))?
+                }
                 "start_view_height" => state.view_height = value.parse().map_err(|_| bad(key))?,
-                "start_mins" => state.mins = vec3(value).ok_or_else(|| bad(key))?,
-                "start_maxs" => state.maxs = vec3(value).ok_or_else(|| bad(key))?,
+                "start_mins" => state.mins = Vec3::parse(value).ok_or_else(|| bad(key))?,
+                "start_maxs" => state.maxs = Vec3::parse(value).ok_or_else(|| bad(key))?,
                 "start_flags" => state.flags = value.parse().map_err(|_| bad(key))?,
                 "start_pm_time" => state.pm_time = value.parse().map_err(|_| bad(key))?,
                 "start_gravity" => state.gravity = value.parse().map_err(|_| bad(key))?,
@@ -496,14 +501,6 @@ fn set_stat(stats: &mut PmoveStats, name: &str, value: i32) -> bool {
     true
 }
 
-fn vec3(text: &str) -> Option<Vec3> {
-    let values: Vec<f32> = text
-        .split_whitespace()
-        .map(|p| p.parse().ok().filter(|v: &f32| v.is_finite()))
-        .collect::<Option<_>>()?;
-    values.try_into().ok()
-}
-
 fn parse_tick(text: &str) -> Result<TickRecord, String> {
     let fields: Vec<&str> = text.split(',').collect();
     if fields.len() != TICK_COLUMNS.split(',').count() {
@@ -559,12 +556,12 @@ fn parse_tick(text: &str) -> Result<TickRecord, String> {
             angles: [num(&fields, 6)?, num(&fields, 7)?, num(&fields, 8)?],
         },
         result: TickResult {
-            origin: [float(&fields, 9)?, float(&fields, 10)?, float(&fields, 11)?],
-            velocity: [
+            origin: Vec3::new(float(&fields, 9)?, float(&fields, 10)?, float(&fields, 11)?),
+            velocity: Vec3::new(
                 float(&fields, 12)?,
                 float(&fields, 13)?,
                 float(&fields, 14)?,
-            ],
+            ),
             grounded: num::<u8>(&fields, 15)? != 0,
             flags: num(&fields, 16)?,
             pm_time: num(&fields, 17)?,
@@ -592,7 +589,7 @@ pub struct ScriptStep {
 /// crouch, dash, double jump and wall approach, with `yaw` as the initial heading.
 pub fn sample_script(yaw: f32) -> Vec<ScriptStep> {
     let at = |yaw: f32| WalkCommand {
-        view_angles: [0.0, yaw, 0.0],
+        view_angles: qf_math::ViewAngles::new(0.0, yaw, 0.0),
         ..WalkCommand::default()
     };
     let step = |ticks, command| ScriptStep { ticks, command };
@@ -607,7 +604,7 @@ pub fn sample_script(yaw: f32) -> Vec<ScriptStep> {
         step(
             50,
             WalkCommand {
-                view_angles: [5.0, yaw + 30.0, 0.0],
+                view_angles: qf_math::ViewAngles::new(5.0, yaw + 30.0, 0.0),
                 ..run
             },
         ),
@@ -616,7 +613,7 @@ pub fn sample_script(yaw: f32) -> Vec<ScriptStep> {
             80,
             WalkCommand {
                 right: -1.0,
-                view_angles: [0.0, yaw + 45.0, 0.0],
+                view_angles: qf_math::ViewAngles::new(0.0, yaw + 45.0, 0.0),
                 ..run
             },
         ),
@@ -727,9 +724,8 @@ mod tests {
                 let fraction = bottom_start / (bottom_start - bottom_end);
                 let mut trace = PmTrace::miss(end);
                 trace.fraction = fraction;
-                trace.end_position =
-                    std::array::from_fn(|i| start[i] + fraction * (end[i] - start[i]));
-                trace.plane_normal = [0.0, 0.0, 1.0];
+                trace.end_position = start.lerp(end, fraction);
+                trace.plane_normal = Vec3::Z;
                 trace.contents = 1;
                 trace.entity = 0;
                 trace
@@ -744,7 +740,7 @@ mod tests {
     }
 
     fn sample() -> Recording {
-        let mut state = PmoveState::new([10.0, -20.5, 60.25]);
+        let mut state = PmoveState::new(Vec3::new(10.0, -20.5, 60.25));
         state.stats.features = 0xffff;
         let mut recording = Recording {
             map: MapIdentity::of_bsp("floor", "maps/floor.bsp", b"bsp bytes"),
@@ -806,10 +802,10 @@ mod tests {
     fn trigger_ticks_apply_the_recorded_state() {
         let mut recording = sample();
         recording.ticks[10].result.trigger = true;
-        recording.ticks[10].result.velocity = [0.0, 0.0, 900.0];
+        recording.ticks[10].result.velocity = Vec3::new(0.0, 0.0, 900.0);
         recording.ticks[10].result.flags |= crate::simulation::pmove::PMF_JUMPPAD_TIME;
         let replayed = replay(&Floor, &PmoveRules::default(), &recording);
-        assert_eq!(replayed[10].velocity, [0.0, 0.0, 900.0]);
+        assert_eq!(replayed[10].velocity, Vec3::new(0.0, 0.0, 900.0));
         assert!(replayed[11].origin[2] > replayed[10].origin[2]);
     }
 

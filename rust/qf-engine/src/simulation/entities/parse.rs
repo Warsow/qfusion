@@ -1,7 +1,8 @@
 //! Entity lump key parsing shared by spawning and lookups.
 
+use qf_math::{Angles, Vec3};
+
 use crate::content::bsp::entities::Entity;
-use crate::simulation::pmove::{Vec3, angle_vectors};
 
 use super::Gametype;
 use super::components::{Links, Placement};
@@ -41,21 +42,21 @@ pub(super) fn passes_gametype_filter(entity: &Entity, gametype: &Gametype) -> bo
 
 /// `angles`, or the `angle` hack that only sets yaw.
 pub(super) fn entity_angles(entity: &Entity) -> Vec3 {
-    if let Some(angles) = entity.get("angles").and_then(parse_vec3) {
+    if let Some(angles) = entity.get("angles").and_then(Vec3::parse) {
         return angles;
     }
-    [0.0, entity.get("angle").map_or(0.0, atof), 0.0]
+    Vec3::new(0.0, entity.get("angle").map_or(0.0, atof), 0.0)
 }
 
 /// `G_SetMovedir`: yaw -1/-2 mean straight up/down.
 pub(super) fn movedir(entity: &Entity) -> Vec3 {
     let angles = entity_angles(entity);
-    if angles == [0.0, -1.0, 0.0] {
-        [0.0, 0.0, 1.0]
-    } else if angles == [0.0, -2.0, 0.0] {
-        [0.0, 0.0, -1.0]
+    if angles.to_array() == [0.0, -1.0, 0.0] {
+        Vec3::Z
+    } else if angles.to_array() == [0.0, -2.0, 0.0] {
+        -Vec3::Z
     } else {
-        angle_vectors(angles).0
+        Angles::from_array(angles.to_array()).to_vectors().forward
     }
 }
 
@@ -63,8 +64,8 @@ pub(super) fn movedir(entity: &Entity) -> Vec3 {
 pub(super) fn placement_of(entity: &Entity) -> Placement {
     let mut origin = entity
         .get("origin")
-        .and_then(parse_vec3)
-        .unwrap_or([0.0; 3]);
+        .and_then(Vec3::parse)
+        .unwrap_or(Vec3::ZERO);
     // info_teleport_destination is spawned 16 units lower than where it is placed.
     if class_is(entity, "info_teleport_destination") {
         origin[2] += 16.0;
@@ -89,16 +90,6 @@ pub(super) fn links_of(entity: &Entity) -> Links {
 /// `ent->wait * 1000` truncated to whole milliseconds.
 pub(super) fn seconds_to_ms(seconds: f32) -> i64 {
     (seconds * 1000.0) as i64
-}
-
-pub(super) fn parse_vec3(value: &str) -> Option<Vec3> {
-    let values: Vec<f32> = value
-        .split_ascii_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let vector: Vec3 = values.try_into().ok()?;
-    vector.iter().all(|v| v.is_finite()).then_some(vector)
 }
 
 /// `atof`: parses the longest numeric prefix, 0 when there is none.

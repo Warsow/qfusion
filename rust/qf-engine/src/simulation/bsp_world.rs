@@ -1,6 +1,8 @@
+use qf_math::Vec3;
+
 use crate::content::bsp::Bsp;
 
-use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld, Vec3};
+use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld};
 
 /// Static movement collision against world model 0 of a parsed BSP.
 ///
@@ -18,14 +20,20 @@ impl<'a> BspWorld<'a> {
 
 impl PmoveWorld for BspWorld<'_> {
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, contents_mask: u32) -> PmTrace {
-        let Ok(trace) = self.bsp.trace(start, end, mins, maxs, contents_mask) else {
+        let Ok(trace) = self.bsp.trace(
+            start.to_array(),
+            end.to_array(),
+            mins.to_array(),
+            maxs.to_array(),
+            contents_mask,
+        ) else {
             return PmTrace::miss(end);
         };
         let hit = trace.fraction < 1.0 || trace.start_solid;
         PmTrace {
             fraction: trace.fraction,
             end_position: trace.end_position,
-            plane_normal: trace.plane.map_or([0.0; 3], |plane| plane.normal),
+            plane_normal: trace.plane.map_or(Vec3::ZERO, |plane| plane.normal),
             surface_flags: trace.surface_flags,
             contents: trace.contents,
             entity: if hit { 0 } else { -1 },
@@ -35,9 +43,10 @@ impl PmoveWorld for BspWorld<'_> {
     }
 
     fn point_contents(&self, point: Vec3) -> u32 {
+        let pt = point.to_array();
         let inside = |mask: u32| {
             self.bsp
-                .trace(point, point, [0.0; 3], [0.0; 3], mask)
+                .trace(pt, pt, [0.0; 3], [0.0; 3], mask)
                 .map_or(
                     0,
                     |trace| if trace.start_solid { trace.contents } else { 0 },

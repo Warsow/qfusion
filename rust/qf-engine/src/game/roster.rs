@@ -11,12 +11,10 @@ use bevy_ecs::prelude::*;
 
 use super::combat::{Player, Team};
 use super::host::Value;
-
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Slot(usize);
+use crate::simulation::entities::Slot;
 
 #[derive(Component, Debug)]
-struct GamePlayer(Player);
+pub(crate) struct GamePlayer(pub(crate) Player);
 
 /// `set_movement_locked`: whether player movement input is frozen by the gametype.
 #[derive(Resource, Debug)]
@@ -60,13 +58,26 @@ impl<'w> Roster<'w> {
 
     /// Adds a player and returns its slot.
     pub fn add(&mut self, team: Team) -> usize {
-        let slot = self.len();
-        let entity = self
+        let slot = u8::try_from(self.len()).expect("maximum player slot count exceeded");
+        let existing = self
             .world
-            .spawn((Slot(slot), GamePlayer(Player::new(team))))
-            .id();
+            .query::<(Entity, &Slot)>()
+            .iter(self.world)
+            .find_map(|(entity, value)| (value.0 == slot).then_some(entity));
+        let entity = match existing {
+            Some(entity) => {
+                self.world
+                    .entity_mut(entity)
+                    .insert(GamePlayer(Player::new(team)));
+                entity
+            }
+            None => self
+                .world
+                .spawn((Slot(slot), GamePlayer(Player::new(team))))
+                .id(),
+        };
         self.world.resource_mut::<SlotIndex>().0.push(entity);
-        slot
+        usize::from(slot)
     }
 
     fn entity(&self, slot: usize) -> Option<Entity> {

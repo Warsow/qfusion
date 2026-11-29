@@ -1,10 +1,12 @@
 use std::time::Duration;
 
+use qf_math::{Angles, Vec3, ViewAngles, angle_to_short};
+
 use super::entities::{BrushModels, MapEntities, TriggerEvent};
 use super::player::{NoclipPlayer, PlayerCommand, StepError, TICK_DURATION};
 use super::pmove::{
     BUTTON_SPECIAL, PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveTouch,
-    PmoveWorld, PredictedEvent, angle_to_short, pmove, pmove_with_touch,
+    PmoveWorld, PredictedEvent, pmove, pmove_with_touch,
 };
 
 pub const MOVE_AXIS: f32 = 127.0;
@@ -21,14 +23,14 @@ pub struct WalkCommand {
     /// Dash, wall jump and double jump button.
     pub special: bool,
     /// Pitch (positive looks up), yaw and roll in degrees.
-    pub view_angles: [f32; 3],
+    pub view_angles: ViewAngles,
 }
 
 /// Walking player driven by the shared `pmove` implementation at the fixed tick.
 #[derive(Clone, Debug)]
 pub struct WalkPlayer {
     pub state: PmoveState,
-    pub view_angles: [f32; 3],
+    pub view_angles: ViewAngles,
     pub rules: PmoveRules,
     /// Movement events produced by ticks since the last [`ModeSimulation::take_events`].
     pub events: Vec<PredictedEvent>,
@@ -62,7 +64,7 @@ impl WalkPlayer {
         }
     }
 
-    pub fn eye_position(&self) -> [f32; 3] {
+    pub fn eye_position(&self) -> Vec3 {
         let mut eye = self.state.origin;
         eye[2] += self.state.view_height;
         eye
@@ -95,7 +97,7 @@ impl WalkPlayer {
     ) -> Result<TickOutcome, StepError> {
         let values = [command.forward, command.right, command.up]
             .into_iter()
-            .chain(command.view_angles);
+            .chain(command.view_angles.to_array());
         if !values.into_iter().all(f32::is_finite) {
             return Err(StepError::NonFiniteInput);
         }
@@ -103,12 +105,11 @@ impl WalkPlayer {
 
         self.view_angles = command.view_angles;
         // Legacy pitch is positive downward.
-        let angles = [
-            -command.view_angles[0],
-            command.view_angles[1],
-            command.view_angles[2],
-        ]
-        .map(|angle| angle_to_short(angle) as i16);
+        let angles = command
+            .view_angles
+            .to_entity()
+            .to_array()
+            .map(|angle| angle_to_short(angle) as i16);
         let pm_command = PmoveCommand {
             msec: TICK_DURATION.as_millis() as u8,
             buttons: if command.special { BUTTON_SPECIAL } else { 0 },
@@ -170,15 +171,15 @@ impl MovementMode {
     }
 
     /// Velocity in units per second; noclip has none and reports zero.
-    pub fn velocity(&self) -> [f32; 3] {
+    pub fn velocity(&self) -> Vec3 {
         match self {
-            Self::Noclip(_) => [0.0; 3],
+            Self::Noclip(_) => Vec3::ZERO,
             Self::Walk(player) => player.state.velocity,
         }
     }
 
     /// Pose for rendering: eye position and view angles.
-    pub fn view(&self) -> ([f32; 3], [f32; 3]) {
+    pub fn view(&self) -> (Vec3, ViewAngles) {
         match self {
             Self::Noclip(player) => {
                 let mut eye = player.position;
@@ -357,8 +358,8 @@ impl ModeSimulation {
                             .iter()
                             .any(|event| matches!(event, TriggerEvent::Teleport { .. }))
                     {
-                        let angles = player.state.view_angles;
-                        player.view_angles = [-angles[0], angles[1], angles[2]];
+                        player.view_angles =
+                            Angles::from_array(player.state.view_angles.to_array()).to_view();
                     }
                     self.trigger_events.extend(events);
                 }
@@ -388,16 +389,10 @@ impl ModeSimulation {
 struct NoModels;
 
 impl BrushModels for NoModels {
-    fn model_bounds(&self, _model: usize) -> Option<([f32; 3], [f32; 3])> {
+    fn model_bounds(&self, _model: usize) -> Option<(Vec3, Vec3)> {
         None
     }
-    fn box_touches_model(
-        &self,
-        _model: usize,
-        _origin: [f32; 3],
-        _mins: [f32; 3],
-        _maxs: [f32; 3],
-    ) -> bool {
+    fn box_touches_model(&self, _model: usize, _origin: Vec3, _mins: Vec3, _maxs: Vec3) -> bool {
         false
     }
 }

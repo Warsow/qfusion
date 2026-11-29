@@ -141,7 +141,7 @@ fn sample(args: &Args) -> Result<i32, String> {
         .map_or_else(|| entry.clone(), |s| s.to_string_lossy().into_owned());
     let mut spawn = NoclipPlayer::spawn(&bsp.parsed_entities)
         .map_err(|e| format!("map has no usable spawn point: {e:?}"))?;
-    spawn.view_angles = [0.0, args.yaw, 0.0];
+    spawn.view_angles = qf_math::ViewAngles::new(0.0, args.yaw, 0.0);
     let world = BspWorld::new(&bsp);
     let recording = record_script(
         &world,

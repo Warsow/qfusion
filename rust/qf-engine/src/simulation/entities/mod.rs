@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bevy_ecs::prelude::World;
+use qf_math::{Angles, Bounds, Pose, Vec3, ViewAngles};
 
 use crate::content::bsp::entities::Entity;
 use crate::content::bsp::{ModelPose, Trace, TracePlane};
@@ -40,8 +41,9 @@ const CONTENT_SOLID: u32 = super::pmove::CONTENTS_SOLID;
 use super::player::StepError;
 #[cfg(test)]
 use super::pmove::{PMF_ON_GROUND, PMF_TIME_TELEPORT, PmEvent, PmType};
-use super::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext, Vec3};
+use super::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext};
 use super::walk::{TickOutcome, WalkCommand, WalkPlayer};
+use crate::game::roster::GamePlayer;
 use crate::game::{Inventory, PlayerInput, Projectile, WeaponEvent};
 
 mod components;
@@ -61,6 +63,8 @@ mod spawn;
 #[cfg(test)]
 mod tests;
 mod weapons;
+
+pub(crate) use components::Slot;
 
 #[cfg(test)]
 use parse::atof;
@@ -135,9 +139,10 @@ pub trait BrushModels {
     ) -> Option<Trace> {
         let (bmins, bmaxs) = self.model_bounds(index)?;
         let (start, end, mins, maxs) = sweep;
+        let origin = pose.origin;
         Some(sweep_box(
-            std::array::from_fn(|axis| bmins[axis] + pose.origin[axis] - maxs[axis]),
-            std::array::from_fn(|axis| bmaxs[axis] + pose.origin[axis] - mins[axis]),
+            bmins + origin - maxs,
+            bmaxs + origin - mins,
             start,
             end,
         ))
@@ -157,19 +162,19 @@ fn sweep_box(lo: Vec3, hi: Vec3, start: Vec3, end: Vec3) -> Trace {
         start_solid: false,
         all_solid: false,
     };
-    let inside = |point: Vec3| (0..3).all(|axis| point[axis] > lo[axis] && point[axis] < hi[axis]);
-    if inside(start) {
+    let bounds = Bounds::new(lo, hi);
+    if bounds.contains_open(start) {
         return Trace {
             fraction: 0.0,
             end_position: start,
             contents: CONTENT_SOLID,
             start_solid: true,
-            all_solid: inside(end),
+            all_solid: bounds.contains_open(end),
             ..miss
         };
     }
     let (mut enter, mut leave) = (f32::NEG_INFINITY, f32::INFINITY);
-    let mut normal = [0.0; 3];
+    let mut normal = Vec3::ZERO;
     for axis in 0..3 {
         let delta = end[axis] - start[axis];
         if delta == 0.0 {
@@ -187,7 +192,7 @@ fn sweep_box(lo: Vec3, hi: Vec3, start: Vec3, end: Vec3) -> Trace {
         let t_far = (far - start[axis]) / delta;
         if t_near > enter {
             enter = t_near;
-            normal = [0.0; 3];
+            normal = Vec3::ZERO;
             normal[axis] = sign;
         }
         leave = leave.min(t_far);
@@ -195,36 +200,34 @@ fn sweep_box(lo: Vec3, hi: Vec3, start: Vec3, end: Vec3) -> Trace {
     if enter >= leave || !(0.0..1.0).contains(&enter) {
         return miss;
     }
-    let length = length_of(sub_v(end, start));
+    let length = (end - start).length();
     let fraction = (enter - EPSILON / length.max(EPSILON)).max(0.0);
     Trace {
         fraction,
-        end_position: std::array::from_fn(|axis| {
-            start[axis] + (end[axis] - start[axis]) * fraction
-        }),
+        end_position: start.lerp(end, fraction),
         plane: Some(TracePlane { normal, dist: 0.0 }),
         contents: CONTENT_SOLID,
         ..miss
     }
 }
 
-fn sub_v(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|axis| a[axis] - b[axis])
-}
-
-fn length_of(a: Vec3) -> f32 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
 impl BrushModels for crate::content::bsp::Bsp {
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
-        self.models.get(index).map(|model| (model.mins, model.maxs))
+        self.models
+            .get(index)
+            .map(|model| (Vec3::from_array(model.mins), Vec3::from_array(model.maxs)))
     }
 
     fn box_touches_model(&self, index: usize, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
         // MASK_ALL: trigger brushes carry no solid contents.
-        self.box_touches_model(index, origin, mins, maxs, u32::MAX)
-            .unwrap_or(false)
+        self.box_touches_model(
+            index,
+            origin.to_array(),
+            mins.to_array(),
+            maxs.to_array(),
+            u32::MAX,
+        )
+        .unwrap_or(false)
     }
 
     fn trace_model(
@@ -235,8 +238,18 @@ impl BrushModels for crate::content::bsp::Bsp {
         mask: u32,
     ) -> Option<Trace> {
         let (start, end, mins, maxs) = sweep;
-        self.trace_model(index, pose, (start, end, mins, maxs), mask)
-            .ok()
+        self.trace_model(
+            index,
+            pose,
+            (
+                start.to_array(),
+                end.to_array(),
+                mins.to_array(),
+                maxs.to_array(),
+            ),
+            mask,
+        )
+        .ok()
     }
 }
 
@@ -354,10 +367,12 @@ pub struct MoverPose {
 impl MoverPose {
     /// Maps a point in the model's own space to world space.
     pub fn local_to_world(&self, local: Vec3) -> Vec3 {
-        let [forward, left, up] = movers::axis_rows(self.angles);
-        std::array::from_fn(|i| {
-            self.origin[i] + forward[i] * local[0] + left[i] * local[1] + up[i] * local[2]
-        })
+        let axis = Angles::from_array(self.angles.to_array()).to_axis();
+        Pose {
+            origin: self.origin,
+            axis: Some(axis),
+        }
+        .local_to_world_point(local)
     }
 }
 
@@ -419,11 +434,68 @@ impl MapEntities {
     /// Sets the match seed that [`Self::rng_stream`] derives from.
     pub fn set_seed(&mut self, seed: u64) {
         self.world.resource_mut::<components::SimRng>().seed = seed;
+        self.world.insert_resource(components::ScriptRng::new(seed));
+    }
+
+    /// Advances the scripted gametype RNG held in the ECS world.
+    pub(crate) fn script_rng_below(&mut self, count: usize) -> usize {
+        self.world
+            .resource_mut::<components::ScriptRng>()
+            .rng
+            .below(count)
+    }
+
+    /// Copies gametype-owned player fields into the physics/weapon components
+    /// immediately before a tick. It does not create a second player entity.
+    pub(crate) fn sync_gametype_to_physics(&mut self) {
+        let players = players::in_slot_order(&mut self.world);
+        for (_, entity) in players {
+            let Some(game) = self.world.get::<GamePlayer>(entity) else {
+                continue;
+            };
+            let inventory = game.0.inventory.clone();
+            let alive = game.0.alive;
+            self.world
+                .entity_mut(entity)
+                .insert((inventory, weapons::Alive(alive)));
+        }
+    }
+
+    /// Writes physics, inventory and alive results back to the gametype view
+    /// component on the same ECS entity after a tick.
+    pub(crate) fn sync_physics_to_gametype(&mut self) {
+        let players = players::in_slot_order(&mut self.world);
+        for (_, entity) in players {
+            let Some(walker) = self.world.get::<players::Walker>(entity) else {
+                continue;
+            };
+            let origin = walker.0.state.origin;
+            let velocity = walker.0.state.velocity;
+            let view_angles = walker.0.view_angles;
+            let inventory = self
+                .world
+                .get::<Inventory>(entity)
+                .cloned()
+                .unwrap_or_default();
+            let alive = self
+                .world
+                .get::<weapons::Alive>(entity)
+                .is_none_or(|alive| alive.0);
+            let Some(mut game) = self.world.get_mut::<GamePlayer>(entity) else {
+                continue;
+            };
+            game.0.origin = origin;
+            game.0.velocity = velocity;
+            game.0.pitch = view_angles.pitch;
+            game.0.yaw = view_angles.yaw;
+            game.0.inventory = inventory;
+            game.0.alive = alive;
+        }
     }
 
     /// Deterministic generator for `(current tick, purpose)`; independent of any
     /// other consumer's draws.
-    pub fn rng_stream(&self, purpose: u32) -> crate::game::vec::Rng {
+    pub fn rng_stream(&self, purpose: u32) -> crate::game::Rng {
         let tick = self.tick();
         self.world
             .resource::<components::SimRng>()
@@ -435,7 +507,7 @@ impl MapEntities {
         hash::state_hash(&self.world)
     }
 
-    /// The shared ECS world, for the gametype roster that lives beside the map entities.
+    /// Mutable ECS world access for engine-owned adapters.
     pub(crate) fn world_mut(&mut self) -> &mut World {
         &mut self.world
     }
@@ -653,6 +725,25 @@ impl MapEntities {
         }
     }
 
+    /// Replaces the authoritative ECS player pose, used by the legacy adapter and
+    /// spawn/teleport APIs until the client stops copying host motion.
+    pub(crate) fn set_player_motion(
+        &mut self,
+        slot: u8,
+        origin: Vec3,
+        velocity: Vec3,
+        yaw: f32,
+        pitch: f32,
+    ) {
+        if let Some(entity) = players::entity_of(&mut self.world, slot)
+            && let Some(mut walker) = self.world.get_mut::<players::Walker>(entity)
+        {
+            walker.0.state.origin = origin;
+            walker.0.state.velocity = velocity;
+            walker.0.view_angles = ViewAngles::new(pitch, yaw, 0.0);
+        }
+    }
+
     pub fn noclip(&mut self, slot: u8) -> bool {
         players::entity_of(&mut self.world, slot)
             .and_then(|entity| self.world.get::<players::Noclip>(entity))
@@ -703,6 +794,7 @@ impl MapEntities {
         {
             let mut run = self.world.resource_mut::<schedule::Run>();
             run.players = true;
+            run.thinks = true;
             run.movers = true;
         }
         schedule::run(&mut self.world, Some(models), Some(collision));

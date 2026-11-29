@@ -7,6 +7,7 @@ edition = "2024"
 image = { version = "0.25", default-features = false, features = ["png"] }
 qf-audio = { path = "../qf-audio" }
 qf-engine = { path = "../qf-engine" }
+qf-math = { path = "../qf-math", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 pollster = "1.0.1"
 wgpu = "30.0.1"

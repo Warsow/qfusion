@@ -13,8 +13,11 @@ Automated workspace checks (`cargo fmt --all -- --check`, `cargo clippy --worksp
 The installed `wbomb1` map was parsed through the engine smoke test and BSP inspector.
 
 ## Bomb and Defuse (local)
-
 By default the client runs the engine's Bomb and Defuse gametype with the player on a team (`--team alpha|beta`, `--freeplay` disables). The HUD shows score, round state, clock, role, bomb status/progress, health and armor. Keys: G drop bomb, K suicide, T switch team. No weapon firing yet. Logic lives in `bomb.rs` (no GPU types, unit tested).
+
+In Bomb mode, `qf-client` now drives the gametype through `GameHost`/`Sim` rather than copying
+pose and damage state between `LocalSim` and `BombSession` every frame. Freeplay still uses
+`LocalSim` independently.
 
 ## Runtime limitations
 

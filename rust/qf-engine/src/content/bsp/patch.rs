@@ -5,6 +5,8 @@
 //! `source/common/facilities/cm_q3bsp.cpp`. Everything here is GPU independent
 //! and deterministic.
 
+use qf_math::{Bounds, Vec3};
+
 use super::Plane;
 
 /// Legacy `SUBDIVISIONS_DEFAULT` (the `r_subdivisions` default) used for render meshes.
@@ -29,56 +31,20 @@ pub fn valid_control_points(cp: [i32; 2], num_verts: i32) -> bool {
         && (cp[0] as i64) * (cp[1] as i64) <= num_verts as i64
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn avg(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        (a[0] + b[0]) * 0.5,
-        (a[1] + b[1]) * 0.5,
-        (a[2] + b[2]) * 0.5,
-    ]
-}
-
-/// Normalizes in place and returns the original length (0 leaves the vector untouched).
-pub fn normalize(v: &mut [f32; 3]) -> f32 {
-    let length = dot(*v, *v).sqrt();
-    if length > 0.0 {
-        let inverse = 1.0 / length;
-        v.iter_mut().for_each(|c| *c *= inverse);
-    }
-    length
-}
-
-fn flatness_test(maxflat2: f32, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], depth: u32) -> u32 {
-    let mut n = sub(p2, p0);
-    if normalize(&mut n) == 0.0 {
+fn flatness_test(maxflat2: f32, p0: Vec3, p1: Vec3, p2: Vec3, depth: u32) -> u32 {
+    let mut n = p2 - p0;
+    if n.normalize() == 0.0 {
         return 0;
     }
-    let mut t = sub(p1, p0);
-    let d = -dot(t, n);
-    for k in 0..3 {
-        t[k] += n[k] * d;
-    }
-    if dot(t, t) < maxflat2 || depth >= MAX_FLATNESS {
+    let mut t = p1 - p0;
+    let d = -t.dot(n);
+    t += n * d;
+    if t.length_squared() < maxflat2 || depth >= MAX_FLATNESS {
         return 0;
     }
-    let v1 = avg(p1, p0);
-    let v2 = avg(p2, p1);
-    let v3 = avg(v1, v2);
+    let v1 = p1.avg(p0);
+    let v2 = p2.avg(p1);
+    let v3 = v1.avg(v2);
     let ft0 = flatness_test(maxflat2, p0, v1, v3, depth + 1);
     let ft1 = flatness_test(maxflat2, v3, v2, p2, depth + 1);
     1 + ft0.max(ft1)
@@ -96,12 +62,24 @@ pub fn flatness(maxflat: f32, points: &[[f32; 3]], cp: [usize; 2]) -> [u32; 2] {
             let p = v * w + u;
             for row in 0..3 {
                 let b = p + row * w;
-                let i = flatness_test(maxflat2, points[b], points[b + 1], points[b + 2], 0);
+                let i = flatness_test(
+                    maxflat2,
+                    Vec3::from_array(points[b]),
+                    Vec3::from_array(points[b + 1]),
+                    Vec3::from_array(points[b + 2]),
+                    0,
+                );
                 flat[0] = flat[0].max(i);
             }
             for col in 0..3 {
                 let b = p + col;
-                let i = flatness_test(maxflat2, points[b], points[b + w], points[b + 2 * w], 0);
+                let i = flatness_test(
+                    maxflat2,
+                    Vec3::from_array(points[b]),
+                    Vec3::from_array(points[b + w]),
+                    Vec3::from_array(points[b + 2 * w]),
+                    0,
+                );
                 flat[1] = flat[1].max(i);
             }
             u += 2;
@@ -169,16 +147,17 @@ pub fn evaluate<const N: usize>(
 }
 
 fn linear_deviation(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> f32 {
-    let mut dir = sub(v1, v0);
-    normalize(&mut dir);
-    let along = dot(sub(v2, v0), dir);
-    let proj = [
-        v0[0] + dir[0] * along,
-        v0[1] + dir[1] * along,
-        v0[2] + dir[2] * along,
-    ];
-    let d = sub(v2, proj);
-    dot(d, d)
+    let (v0, v1, v2) = (
+        Vec3::from_array(v0),
+        Vec3::from_array(v1),
+        Vec3::from_array(v2),
+    );
+    let mut dir = v1 - v0;
+    dir.normalize();
+    let along = (v2 - v0).dot(dir);
+    let proj = v0.ma(along, dir);
+    let d = v2 - proj;
+    d.length_squared()
 }
 
 /// Finds grid columns and rows that are straight lines between their neighbours
@@ -268,7 +247,9 @@ pub fn tessellate_lit(
     let (cols, rows) = kept_rows_columns(&grid, size);
     let mut normals_grid = select(&evaluate(normals, cp, step), size[0], &cols, &rows);
     for n in &mut normals_grid {
-        normalize(n);
+        let mut v = Vec3::from_array(*n);
+        v.normalize();
+        *n = v.to_array();
     }
     PatchGrid {
         size: [cols.len(), rows.len()],
@@ -297,8 +278,7 @@ pub fn grid_indices(size: [usize; 2]) -> Vec<u32> {
 #[derive(Debug, Clone)]
 pub struct PatchFacet {
     pub planes: Vec<Plane>,
-    pub mins: [f32; 3],
-    pub maxs: [f32; 3],
+    pub bounds: Bounds,
 }
 
 /// Collision data for one patch face.
@@ -307,8 +287,7 @@ pub struct PatchCollide {
     pub face: usize,
     pub shader: usize,
     pub contents: i32,
-    pub mins: [f32; 3],
-    pub maxs: [f32; 3],
+    pub bounds: Bounds,
     pub facets: Vec<PatchFacet>,
 }
 
@@ -342,22 +321,27 @@ fn snap_plane(normal: &mut [f32; 3], dist: &mut f32) {
 
 /// `CM_CreateFacetFromPoints`: `verts` is a triangle or a coplanar quad.
 fn create_facet(verts: &[[f32; 3]]) -> Option<PatchFacet> {
-    let mut normal = cross(sub(verts[2], verts[0]), sub(verts[1], verts[0]));
-    normalize(&mut normal);
-    let mut dist = dot(verts[0], normal);
-    if compare_planes(normal, dist, [0.0; 3], 0.0) {
+    let p = |idx: usize| Vec3::from_array(verts[idx]);
+    let mut normal = (p(2) - p(0)).cross(p(1) - p(0));
+    normal.normalize();
+    let mut dist = p(0).dot(normal);
+    if compare_planes(normal.to_array(), dist, [0.0; 3], 0.0) {
         return None;
     }
     if verts.len() > 3 {
-        let d = dot(verts[3], normal) - dist;
+        let d = p(3).dot(normal) - dist;
         if !(-0.1..=0.1).contains(&d) {
             return None;
         }
     }
 
     let mut planes: Vec<Plane> = Vec::with_capacity(MAX_FACET_PLANES);
-    snap_plane(&mut normal, &mut dist);
-    planes.push(Plane { normal, dist });
+    let mut normal_arr = normal.to_array();
+    snap_plane(&mut normal_arr, &mut dist);
+    planes.push(Plane {
+        normal: normal_arr,
+        dist,
+    });
 
     let mut mins = [f32::MAX; 3];
     let mut maxs = [f32::MIN; 3];
@@ -382,37 +366,42 @@ fn create_facet(verts: &[[f32; 3]]) -> Option<PatchFacet> {
 
     'edges: for i in 0..verts.len() {
         let j = (i + 1) % verts.len();
-        let mut edge = sub(verts[i], verts[j]);
-        if normalize(&mut edge) < 0.5 {
+        let mut edge = p(i) - p(j);
+        if edge.normalize() < 0.5 {
             continue;
         }
-        snap_vector(&mut edge);
-        if edge.iter().any(|&c| c == 1.0 || c == -1.0) {
+        let mut edge_arr = edge.to_array();
+        snap_vector(&mut edge_arr);
+        if edge_arr.iter().any(|&c| c == 1.0 || c == -1.0) {
             continue;
         }
+        let edge = Vec3::from_array(edge_arr);
         for axis in 0..3 {
             for dir in [-1.0f32, 1.0] {
-                let mut axial = [0.0; 3];
+                let mut axial = Vec3::ZERO;
                 axial[axis] = dir;
-                let mut n = cross(edge, axial);
-                if normalize(&mut n) < 0.5 {
+                let mut n = edge.cross(axial);
+                if n.normalize() < 0.5 {
                     continue;
                 }
-                let d = dot(verts[i], n);
+                let d = p(i).dot(n);
                 if planes
                     .iter()
-                    .any(|p| compare_planes(p.normal, p.dist, n, d))
+                    .any(|pl| compare_planes(pl.normal, pl.dist, n.to_array(), d))
                 {
                     continue;
                 }
                 let outer = verts
                     .iter()
                     .enumerate()
-                    .all(|(k, v)| k == i || dot(*v, n) - d <= 0.1);
+                    .all(|(k, v)| k == i || Vec3::from_array(*v).dot(n) - d <= 0.1);
                 if !outer {
                     continue;
                 }
-                planes.push(Plane { normal: n, dist: d });
+                planes.push(Plane {
+                    normal: n.to_array(),
+                    dist: d,
+                });
                 if planes.len() >= MAX_FACET_PLANES {
                     break 'edges;
                 }
@@ -427,7 +416,10 @@ fn create_facet(verts: &[[f32; 3]]) -> Option<PatchFacet> {
         mins[k] -= 1.0;
         maxs[k] += 1.0;
     }
-    Some(PatchFacet { planes, mins, maxs })
+    Some(PatchFacet {
+        planes,
+        bounds: Bounds::new(Vec3::from_array(mins), Vec3::from_array(maxs)),
+    })
 }
 
 /// `CM_CreatePatch`: builds collision facets for a control grid. `None` when no

@@ -8,12 +8,14 @@
 //! [`WeaponEvent`]s. Damage is only reported: whoever owns health applies it.
 
 use bevy_ecs::prelude::*;
+use qf_math::Vec3;
 
 use crate::game::firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
 use crate::game::inventory::Inventory;
 use crate::simulation::player::TICK_DURATION;
 
 use super::components::{Level, Outbox, SimRng};
+use super::movers::MoverWorld;
 use super::players::{Walker, in_slot_order};
 use super::schedule::Borrowed;
 
@@ -64,25 +66,31 @@ pub(super) fn step(world: &mut World) {
         let Some(walker) = world.get::<Walker>(entity) else {
             continue;
         };
+        let angles = walker.0.view_angles.to_entity();
         combatants[usize::from(slot)] = Combatant {
             alive: world.get::<Alive>(entity).is_none_or(|alive| alive.0),
             origin: walker.0.state.origin,
-            yaw: walker.0.view_angles[1],
-            pitch: -walker.0.view_angles[0],
+            yaw: angles.yaw,
+            pitch: angles.pitch,
             inventory: world.get::<Inventory>(entity).cloned().unwrap_or_default(),
             input: world
                 .get::<WeaponCmd>(entity)
                 .map_or_else(Default::default, |c| c.0),
-            impulse: [0.0; 3],
+            impulse: Vec3::ZERO,
         };
     }
 
     let mut weapons = Weapons::from_parts(existing, next_id);
     let events = {
         let borrowed = world.resource::<Borrowed>();
+        let spatial = MoverWorld::new(
+            borrowed.world(),
+            borrowed.models(),
+            super::movers::poses(world),
+        );
         weapons.step(
             &mut combatants,
-            borrowed.world(),
+            &spatial,
             seed,
             tick,
             TICK_DURATION.as_millis() as u32,
@@ -94,9 +102,7 @@ pub(super) fn step(world: &mut World) {
         let mut entity = world.entity_mut(entity);
         entity.insert((combatant.inventory, WeaponCmd(combatant.input)));
         if let Some(mut walker) = entity.get_mut::<Walker>() {
-            for axis in 0..3 {
-                walker.0.state.velocity[axis] += combatant.impulse[axis];
-            }
+            walker.0.state.velocity += combatant.impulse;
         }
     }
     sync_shots(world, weapons);

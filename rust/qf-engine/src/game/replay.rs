@@ -13,9 +13,10 @@
 
 use std::fmt::{self, Write as _};
 
+use qf_math::Vec3;
+
 use super::combat::Team;
 use super::host::{GameError, GameHost, TICK_MS};
-use crate::simulation::pmove::Vec3;
 
 pub const FORMAT_NAME: &str = "qfusion-game-recording";
 pub const FORMAT_VERSION: u32 = 1;
@@ -304,8 +305,8 @@ impl GameLog {
                 }
                 "motion" => log.ops.push(Op::Motion {
                     id: int(1)?,
-                    origin: [float(2)?, float(3)?, float(4)?],
-                    velocity: [float(5)?, float(6)?, float(7)?],
+                    origin: Vec3::new(float(2)?, float(3)?, float(4)?),
+                    velocity: Vec3::new(float(5)?, float(6)?, float(7)?),
                     yaw: float(8)?,
                     pitch: float(9)?,
                 }),

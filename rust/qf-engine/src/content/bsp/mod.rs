@@ -799,8 +799,7 @@ impl Bsp {
                     face: index,
                     shader: f.shader as usize,
                     contents: shader.contents,
-                    mins,
-                    maxs,
+                    bounds: qf_math::Bounds::new(mins.into(), maxs.into()),
                     facets,
                 });
             }

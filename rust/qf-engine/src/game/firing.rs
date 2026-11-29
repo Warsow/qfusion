@@ -6,14 +6,16 @@
 //! host routes `Damage` events through the script's `on_damage` rule hook. Knockback is
 //! accumulated in [`Combatant::impulse`] for whoever owns movement to consume.
 
+use qf_math::{Angles, Bounds, Vec3};
+
 use super::inventory::Inventory;
-use super::vec::{Bounds, Rng, add, dot, length, scale, sub};
+use super::rng::Rng;
 use super::weapons::WeaponId;
-use crate::simulation::pmove::{CONTENTS_SOLID, PmoveWorld, Vec3};
+use crate::simulation::pmove::{CONTENTS_SOLID, PmoveWorld};
 
 pub const EYE_HEIGHT: f32 = 22.0;
-pub const PLAYER_MINS: Vec3 = [-16.0, -16.0, -24.0];
-pub const PLAYER_MAXS: Vec3 = [16.0, 16.0, 40.0];
+pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
+pub const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
 
 /// Legacy `G_KnockBackPush`: `1000 * knockback / mass` with the default mass of 200.
 const KNOCKBACK_PUSH: f32 = 1000.0 / 200.0;
@@ -53,12 +55,7 @@ pub struct Combatant {
 
 impl Combatant {
     pub fn forward(&self) -> Vec3 {
-        let (yaw, pitch) = (self.yaw.to_radians(), self.pitch.to_radians());
-        [
-            pitch.cos() * yaw.cos(),
-            pitch.cos() * yaw.sin(),
-            -pitch.sin(),
-        ]
+        Angles::new(self.pitch, self.yaw, 0.0).to_vectors().forward
     }
 }
 
@@ -121,52 +118,6 @@ struct Hit {
     victim: Option<usize>,
 }
 
-fn normalize(vector: Vec3) -> Vec3 {
-    let len = length(vector);
-    if len < 1e-6 {
-        [0.0, 0.0, 1.0]
-    } else {
-        scale(vector, 1.0 / len)
-    }
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
-    add(a, scale(sub(b, a), t))
-}
-
-/// Entry fraction of the segment into the box, `None` if it misses.
-fn segment_box(start: Vec3, end: Vec3, bounds: &Bounds) -> Option<f32> {
-    let (mut near, mut far) = (0.0_f32, 1.0_f32);
-    for axis in 0..3 {
-        let delta = end[axis] - start[axis];
-        if delta.abs() < 1e-9 {
-            if start[axis] < bounds.mins[axis] || start[axis] > bounds.maxs[axis] {
-                return None;
-            }
-            continue;
-        }
-        let mut t0 = (bounds.mins[axis] - start[axis]) / delta;
-        let mut t1 = (bounds.maxs[axis] - start[axis]) / delta;
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        near = near.max(t0);
-        far = far.min(t1);
-        if near > far {
-            return None;
-        }
-    }
-    Some(near)
-}
-
 fn sweep(
     players: &[Combatant],
     world: &dyn PmoveWorld,
@@ -174,7 +125,7 @@ fn sweep(
     start: Vec3,
     end: Vec3,
 ) -> Hit {
-    let trace = world.trace(start, [0.0; 3], [0.0; 3], end, CONTENTS_SOLID);
+    let trace = world.trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_SOLID);
     let mut hit = Hit {
         fraction: trace.fraction,
         point: if trace.fraction >= 1.0 {
@@ -190,13 +141,13 @@ fn sweep(
             continue;
         }
         let bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
-        if let Some(fraction) = segment_box(start, end, &bounds)
+        if let Some(fraction) = bounds.intersect_segment(start, end)
             && fraction < hit.fraction
         {
             hit = Hit {
                 fraction,
-                point: lerp(start, end, fraction),
-                normal: normalize(sub(start, end)),
+                point: start.lerp(end, fraction),
+                normal: (start - end).normalized_or(Vec3::Z),
                 victim: Some(index),
             };
         }
@@ -207,7 +158,7 @@ fn sweep(
 fn push(player: &mut Combatant, direction: Vec3, knockback: f32) {
     let knockback = knockback.min(MAX_KNOCKBACK);
     if knockback > 0.0 {
-        player.impulse = add(player.impulse, scale(direction, knockback * KNOCKBACK_PUSH));
+        player.impulse += direction * (knockback * KNOCKBACK_PUSH);
     }
 }
 
@@ -216,7 +167,7 @@ fn signed(rng: &mut Rng) -> f32 {
 }
 
 fn muzzle(player: &Combatant) -> Vec3 {
-    add(player.origin, [0.0, 0.0, EYE_HEIGHT])
+    player.origin + Vec3::new(0.0, 0.0, EYE_HEIGHT)
 }
 
 /// Radius damage around `center` with linear falloff to the nearest point of each
@@ -240,13 +191,19 @@ fn splash(
         }
         let bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
         let nearest =
-            [0, 1, 2].map(|axis| center[axis].clamp(bounds.mins[axis], bounds.maxs[axis]));
-        let distance = length(sub(nearest, center));
+            Vec3::from_fn(|axis| center[axis].clamp(bounds.mins[axis], bounds.maxs[axis]));
+        let distance = (nearest - center).length();
         if distance >= def.splash_radius {
             continue;
         }
         if world
-            .trace(center, [0.0; 3], [0.0; 3], bounds.center(), CONTENTS_SOLID)
+            .trace(
+                center,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                bounds.center(),
+                CONTENTS_SOLID,
+            )
             .fraction
             < 1.0
         {
@@ -258,7 +215,11 @@ fn splash(
         if index == owner {
             damage *= def.self_damage_ratio;
         }
-        push(player, normalize(sub(bounds.center(), center)), knockback);
+        push(
+            player,
+            (bounds.center() - center).normalized_or(Vec3::Z),
+            knockback,
+        );
         if damage > 0.0 {
             events.push(WeaponEvent::Damage {
                 victim: index,
@@ -299,7 +260,7 @@ fn detonate(
         victim,
     });
     // Back the blast off the surface so it is not centered inside the wall.
-    let center = add(point, scale(normal, 1.0));
+    let center = point + normal;
     splash(players, world, weapon, owner, center, victim, events);
 }
 
@@ -405,17 +366,17 @@ impl Weapons {
         if def.is_projectile() {
             let spawn = world.trace(
                 start,
-                [0.0; 3],
-                [0.0; 3],
-                add(start, scale(forward, PROJECTILE_PRESTEP)),
+                Vec3::ZERO,
+                Vec3::ZERO,
+                start + forward * PROJECTILE_PRESTEP,
                 CONTENTS_SOLID,
             );
             let origin = if spawn.fraction >= 1.0 {
-                add(start, scale(forward, PROJECTILE_PRESTEP))
+                start + forward * PROJECTILE_PRESTEP
             } else {
                 spawn.end_position
             };
-            let velocity = scale(forward, def.speed);
+            let velocity = forward * def.speed;
             let id = self.next_id;
             self.next_id += 1;
             self.projectiles.push(Projectile {
@@ -435,14 +396,14 @@ impl Weapons {
             return;
         }
         let right = {
-            let right = cross(forward, [0.0, 0.0, 1.0]);
-            if length(right) < 1e-3 {
-                [0.0, 1.0, 0.0]
+            let right = forward.cross(Vec3::Z);
+            if right.length() < 1e-3 {
+                Vec3::Y
             } else {
-                normalize(right)
+                right.normalized_or(Vec3::Z)
             }
         };
-        let up = cross(right, forward);
+        let up = right.cross(forward);
         let range = if def.timeout > 0 {
             def.timeout as f32
         } else {
@@ -450,10 +411,7 @@ impl Weapons {
         };
         for _ in 0..def.projectiles_per_shot.max(1) {
             let (r, u) = (signed(rng) * def.spread, signed(rng) * def.v_spread);
-            let end = add(
-                add(start, scale(forward, range)),
-                add(scale(right, r), scale(up, u)),
-            );
+            let end = start + forward * range + right * r + up * u;
             let hit = sweep(players, world, index, start, end);
             events.push(WeaponEvent::Tracer {
                 player: index,
@@ -464,7 +422,7 @@ impl Weapons {
             if let Some(victim) = hit.victim {
                 push(
                     &mut players[victim],
-                    normalize(sub(end, start)),
+                    (end - start).normalized_or(Vec3::Z),
                     def.knockback,
                 );
                 events.push(WeaponEvent::Damage {
@@ -501,18 +459,15 @@ impl Weapons {
             if grenade {
                 projectile.velocity[2] -= GRENADE_GRAVITY * dt;
             }
-            let end = add(projectile.origin, scale(projectile.velocity, dt));
+            let end = projectile.origin + projectile.velocity * dt;
             let hit = sweep(players, world, projectile.owner, projectile.origin, end);
-            let direction = normalize(projectile.velocity);
+            let direction = projectile.velocity.normalized_or(Vec3::Z);
             if hit.fraction < 1.0 {
                 if hit.victim.is_none() && grenade {
                     let normal = hit.normal;
-                    let along = dot(projectile.velocity, normal);
-                    projectile.velocity = sub(
-                        projectile.velocity,
-                        scale(normal, (1.0 + GRENADE_RESTITUTION) * along),
-                    );
-                    projectile.origin = add(hit.point, scale(normal, 0.5));
+                    let along = projectile.velocity.dot(normal);
+                    projectile.velocity -= normal * ((1.0 + GRENADE_RESTITUTION) * along);
+                    projectile.origin = hit.point + normal * 0.5;
                 } else {
                     detonate(
                         players,
@@ -542,7 +497,7 @@ impl Weapons {
                     projectile.weapon,
                     projectile.owner,
                     projectile.origin,
-                    [0.0, 0.0, 1.0],
+                    Vec3::Z,
                     direction,
                     None,
                     events,
@@ -570,8 +525,8 @@ mod tests {
                 let fraction = (1000.0 - start[0]) / (end[0] - start[0]);
                 let mut trace = PmTrace::miss(end);
                 trace.fraction = fraction;
-                trace.end_position = lerp(start, end, fraction);
-                trace.plane_normal = [-1.0, 0.0, 0.0];
+                trace.end_position = start.lerp(end, fraction);
+                trace.plane_normal = -Vec3::X;
                 return trace;
             }
             PmTrace::miss(end)
@@ -611,8 +566,8 @@ mod tests {
     #[test]
     fn electrobolt_hits_the_player_in_front_and_pushes_it() {
         let mut players = [
-            player([0.0; 3], Electrobolt, 10),
-            player([300.0, 0.0, 0.0], Machinegun, 0),
+            player(Vec3::ZERO, Electrobolt, 10),
+            player(Vec3::new(300.0, 0.0, 0.0), Machinegun, 0),
         ];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
@@ -630,7 +585,7 @@ mod tests {
 
     #[test]
     fn hitscan_stops_at_the_wall() {
-        let mut players = [player([500.0, 0.0, 0.0], Electrobolt, 10)];
+        let mut players = [player(Vec3::new(500.0, 0.0, 0.0), Electrobolt, 10)];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
         players[0].input.fire = true;
@@ -652,7 +607,7 @@ mod tests {
 
     #[test]
     fn refire_limits_the_rate_and_ammo_is_spent() {
-        let mut players = [player([0.0; 3], Machinegun, 100)];
+        let mut players = [player(Vec3::ZERO, Machinegun, 100)];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
         let mut shots = 0;
@@ -671,7 +626,7 @@ mod tests {
 
     #[test]
     fn rocket_flies_hits_the_wall_and_splashes_the_shooter() {
-        let mut players = [player([990.0 - 40.0, 0.0, 0.0], RocketLauncher, 5)];
+        let mut players = [player(Vec3::new(990.0 - 40.0, 0.0, 0.0), RocketLauncher, 5)];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
         players[0].input.fire = true;
@@ -702,8 +657,8 @@ mod tests {
     #[test]
     fn rocket_direct_hit_does_full_damage_without_splashing_twice() {
         let mut players = [
-            player([0.0; 3], RocketLauncher, 5),
-            player([200.0, 0.0, 0.0], Machinegun, 0),
+            player(Vec3::ZERO, RocketLauncher, 5),
+            player(Vec3::new(200.0, 0.0, 0.0), Machinegun, 0),
         ];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
@@ -720,8 +675,8 @@ mod tests {
     #[test]
     fn splash_falls_off_with_distance() {
         let mut players = [
-            player([0.0, 0.0, 0.0], Machinegun, 0),
-            player([60.0, 0.0, 0.0], Machinegun, 0),
+            player(Vec3::ZERO, Machinegun, 0),
+            player(Vec3::new(60.0, 0.0, 0.0), Machinegun, 0),
         ];
         let mut events = Vec::new();
         splash(
@@ -729,7 +684,7 @@ mod tests {
             &Wall,
             RocketLauncher,
             0,
-            [-30.0, 0.0, 0.0],
+            Vec3::new(-30.0, 0.0, 0.0),
             None,
             &mut events,
         );
@@ -742,7 +697,7 @@ mod tests {
 
     #[test]
     fn empty_weapon_switches_to_the_best_with_ammo() {
-        let mut players = [player([0.0; 3], RocketLauncher, 0)];
+        let mut players = [player(Vec3::ZERO, RocketLauncher, 0)];
         players[0].inventory.give_weapon(Machinegun, 50);
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
@@ -753,7 +708,7 @@ mod tests {
 
     #[test]
     fn select_and_cycle_inputs_change_weapons_once() {
-        let mut players = [player([0.0; 3], RocketLauncher, 5)];
+        let mut players = [player(Vec3::ZERO, RocketLauncher, 5)];
         players[0].inventory.give_weapon(Plasmagun, 50);
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
@@ -765,7 +720,7 @@ mod tests {
 
     #[test]
     fn grenade_bounces_then_explodes_on_timeout() {
-        let mut players = [player([0.0; 3], GrenadeLauncher, 5)];
+        let mut players = [player(Vec3::ZERO, GrenadeLauncher, 5)];
         players[0].pitch = -45.0;
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
@@ -790,8 +745,8 @@ mod tests {
     fn same_seed_replays_identically() {
         let run = || {
             let mut players = [
-                player([0.0; 3], Riotgun, 10),
-                player([400.0, 10.0, 0.0], Machinegun, 0),
+                player(Vec3::ZERO, Riotgun, 10),
+                player(Vec3::new(400.0, 10.0, 0.0), Machinegun, 0),
             ];
             let mut weapons = Weapons::default();
             settle(&mut weapons, &mut players);

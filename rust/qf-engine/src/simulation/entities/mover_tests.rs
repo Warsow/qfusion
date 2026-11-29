@@ -27,17 +27,12 @@ impl PmoveWorld for Solids {
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _: u32) -> PmTrace {
         let mut best = PmTrace::miss(end);
         for &(lo, hi) in &self.0 {
-            let trace = sweep_box(
-                std::array::from_fn(|axis| lo[axis] - maxs[axis]),
-                std::array::from_fn(|axis| hi[axis] - mins[axis]),
-                start,
-                end,
-            );
+            let trace = sweep_box(lo - maxs, hi - mins, start, end);
             if trace.fraction < best.fraction {
                 best = PmTrace {
                     fraction: trace.fraction,
                     end_position: trace.end_position,
-                    plane_normal: trace.plane.map_or([0.0; 3], |plane| plane.normal),
+                    plane_normal: trace.plane.map_or(Vec3::ZERO, |plane| plane.normal),
                     surface_flags: 0,
                     contents: CONTENTS_SOLID,
                     entity: 0,
@@ -139,17 +134,20 @@ impl Rig {
     }
 }
 
-const FLOOR: (Vec3, Vec3) = ([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0]);
+const FLOOR: (Vec3, Vec3) = (
+    Vec3::new(-4096.0, -4096.0, -64.0),
+    Vec3::new(4096.0, 4096.0, 0.0),
+);
 
 #[test]
 fn pose_maps_model_points_into_world_space() {
     let pose = MoverPose {
         entity: 1,
         model: 1,
-        origin: [10.0, 0.0, 0.0],
-        angles: [0.0, 90.0, 0.0],
+        origin: Vec3::new(10.0, 0.0, 0.0),
+        angles: Vec3::new(0.0, 90.0, 0.0),
     };
-    let world = pose.local_to_world([1.0, 0.0, 0.0]);
+    let world = pose.local_to_world(Vec3::X);
     assert!((world[0] - 10.0).abs() < 1e-5 && (world[1] - 1.0).abs() < 1e-5);
 }
 
@@ -165,9 +163,12 @@ fn door_opens_and_closes_with_exact_timing() {
     // 64 units thick along +x (angle 0) minus the 8 unit lip: 56 units of travel.
     let mut rig = Rig::new(
         &[door],
-        vec![([0.0; 3], [0.0; 3]), ([0.0, 0.0, 0.0], [64.0, 64.0, 128.0])],
+        vec![
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::ZERO, Vec3::new(64.0, 64.0, 128.0)),
+        ],
         vec![FLOOR],
-        [-500.0, 0.0, 24.0],
+        Vec3::new(-500.0, 0.0, 24.0),
     );
     assert!(rig.map.activate(1, 0));
     let x = |rig: &Rig| rig.mover(1).origin[0];
@@ -208,9 +209,12 @@ fn door_trigger_field_opens_a_door_without_targetname() {
     let door = ent(&[("classname", "func_door"), ("model", "*1")]);
     let mut rig = Rig::new(
         &[door],
-        vec![([0.0; 3], [0.0; 3]), ([0.0, 0.0, 0.0], [64.0, 64.0, 128.0])],
+        vec![
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::ZERO, Vec3::new(64.0, 64.0, 128.0)),
+        ],
         vec![FLOOR],
-        [32.0, 120.0, 24.0],
+        Vec3::new(32.0, 120.0, 24.0),
     );
     for _ in 0..40 {
         rig.tick();
@@ -227,15 +231,15 @@ fn blocked_door_crushes_and_reverses() {
         ("speed", "100"),
     ]);
     // The player stands between the door and a wall and cannot be pushed away.
-    let wall = ([100.0, -64.0, 0.0], [164.0, 64.0, 256.0]);
+    let wall = (Vec3::new(100.0, -64.0, 0.0), Vec3::new(164.0, 64.0, 256.0));
     let mut rig = Rig::new(
         &[door],
         vec![
-            ([0.0; 3], [0.0; 3]),
-            ([0.0, -32.0, 0.0], [64.0, 32.0, 128.0]),
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::new(0.0, -32.0, 0.0), Vec3::new(64.0, 32.0, 128.0)),
         ],
         vec![FLOOR, wall],
-        [84.0, 0.0, 24.0],
+        Vec3::new(84.0, 0.0, 24.0),
     );
     rig.map.activate(1, 0);
     for _ in 0..30 {
@@ -270,15 +274,18 @@ fn player_standing_on_a_plat_rides_it_up() {
         ("model", "*1"),
         ("height", "100"),
     ]);
-    let floor = ([-4096.0, -4096.0, -364.0], [4096.0, 4096.0, -300.0]);
+    let floor = (
+        Vec3::new(-4096.0, -4096.0, -364.0),
+        Vec3::new(4096.0, 4096.0, -300.0),
+    );
     let mut rig = Rig::new(
         &[plat],
         vec![
-            ([0.0; 3], [0.0; 3]),
-            ([-64.0, -64.0, -16.0], [64.0, 64.0, 0.0]),
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::new(-64.0, -64.0, -16.0), Vec3::new(64.0, 64.0, 0.0)),
         ],
         vec![floor],
-        [0.0, 0.0, -100.0 + 24.0],
+        Vec3::new(0.0, 0.0, -100.0 + 24.0),
     );
     assert_eq!(
         rig.mover(1).origin[2],
@@ -311,17 +318,20 @@ fn rotating_mover_carries_the_player_around_its_axis() {
     let mut rig = Rig::new(
         &[spinner],
         vec![
-            ([0.0; 3], [0.0; 3]),
-            ([-64.0, -64.0, 0.0], [64.0, 64.0, 32.0]),
+            (Vec3::ZERO, Vec3::ZERO),
+            (Vec3::new(-64.0, -64.0, 0.0), Vec3::new(64.0, 64.0, 32.0)),
         ],
-        vec![([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, -32.0])],
-        [48.0, 0.0, 32.0 + 24.0],
+        vec![(
+            Vec3::new(-4096.0, -4096.0, -64.0),
+            Vec3::new(4096.0, 4096.0, -32.0),
+        )],
+        Vec3::new(48.0, 0.0, 32.0 + 24.0),
     );
     for _ in 0..125 {
         rig.tick();
     }
     assert!((rig.mover(1).angles[1] - 90.0).abs() < 0.01);
-    let [x, y, _] = rig.state.origin;
+    let [x, y, _] = rig.state.origin.to_array();
     assert!(x.abs() < 1.5 && (y - 48.0).abs() < 1.5, "({x}, {y})");
 }
 
@@ -331,9 +341,12 @@ fn movers_are_deterministic() {
         let door = ent(&[("classname", "func_door"), ("model", "*1")]);
         let mut rig = Rig::new(
             &[door],
-            vec![([0.0; 3], [0.0; 3]), ([0.0, 0.0, 0.0], [64.0, 64.0, 128.0])],
+            vec![
+                (Vec3::ZERO, Vec3::ZERO),
+                (Vec3::ZERO, Vec3::new(64.0, 64.0, 128.0)),
+            ],
             vec![FLOOR],
-            [32.0, 120.0, 24.0],
+            Vec3::new(32.0, 120.0, 24.0),
         );
         (0..400)
             .map(|_| {

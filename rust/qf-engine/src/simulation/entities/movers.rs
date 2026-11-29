@@ -8,12 +8,12 @@
 //! player can be pushed, ridden on or crushed.
 
 use bevy_ecs::prelude::*;
+use qf_math::{Angles, Bounds, Vec3};
 
 use crate::content::bsp::ModelPose;
 use crate::content::bsp::entities::Entity as LumpEntity;
 use crate::simulation::pmove::{
     CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_PLAYERSOLID, PmTrace, PmType, PmoveState, PmoveWorld,
-    Vec3, angle_vectors,
 };
 
 use super::components::{Enabled, Level, LumpIndex, Registry, TouchKind, UseKind, Volume};
@@ -178,65 +178,23 @@ fn team_of(world: &World, index: usize) -> Vec<usize> {
     chain
 }
 
-fn add(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|i| a[i] + b[i])
-}
-
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|i| a[i] - b[i])
-}
-
-fn scale(a: Vec3, s: f32) -> Vec3 {
-    a.map(|v| v * s)
-}
-
-fn length(a: Vec3) -> f32 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
-fn dot(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// `VectorNormalize`: returns the unit vector (zero stays zero) and the length.
-fn normalize(a: Vec3) -> (Vec3, f32) {
-    let len = length(a);
-    if len > 0.0 {
-        (scale(a, 1.0 / len), len)
-    } else {
-        ([0.0; 3], 0.0)
-    }
-}
-
-fn is_zero(a: Vec3) -> bool {
-    a == [0.0; 3]
-}
-
-/// `AnglesToAxis`: forward, left, up.
-pub(super) fn axis_rows(angles: Vec3) -> [Vec3; 3] {
-    let (forward, right, up) = angle_vectors(angles);
-    [forward, right.map(|v| -v), up]
-}
-
 pub(super) fn pose_of(pose: &MoverPose) -> ModelPose {
+    let angles = Angles::from_array(pose.angles.to_array());
     ModelPose {
         origin: pose.origin,
-        axis: (!is_zero(pose.angles)).then(|| axis_rows(pose.angles)),
+        axis: (!angles.is_zero()).then(|| angles.to_axis()),
     }
 }
 
 /// `GClip_LinkEntity` bounds: rotated models use a sphere around the origin.
-fn abs_bounds(origin: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> (Vec3, Vec3) {
-    if is_zero(angles) {
-        (
-            std::array::from_fn(|i| origin[i] + mins[i] - 1.0),
-            std::array::from_fn(|i| origin[i] + maxs[i] + 1.0),
-        )
+fn abs_bounds(origin: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> Bounds {
+    if angles.is_zero() {
+        Bounds::at(origin, mins, maxs).expanded_scalar(1.0)
     } else {
-        let radius = length(std::array::from_fn(|i| mins[i].abs().max(maxs[i].abs())));
-        (
-            origin.map(|v| v - radius - 1.0),
-            origin.map(|v| v + radius + 1.0),
+        let radius = mins.abs().max(maxs.abs()).length();
+        Bounds::new(
+            origin - Vec3::splat(radius + 1.0),
+            origin + Vec3::splat(radius + 1.0),
         )
     }
 }
@@ -277,7 +235,7 @@ impl PmoveWorld for MoverWorld<'_> {
                 best = PmTrace {
                     fraction: trace.fraction,
                     end_position: trace.end_position,
-                    plane_normal: trace.plane.map_or([0.0; 3], |plane| plane.normal),
+                    plane_normal: trace.plane.map_or(Vec3::ZERO, |plane| plane.normal),
                     surface_flags: trace.surface_flags,
                     contents: trace.contents,
                     entity: pose.entity as i32,
@@ -295,7 +253,7 @@ impl PmoveWorld for MoverWorld<'_> {
             if let Some(trace) = self.models.trace_model(
                 pose.model,
                 &pose_of(pose),
-                (point, point, [0.0; 3], [0.0; 3]),
+                (point, point, Vec3::ZERO, Vec3::ZERO),
                 CONTENTS_SOLID | CONTENTS_PLAYERCLIP,
             ) && trace.start_solid
             {
@@ -421,9 +379,9 @@ fn build(
     let spawnflags = source.get("spawnflags").map_or(0, atoi);
     let origin = source
         .get("origin")
-        .and_then(super::parse::parse_vec3)
-        .unwrap_or([0.0; 3]);
-    let size = sub(maxs, mins);
+        .and_then(Vec3::parse)
+        .unwrap_or(Vec3::ZERO);
+    let size = maxs - mins;
     let dmg = or_default(key(source, "dmg"), 2.0) as i32;
     let mut m = Mover {
         entity,
@@ -431,23 +389,23 @@ fn build(
         kind,
         model,
         origin,
-        angles: [0.0; 3],
+        angles: Vec3::ZERO,
         mins,
         maxs,
-        velocity: [0.0; 3],
-        avelocity: [0.0; 3],
+        velocity: Vec3::ZERO,
+        avelocity: Vec3::ZERO,
         linear: None,
         state: State::Bottom,
         speed: 0.0,
         wait_s: key(source, "wait"),
-        movedir: [0.0; 3],
+        movedir: Vec3::ZERO,
         distance: 0.0,
         start_origin: origin,
         end_origin: origin,
-        start_angles: [0.0; 3],
-        end_angles: [0.0; 3],
+        start_angles: Vec3::ZERO,
+        end_angles: Vec3::ZERO,
         dest: origin,
-        dest_angles: [0.0; 3],
+        dest_angles: Vec3::ZERO,
         end_func: None,
         think: None,
         spawnflags,
@@ -478,11 +436,11 @@ fn build(
             }
             m.distance = (0..3).map(|i| m.movedir[i].abs() * size[i]).sum::<f32>() - lip(8.0);
             m.start_origin = origin;
-            m.end_origin = add(origin, scale(m.movedir, m.distance));
+            m.end_origin = origin + m.movedir * m.distance;
             if spawnflags & DOOR_START_OPEN != 0 {
                 m.origin = m.end_origin;
                 std::mem::swap(&mut m.start_origin, &mut m.end_origin);
-                m.movedir = scale(m.movedir, -1.0);
+                m.movedir = -m.movedir;
             }
             m.think = Some((
                 1,
@@ -497,26 +455,26 @@ fn build(
             m.speed = or_default(key(source, "speed"), 100.0);
             m.wait_s = or_default(m.wait_s, 3.0);
             m.movedir = if spawnflags & DOOR_X_AXIS != 0 {
-                [0.0, 0.0, 1.0]
+                Vec3::Z
             } else if spawnflags & DOOR_Y_AXIS != 0 {
-                [1.0, 0.0, 0.0]
+                Vec3::X
             } else {
-                [0.0, 1.0, 0.0]
+                Vec3::Y
             };
             if spawnflags & DOOR_REVERSE != 0 {
-                m.movedir = scale(m.movedir, -1.0);
+                m.movedir = -m.movedir;
             }
             m.distance = or_default(key(source, "distance"), 90.0);
             if health > 0 {
                 m.health = health;
                 m.max_health = health;
             }
-            m.start_angles = [0.0; 3];
-            m.end_angles = scale(m.movedir, m.distance);
+            m.start_angles = Vec3::ZERO;
+            m.end_angles = m.movedir * m.distance;
             if spawnflags & DOOR_START_OPEN != 0 {
                 m.angles = m.end_angles;
                 std::mem::swap(&mut m.start_angles, &mut m.end_angles);
-                m.movedir = scale(m.movedir, -1.0);
+                m.movedir = -m.movedir;
             }
             m.think = Some((
                 1,
@@ -551,7 +509,7 @@ fn build(
             m.wait_s = or_default(m.wait_s, 3.0);
             m.distance = (0..3).map(|i| m.movedir[i].abs() * size[i]).sum::<f32>() - lip(4.0);
             m.start_origin = origin;
-            m.end_origin = add(origin, scale(m.movedir, m.distance));
+            m.end_origin = origin + m.movedir * m.distance;
             if health > 0 {
                 m.health = health;
                 m.max_health = health;
@@ -565,14 +523,14 @@ fn build(
             m.state = State::Stopped;
             m.speed = or_default(key(source, "speed"), 100.0);
             m.movedir = if spawnflags & ROTATING_X_AXIS != 0 {
-                [0.0, 0.0, 1.0]
+                Vec3::Z
             } else if spawnflags & ROTATING_Y_AXIS != 0 {
-                [1.0, 0.0, 0.0]
+                Vec3::X
             } else {
-                [0.0, 1.0, 0.0]
+                Vec3::Y
             };
             if spawnflags & ROTATING_REVERSE != 0 {
-                m.movedir = scale(m.movedir, -1.0);
+                m.movedir = -m.movedir;
             }
             let rate = |name| {
                 let value = key(source, name);
@@ -609,16 +567,16 @@ fn spawn_plat_trigger(world: &mut World, index: usize, spawnflags: i32) {
     let m = &world.resource::<Movers>().list[index];
     let (lump, mins, maxs, lip) = (m.lump, m.mins, m.maxs, m.distance);
     let travel = (m.start_origin[2] - m.end_origin[2]).max(0.0);
-    let mut tmin = [
+    let mut tmin = Vec3::new(
         mins[0] + PLAT_TRIGGER_MARGIN,
         mins[1] + PLAT_TRIGGER_MARGIN,
         0.0,
-    ];
-    let mut tmax = [
+    );
+    let mut tmax = Vec3::new(
         maxs[0] - PLAT_TRIGGER_MARGIN,
         maxs[1] - PLAT_TRIGGER_MARGIN,
         maxs[2] + 8.0,
-    ];
+    );
     tmin[2] = tmax[2] - (travel + lip);
     if spawnflags & PLAT_LOW_TRIGGER != 0 {
         tmax[2] = tmin[2] + 8.0;
@@ -637,11 +595,11 @@ fn spawn_trigger(world: &mut World, lump: usize, owner: usize, mins: Vec3, maxs:
         LumpIndex(lump),
         Volume {
             model: 0,
-            origin: [0.0; 3],
+            origin: Vec3::ZERO,
             mins,
             maxs,
-            absmin: mins.map(|v| v - 1.0),
-            absmax: maxs.map(|v| v + 1.0),
+            absmin: mins - Vec3::ONE,
+            absmax: maxs + Vec3::ONE,
         },
         Enabled(true),
         TouchKind::MoverTrigger { owner, plat },
@@ -654,7 +612,7 @@ fn move_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
     let time = now(world);
     let current = world.resource::<Movers>().current;
     let m = mv(world, i);
-    m.velocity = [0.0; 3];
+    m.velocity = Vec3::ZERO;
     m.dest = dest;
     m.end_func = Some(end);
     m.linear = None;
@@ -669,8 +627,8 @@ fn move_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
 fn move_begin(world: &mut World, i: usize) {
     let time = now(world);
     let m = mv(world, i);
-    let (dir, dist) = normalize(sub(m.dest, m.origin));
-    m.velocity = scale(dir, m.speed);
+    let (dir, dist) = (m.dest - m.origin).normalize_with_len();
+    m.velocity = dir * m.speed;
     let duration = if m.speed > 0.0 {
         ((dist * 1000.0 / m.speed) as i64).max(1)
     } else {
@@ -701,7 +659,7 @@ fn move_watch(world: &mut World, i: usize) {
 
 fn move_done(world: &mut World, i: usize) {
     let m = mv(world, i);
-    m.velocity = [0.0; 3];
+    m.velocity = Vec3::ZERO;
     if let Some(end) = m.end_func.take() {
         end_func(world, i, end);
     }
@@ -713,14 +671,14 @@ fn linear_position(linear: &Linear, time: i64) -> Vec3 {
         return linear.end;
     }
     let fraction = move_time as f32 / linear.duration as f32;
-    add(linear.begin, scale(sub(linear.end, linear.begin), fraction))
+    linear.begin + (linear.end - linear.begin) * fraction
 }
 
 fn angle_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
     let time = now(world);
     let current = world.resource::<Movers>().current;
     let m = mv(world, i);
-    m.avelocity = [0.0; 3];
+    m.avelocity = Vec3::ZERO;
     m.dest_angles = dest;
     m.end_func = Some(end);
     let captain = if m.follower { m.leader } else { i };
@@ -734,10 +692,10 @@ fn angle_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
 /// `AngleMove_AdjustFinalStep`. The final step covers exactly the remaining
 /// angle (the legacy step is a unit vector, which overshoots).
 fn angle_final_step(m: &mut Mover) -> bool {
-    let delta = sub(m.dest_angles, m.angles);
-    let remaining = length(delta);
+    let delta = m.dest_angles - m.angles;
+    let remaining = delta.length();
     if remaining <= m.speed * FRAME_S {
-        m.avelocity = scale(delta, 1.0 / FRAME_S);
+        m.avelocity = delta * (1.0 / FRAME_S);
         return true;
     }
     false
@@ -750,29 +708,29 @@ fn angle_begin(world: &mut World, i: usize) {
         m.think = Some((time + 1, MoverThink::AngleDone));
         return;
     }
-    let (dir, _) = normalize(sub(m.dest_angles, m.angles));
-    m.avelocity = scale(dir, m.speed);
+    let (dir, _) = (m.dest_angles - m.angles).normalize_with_len();
+    m.avelocity = dir * m.speed;
     m.think = Some((time + 1, MoverThink::AngleWatch));
 }
 
 fn angle_watch(world: &mut World, i: usize) {
     let time = now(world);
     let m = mv(world, i);
-    let (dir, _) = normalize(sub(m.dest_angles, m.angles));
-    if is_zero(dir) {
+    let (dir, _) = (m.dest_angles - m.angles).normalize_with_len();
+    if dir.is_zero() {
         return angle_done(world, i);
     }
     if angle_final_step(m) {
         m.think = Some((time + 1, MoverThink::AngleDone));
         return;
     }
-    m.avelocity = scale(dir, m.speed);
+    m.avelocity = dir * m.speed;
     m.think = Some((time + 1, MoverThink::AngleWatch));
 }
 
 fn angle_done(world: &mut World, i: usize) {
     let m = mv(world, i);
-    m.avelocity = [0.0; 3];
+    m.avelocity = Vec3::ZERO;
     m.angles = m.dest_angles;
     if let Some(end) = m.end_func.take() {
         end_func(world, i, end);
@@ -867,16 +825,13 @@ fn spawn_door_trigger(world: &mut World, i: usize) {
         return;
     }
     let team = team_of(world, i);
-    let mut mins = [f32::INFINITY; 3];
-    let mut maxs = [f32::NEG_INFINITY; 3];
+    let mut bounds = Bounds::EMPTY;
     for &part in &team {
         let m = mv(world, part);
-        let (lo, hi) = abs_bounds(m.origin, m.angles, m.mins, m.maxs);
-        for axis in 0..3 {
-            mins[axis] = mins[axis].min(lo[axis]);
-            maxs[axis] = maxs[axis].max(hi[axis]);
-        }
+        bounds.encapsulate_bounds(abs_bounds(m.origin, m.angles, m.mins, m.maxs));
     }
+    let mut mins = bounds.mins;
+    let mut maxs = bounds.maxs;
     for axis in 0..2 {
         mins[axis] -= DOOR_TRIGGER_MARGIN;
         maxs[axis] += DOOR_TRIGGER_MARGIN;
@@ -993,7 +948,7 @@ fn rotating_use(world: &mut World, i: usize) {
     match m.state {
         State::Accel | State::FullSpeed => {
             if m.decel == 0.0 {
-                m.avelocity = [0.0; 3];
+                m.avelocity = Vec3::ZERO;
                 m.current_speed = 0.0;
                 m.state = State::Stopped;
                 m.think = None;
@@ -1004,7 +959,7 @@ fn rotating_use(world: &mut World, i: usize) {
         }
         _ => {
             if m.accel == 0.0 {
-                m.avelocity = scale(m.movedir, m.speed);
+                m.avelocity = m.movedir * m.speed;
                 m.state = State::FullSpeed;
             } else {
                 m.state = State::Accel;
@@ -1020,7 +975,7 @@ fn rotate_think(world: &mut World, i: usize, accelerating: bool) {
     if accelerating {
         if m.current_speed >= m.speed {
             m.current_speed = m.speed;
-            m.avelocity = scale(m.movedir, m.speed);
+            m.avelocity = m.movedir * m.speed;
             m.state = State::FullSpeed;
             return;
         }
@@ -1029,14 +984,14 @@ fn rotate_think(world: &mut World, i: usize, accelerating: bool) {
     } else {
         if m.current_speed <= 0.0 {
             m.current_speed = 0.0;
-            m.avelocity = [0.0; 3];
+            m.avelocity = Vec3::ZERO;
             m.state = State::Stopped;
             return;
         }
         m.current_speed -= m.decel;
         m.think = Some((time + 1, MoverThink::RotateDecel));
     }
-    m.avelocity = scale(m.movedir, m.current_speed);
+    m.avelocity = m.movedir * m.current_speed;
 }
 
 /// A touch of a door or plat trigger volume by the living player.
@@ -1138,20 +1093,20 @@ fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], time_ms: i64
     let mut blocked = None;
     for &part in team {
         let m = mv(world, part);
-        if is_zero(m.velocity) && is_zero(m.avelocity) {
+        if m.velocity.is_zero() && m.avelocity.is_zero() {
             continue;
         }
-        let amove = scale(m.avelocity, FRAME_S);
+        let amove = m.avelocity * FRAME_S;
         let delta = match &m.linear {
-            Some(linear) => sub(linear_position(linear, time_ms), m.origin),
-            None => scale(m.velocity, FRAME_S),
+            Some(linear) => linear_position(linear, time_ms) - m.origin,
+            None => m.velocity * FRAME_S,
         };
         let ok = if m.pushes {
             push(world, ctx, part, delta, amove)
         } else {
             let m = mv(world, part);
-            m.origin = add(m.origin, delta);
-            m.angles = add(m.angles, amove);
+            m.origin += delta;
+            m.angles += amove;
             true
         };
         if !ok {
@@ -1165,8 +1120,8 @@ fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], time_ms: i64
     };
     for (part, delta, amove) in moved {
         let m = mv(world, part);
-        m.origin = sub(m.origin, delta);
-        m.angles = sub(m.angles, amove);
+        m.origin -= delta;
+        m.angles -= amove;
     }
     for &part in team {
         if let Some((due, _)) = &mut mv(world, part).think {
@@ -1224,8 +1179,8 @@ fn blocked_at(world: &World, ctx: &Ctx, origin: Vec3, mins: Vec3, maxs: Vec3) ->
 fn push(world: &mut World, ctx: &mut Ctx, i: usize, delta: Vec3, amove: Vec3) -> bool {
     let m = mv(world, i);
     let (old_origin, old_angles) = (m.origin, m.angles);
-    m.origin = add(m.origin, delta);
-    m.angles = add(m.angles, amove);
+    m.origin += delta;
+    m.angles += amove;
     let (lump, pusher_origin, bounds) = (
         m.lump,
         m.origin,
@@ -1242,24 +1197,19 @@ fn push(world: &mut World, ctx: &mut Ctx, i: usize, delta: Vec3, amove: Vec3) ->
     };
     let riding = ground == Some(lump as i32);
     if !riding {
-        let overlaps = (0..3).all(|axis| {
-            origin[axis] + mins[axis] < bounds.1[axis] && origin[axis] + maxs[axis] > bounds.0[axis]
-        });
+        let overlaps = bounds.overlaps_open(&Bounds::at(origin, mins, maxs));
         if !overlaps || !blocked_at(world, ctx, origin, mins, maxs) {
             return true;
         }
     }
 
-    let mut pushed = add(origin, delta);
-    if !is_zero(amove) {
-        let relative = sub(pushed, pusher_origin);
-        let rows = axis_rows(scale(amove, -1.0));
-        let rotated = [
-            dot(rows[0], relative),
-            dot(rows[1], relative),
-            dot(rows[2], relative),
-        ];
-        pushed = add(pushed, sub(rotated, relative));
+    let mut pushed = origin + delta;
+    if !amove.is_zero() {
+        let relative = pushed - pusher_origin;
+        let rotated = Angles::from_array((-amove).to_array())
+            .to_axis()
+            .mul_vec3(relative);
+        pushed += rotated - relative;
     }
     if !blocked_at(world, ctx, pushed, mins, maxs) {
         if let Some(player) = ctx.player.as_mut() {

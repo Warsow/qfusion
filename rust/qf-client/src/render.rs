@@ -8,11 +8,14 @@ use winit::window::Window;
 
 use qf_engine::content::bsp::{Bsp, WorldMesh};
 use qf_engine::simulation::entities::MoverPose;
+use qf_math::{Mat4, Vec3, ViewAngles, fov_y_from_x};
 
 use crate::hud::Canvas;
-use crate::math;
 use crate::model_render::{ModelRenderer, props_from_entities};
 use crate::world::{Content, DEPTH_FORMAT, WorldRenderer};
+
+/// Default horizontal field of view in degrees (Warsow's `fov` convention).
+pub const DEFAULT_FOV_X: f32 = 110.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -321,22 +324,14 @@ pub fn view_projection(
     view_angles: [f32; 3],
     aspect: f32,
     fov_x_degrees: f32,
-) -> [[f32; 4]; 4] {
-    let fov_y = math::fov_y_from_x(fov_x_degrees, aspect);
-    let [pitch, yaw, _] = view_angles.map(f32::to_radians);
-    let forward = [
-        pitch.cos() * yaw.cos(),
-        pitch.cos() * yaw.sin(),
-        pitch.sin(),
-    ];
-    let target = [
-        eye[0] + forward[0],
-        eye[1] + forward[1],
-        eye[2] + forward[2],
-    ];
-    let view = math::look_at(eye, target, [0.0, 0.0, 1.0]);
-    let proj = math::perspective(fov_y, aspect, 1.0, 16_384.0);
-    math::mul(&proj, &view)
+) -> Mat4 {
+    let fov_y = fov_y_from_x(fov_x_degrees, aspect);
+    let eye = Vec3::from_array(eye);
+    let forward = ViewAngles::from_array(view_angles).forward();
+    let target = eye + forward;
+    let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+    let proj = Mat4::perspective_rh_reversed_z(fov_y, aspect, 1.0, 16_384.0);
+    proj * view
 }
 
 pub fn begin_world_pass<'e>(

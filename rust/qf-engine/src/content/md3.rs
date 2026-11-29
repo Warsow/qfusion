@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use qf_math::{Mat3, Vec3};
+
 const IDENT: &[u8; 4] = b"IDP3";
 const VERSION: i32 = 15;
 const HEADER_LEN: usize = 108;
@@ -35,9 +37,9 @@ impl std::error::Error for Md3Error {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Frame {
-    pub mins: [f32; 3],
-    pub maxs: [f32; 3],
-    pub origin: [f32; 3],
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub origin: Vec3,
     pub radius: f32,
     pub name: String,
 }
@@ -46,8 +48,8 @@ pub struct Md3Frame {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Tag {
     pub name: String,
-    pub origin: [f32; 3],
-    pub axis: [[f32; 3]; 3],
+    pub origin: Vec3,
+    pub axis: Mat3,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,18 +59,18 @@ pub struct Md3Surface {
     pub triangles: Vec<[u32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     /// `frames * verts` positions, frame-major.
-    pub positions: Vec<[f32; 3]>,
+    pub positions: Vec<Vec3>,
     /// Same layout as `positions`.
-    pub normals: Vec<[f32; 3]>,
+    pub normals: Vec<Vec3>,
     pub num_verts: usize,
 }
 
 impl Md3Surface {
-    pub fn frame_positions(&self, frame: usize) -> &[[f32; 3]] {
+    pub fn frame_positions(&self, frame: usize) -> &[Vec3] {
         &self.positions[frame * self.num_verts..(frame + 1) * self.num_verts]
     }
 
-    pub fn frame_normals(&self, frame: usize) -> &[[f32; 3]] {
+    pub fn frame_normals(&self, frame: usize) -> &[Vec3] {
         &self.normals[frame * self.num_verts..(frame + 1) * self.num_verts]
     }
 }
@@ -117,12 +119,12 @@ impl Reader<'_> {
         Ok(f32::from_bits(self.i32(ofs, what)? as u32))
     }
 
-    fn vec3(&self, ofs: usize, what: &'static str) -> Result<[f32; 3], Md3Error> {
-        Ok([
+    fn vec3(&self, ofs: usize, what: &'static str) -> Result<Vec3, Md3Error> {
+        Ok(Vec3::new(
             self.f32(ofs, what)?,
             self.f32(ofs + 4, what)?,
             self.f32(ofs + 8, what)?,
-        ])
+        ))
     }
 
     fn string(&self, ofs: usize, len: usize, what: &'static str) -> Result<String, Md3Error> {
@@ -132,11 +134,11 @@ impl Reader<'_> {
     }
 }
 
-fn decode_normal(packed: u16) -> [f32; 3] {
+fn decode_normal(packed: u16) -> Vec3 {
     let scale = std::f32::consts::TAU / 255.0;
     let lat = f32::from((packed >> 8) as u8) * scale;
     let lng = f32::from((packed & 0xff) as u8) * scale;
-    [lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos()]
+    Vec3::new(lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos())
 }
 
 pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
@@ -175,10 +177,11 @@ pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
     let mut tags = Vec::new();
     for i in 0..num_frames * num_tags {
         let o = ofs_tags + i * TAG_LEN;
-        let mut axis = [[0.0; 3]; 3];
-        for (k, row) in axis.iter_mut().enumerate() {
-            *row = r.vec3(o + 76 + k * 12, "tag")?;
-        }
+        let axis = Mat3::from_rows(
+            r.vec3(o + 76, "tag")?,
+            r.vec3(o + 88, "tag")?,
+            r.vec3(o + 100, "tag")?,
+        );
         tags.push(Md3Tag {
             name: r.string(o, 64, "tag")?,
             origin: r.vec3(o + 64, "tag")?,
@@ -228,7 +231,7 @@ pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
         let mut normals = Vec::with_capacity(total);
         for v in xyz.chunks_exact(8) {
             let s = |i: usize| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * XYZ_SCALE;
-            positions.push([s(0), s(2), s(4)]);
+            positions.push(Vec3::new(s(0), s(2), s(4)));
             normals.push(decode_normal(u16::from_le_bytes([v[6], v[7]])));
         }
         surfaces.push(Md3Surface {
@@ -328,11 +331,11 @@ mod tests {
         let m = parse(&sample()).unwrap();
         assert_eq!(m.name, "test");
         assert_eq!(m.frames.len(), 1);
-        assert_eq!(m.tag(0, "TAG_X").unwrap().origin, [1.0, 2.0, 3.0]);
+        assert_eq!(m.tag(0, "TAG_X").unwrap().origin, Vec3::new(1.0, 2.0, 3.0));
         let s = &m.surfaces[0];
         assert_eq!(s.shaders, ["textures/x"]);
         assert_eq!(s.triangles, [[0, 1, 2]]);
-        assert_eq!(s.frame_positions(0)[1], [1.0, 0.0, 2.0]);
+        assert_eq!(s.frame_positions(0)[1], Vec3::new(1.0, 0.0, 2.0));
         assert_eq!(s.uvs[0], [0.5, 0.5]);
         let n = s.frame_normals(0)[0];
         assert!((n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 1e-4);

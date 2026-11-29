@@ -16,6 +16,7 @@ use qf_engine::content::shader::{
 };
 use qf_engine::content::vfs::Vfs;
 use qf_engine::simulation::entities::MoverPose;
+use qf_math::{Affine2D, Mat4, Vec3};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -97,7 +98,7 @@ struct Vertex {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ViewUniform {
-    mvp: [[f32; 4]; 4],
+    mvp: Mat4,
     eye_time: [f32; 4],
     params: [f32; 4],
 }
@@ -140,55 +141,24 @@ fn check_mesh(mesh: &WorldMesh) -> Result<(), String> {
     Ok(())
 }
 
-/// Row-major 2x3 texture matrix `[m00 m01 m10 m11 t0 t1]`: `s' = s*m00 + t*m10 + t0`.
-type Affine = [f32; 6];
-
-const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-
-fn then(a: Affine, b: Affine) -> Affine {
-    [
-        a[0] * b[0] + a[1] * b[2],
-        a[0] * b[1] + a[1] * b[3],
-        a[2] * b[0] + a[3] * b[2],
-        a[2] * b[1] + a[3] * b[3],
-        a[4] * b[0] + a[5] * b[2] + b[4],
-        a[4] * b[1] + a[5] * b[3] + b[5],
-    ]
-}
-
-fn tc_affine(mods: &[TcMod], time: f32) -> Affine {
-    let mut m = IDENTITY;
+fn tc_affine(mods: &[TcMod], time: f32) -> Affine2D {
+    let mut m = Affine2D::IDENTITY;
     for tc in mods {
         let step = match tc {
-            TcMod::Scroll(x, y) => [
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                (x * time).rem_euclid(1.0),
-                (y * time).rem_euclid(1.0),
-            ],
-            TcMod::Scale(x, y) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
-            TcMod::Rotate(deg_per_sec) => {
-                let (s, c) = (-deg_per_sec * time).to_radians().sin_cos();
-                [
-                    c,
-                    s,
-                    -s,
-                    c,
-                    0.5 - 0.5 * c + 0.5 * s,
-                    0.5 - 0.5 * s - 0.5 * c,
-                ]
+            TcMod::Scroll(x, y) => {
+                Affine2D::translation((x * time).rem_euclid(1.0), (y * time).rem_euclid(1.0))
             }
+            TcMod::Scale(x, y) => Affine2D::scale(*x, *y),
+            TcMod::Rotate(deg_per_sec) => Affine2D::rotation_around_center(deg_per_sec * time),
             TcMod::Stretch(w) => {
                 let v = w.eval(time);
                 let p = if v.abs() > 1e-4 { 1.0 / v } else { 1.0 };
-                [p, 0.0, 0.0, p, 0.5 - 0.5 * p, 0.5 - 0.5 * p]
+                Affine2D::stretch_around_center(p)
             }
-            TcMod::Transform(t) => *t,
+            TcMod::Transform(t) => Affine2D::from_array(*t),
             TcMod::Turb { .. } => continue,
         };
-        m = then(m, step);
+        m = m.then(step);
     }
     m
 }
@@ -239,7 +209,7 @@ fn stage_uniform(stage: &Stage, time: f32) -> StageUniform {
         Some(AlphaFunc::Lt128) => 2,
         Some(AlphaFunc::Ge128) => 3,
     };
-    let m = tc_affine(&stage.tc_mods, time);
+    let m = tc_affine(&stage.tc_mods, time).to_array();
     u.tc0 = [m[0], m[2], m[4], 0.0];
     u.tc1 = [m[1], m[3], m[5], 0.0];
     for tc in &stage.tc_mods {
@@ -847,7 +817,7 @@ impl WorldRenderer {
     pub fn prepare(
         &mut self,
         queue: &wgpu::Queue,
-        mvp: [[f32; 4]; 4],
+        mvp: Mat4,
         eye: [f32; 3],
         time: f32,
         movers: &[MoverPose],
@@ -910,10 +880,10 @@ impl WorldRenderer {
             self.mover_draws
                 .push((idx, self.mover_vertices.len() as u32));
             for v in &model.vertices {
-                let rotated = pose.local_to_world(v.normal);
+                let rotated = pose.local_to_world(Vec3::from_array(v.normal));
                 self.mover_vertices.push(Vertex {
-                    position: pose.local_to_world(v.position),
-                    normal: std::array::from_fn(|i| rotated[i] - pose.origin[i]),
+                    position: pose.local_to_world(Vec3::from_array(v.position)).to_array(),
+                    normal: (rotated - pose.origin).to_array(),
                     ..*v
                 });
             }
@@ -1031,12 +1001,12 @@ mod tests {
     #[test]
     fn scroll_and_scale_compose_in_order() {
         let m = tc_affine(&[TcMod::Scale(2.0, 2.0), TcMod::Scroll(0.5, 0.0)], 1.0);
-        assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 0.5, 0.0]);
+        assert_eq!(m.to_array(), [2.0, 0.0, 0.0, 2.0, 0.5, 0.0]);
     }
 
     #[test]
     fn rotate_keeps_center_fixed() {
-        let m = tc_affine(&[TcMod::Rotate(90.0)], 1.0);
+        let m = tc_affine(&[TcMod::Rotate(90.0)], 1.0).to_array();
         let (s, t) = (0.5f32, 0.5f32);
         let s2 = s * m[0] + t * m[2] + m[4];
         let t2 = s * m[1] + t * m[3] + m[5];

@@ -8,21 +8,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use qf_math::{Bounds, Vec3};
 use rhai::{
     AST, CallFnOptions, Dynamic, Engine, EvalAltResult, FuncArgs, ImmutableString, Map, Scope,
 };
 
 use crate::content::bsp::entities::Entity;
 use crate::content::bsp::{Bsp, Model};
-use crate::simulation::bsp_world::BspWorld;
-use crate::simulation::entities::{BrushModels, Gametype, MapEntities, MoverWorld, TriggerEvent};
-use crate::simulation::pmove::{PmTrace, PmoveWorld, Vec3};
-use crate::simulation::sim::Sim;
 
-use super::combat::{Player, Team};
-use super::firing::WeaponEvent;
+use crate::simulation::bsp_world::BspWorld;
+use crate::simulation::entities::{
+    BrushModels, Gametype, MapEntities, MoverPose, MoverWorld, TriggerEvent, Victim,
+};
+use crate::simulation::player::NoclipPlayer;
+use crate::simulation::pmove::{PmTrace, PmoveWorld};
+use crate::simulation::sim::{Sim, SimEvent, SimView};
+use crate::simulation::walk::{WalkCommand, WalkPlayer};
+
+use super::combat::{DamageCause, DamageRequest, Player, Team};
+use super::firing::{PlayerInput, Projectile, WeaponEvent};
 use super::roster::Roster;
-use super::vec::{Bounds, Rng, add, distance, dot, length, scale, sub};
 use super::weapons::WeaponId;
 
 pub const TICK_MS: u64 = 8;
@@ -147,17 +152,20 @@ impl GameEvent {
 }
 
 struct Core {
-    now: u64,
     sim: Sim,
     models: Arc<dyn GameModels>,
     entities: rhai::Array,
     world: Arc<dyn GameWorld>,
     world_bounds: Bounds,
-    rng: Rng,
     events: Vec<GameEvent>,
+    sim_events: Vec<SimEvent>,
 }
 
 impl Core {
+    fn now_ms(&self) -> u64 {
+        self.sim.map().tick() * TICK_MS
+    }
+
     /// Static collision plus the map's brush movers at their current pose.
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> PmTrace {
         MoverWorld::new(&*self.world, &*self.models, self.sim.map().mover_poses()).trace(
@@ -171,12 +179,6 @@ impl Core {
 
     fn roster(&mut self) -> Roster<'_> {
         Roster::new(self.sim.map_mut().world_mut())
-    }
-
-    /// Runs the map's due thinks and forwards use-chain events to the script queue.
-    fn run_map(&mut self) {
-        self.sim.map_mut().think(self.now as i64);
-        self.forward_map_events();
     }
 
     fn forward_map_events(&mut self) {
@@ -231,31 +233,26 @@ fn to_vec3(array: &rhai::Array) -> ScriptResult<Vec3> {
     if array.len() != 3 {
         return Err("expected a 3-component vector".into());
     }
-    Ok([number(&array[0])?, number(&array[1])?, number(&array[2])?])
+    Ok(Vec3::new(
+        number(&array[0])?,
+        number(&array[1])?,
+        number(&array[2])?,
+    ))
 }
 
 fn from_vec3(vector: Vec3) -> rhai::Array {
     vector
+        .to_array()
         .iter()
         .map(|c| Dynamic::from_float(f64::from(*c)))
         .collect()
-}
-
-fn parse_vec3(text: &str) -> Option<Vec3> {
-    let parts: Vec<f32> = text
-        .split_ascii_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let vector: Vec3 = parts.try_into().ok()?;
-    vector.iter().all(|c| c.is_finite()).then_some(vector)
 }
 
 fn export_entity(entity: &Entity, models: &[Model]) -> Map {
     let mut map = Map::new();
     for (key, value) in &entity.properties {
         let parsed = match key.as_str() {
-            "origin" | "angles" => parse_vec3(value).map(|v| Dynamic::from(from_vec3(v))),
+            "origin" | "angles" => Vec3::parse(value).map(|v| Dynamic::from(from_vec3(v))),
             _ => None,
         };
         map.insert(
@@ -270,8 +267,14 @@ fn export_entity(entity: &Entity, models: &[Model]) -> Map {
         .and_then(|index| models.get(index));
     if let Some(model) = model {
         let mut bounds = Map::new();
-        bounds.insert("mins".into(), Dynamic::from(from_vec3(model.mins)));
-        bounds.insert("maxs".into(), Dynamic::from(from_vec3(model.maxs)));
+        bounds.insert(
+            "mins".into(),
+            Dynamic::from(from_vec3(Vec3::from_array(model.mins))),
+        );
+        bounds.insert(
+            "maxs".into(),
+            Dynamic::from(from_vec3(Vec3::from_array(model.maxs))),
+        );
         map.insert("bounds".into(), Dynamic::from(bounds));
     }
     map
@@ -347,12 +350,12 @@ fn register_api(engine: &mut Engine) {
         map_explosives(&g.core().entities, target)
     });
     engine.register_type_with_name::<Game>("Game");
-    engine.register_fn("now", |g: &mut Game| g.core().now as i64);
+    engine.register_fn("now", |g: &mut Game| g.core().now_ms() as i64);
     engine.register_fn("rand", |g: &mut Game, count: i64| -> ScriptResult<i64> {
         if count <= 0 {
             return Err("rand needs a positive count".into());
         }
-        Ok(g.core().rng.below(count as usize) as i64)
+        Ok(g.core().sim.map_mut().script_rng_below(count as usize) as i64)
     });
     engine.register_fn("entities", |g: &mut Game| g.core().entities.clone());
     engine.register_fn(
@@ -398,9 +401,11 @@ fn register_api(engine: &mut Engine) {
                 let Some(player) = core.roster().get(slot).filter(|p| p.alive) else {
                     continue;
                 };
-                let target = add(player.origin, [0.0, 0.0, 8.0]);
-                let dist = f64::from(distance(origin, target));
-                if dist > radius || core.trace(origin, [0.0; 3], [0.0; 3], target).fraction < 1.0 {
+                let target = player.origin + Vec3::new(0.0, 0.0, 8.0);
+                let dist = f64::from(origin.distance(target));
+                if dist > radius
+                    || core.trace(origin, Vec3::ZERO, Vec3::ZERO, target).fraction < 1.0
+                {
                     continue;
                 }
                 let amount = if falloff {
@@ -421,7 +426,7 @@ fn register_api(engine: &mut Engine) {
         |g: &mut Game, from: rhai::Array, to: rhai::Array| -> ScriptResult<bool> {
             let trace = g
                 .core()
-                .trace(to_vec3(&from)?, [0.0; 3], [0.0; 3], to_vec3(&to)?);
+                .trace(to_vec3(&from)?, Vec3::ZERO, Vec3::ZERO, to_vec3(&to)?);
             Ok(trace.fraction >= 1.0)
         },
     );
@@ -429,7 +434,7 @@ fn register_api(engine: &mut Engine) {
         "use_entity",
         |g: &mut Game, index: i64| -> ScriptResult<bool> {
             let mut core = g.core();
-            let (index, now) = (entity_index(index)?, core.now as i64);
+            let (index, now) = (entity_index(index)?, core.now_ms() as i64);
             let fired = core.sim.map_mut().activate(index, now);
             core.forward_map_events();
             Ok(fired)
@@ -439,7 +444,7 @@ fn register_api(engine: &mut Engine) {
         "fire_targets",
         |g: &mut Game, index: i64| -> ScriptResult<bool> {
             let mut core = g.core();
-            let (index, now) = (entity_index(index)?, core.now as i64);
+            let (index, now) = (entity_index(index)?, core.now_ms() as i64);
             let fired = core.sim.map_mut().use_targets_of(index, now);
             core.forward_map_events();
             Ok(fired)
@@ -491,10 +496,16 @@ fn register_api(engine: &mut Engine) {
                 p.alive = true;
                 p.give_inventory();
                 p.origin = origin;
-                p.velocity = [0.0; 3];
+                p.velocity = Vec3::ZERO;
                 p.yaw = yaw;
                 p.pitch = 0.0;
             })?;
+            if let Ok(slot) = u8::try_from(id) {
+                g.core()
+                    .sim
+                    .map_mut()
+                    .set_player_motion(slot, origin, Vec3::ZERO, yaw, 0.0);
+            }
             let mut fields = BTreeMap::new();
             fields.insert("player".into(), Value::Int(id));
             fields.insert("origin".into(), Value::Vec3(origin));
@@ -608,34 +619,34 @@ fn register_api(engine: &mut Engine) {
     engine.register_fn(
         "vadd",
         |a: rhai::Array, b: rhai::Array| -> ScriptResult<rhai::Array> {
-            Ok(from_vec3(add(to_vec3(&a)?, to_vec3(&b)?)))
+            Ok(from_vec3(to_vec3(&a)? + to_vec3(&b)?))
         },
     );
     engine.register_fn(
         "vsub",
         |a: rhai::Array, b: rhai::Array| -> ScriptResult<rhai::Array> {
-            Ok(from_vec3(sub(to_vec3(&a)?, to_vec3(&b)?)))
+            Ok(from_vec3(to_vec3(&a)? - to_vec3(&b)?))
         },
     );
     engine.register_fn(
         "vscale",
         |a: rhai::Array, s: Dynamic| -> ScriptResult<rhai::Array> {
-            Ok(from_vec3(scale(to_vec3(&a)?, number(&s)?)))
+            Ok(from_vec3(to_vec3(&a)? * number(&s)?))
         },
     );
     engine.register_fn(
         "vdot",
         |a: rhai::Array, b: rhai::Array| -> ScriptResult<f64> {
-            Ok(f64::from(dot(to_vec3(&a)?, to_vec3(&b)?)))
+            Ok(f64::from(to_vec3(&a)?.dot(to_vec3(&b)?)))
         },
     );
     engine.register_fn("vlen", |a: rhai::Array| -> ScriptResult<f64> {
-        Ok(f64::from(length(to_vec3(&a)?)))
+        Ok(f64::from(to_vec3(&a)?.length()))
     });
     engine.register_fn(
         "vdist",
         |a: rhai::Array, b: rhai::Array| -> ScriptResult<f64> {
-            Ok(f64::from(distance(to_vec3(&a)?, to_vec3(&b)?)))
+            Ok(f64::from(to_vec3(&a)?.distance(to_vec3(&b)?)))
         },
     );
 }
@@ -700,8 +711,8 @@ fn sandboxed_engine() -> Engine {
 impl GameHost {
     pub fn from_bsp(script: &str, bsp: Arc<Bsp>, seed: u64) -> Result<Self, GameError> {
         let bounds = bsp.models.first().map(|m| Bounds {
-            mins: m.mins,
-            maxs: m.maxs,
+            mins: Vec3::from_array(m.mins),
+            maxs: Vec3::from_array(m.maxs),
         });
         let entities = bsp.parsed_entities.clone();
         let models = bsp.models.clone();
@@ -725,7 +736,10 @@ impl GameHost {
         seed: u64,
     ) -> Result<Self, GameError> {
         let brush = Arc::new(ModelBounds(
-            models.iter().map(|m| (m.mins, m.maxs)).collect(),
+            models
+                .iter()
+                .map(|m| (Vec3::from_array(m.mins), Vec3::from_array(m.maxs)))
+                .collect(),
         ));
         Self::with_models(script, world, brush, entities, models, world_bounds, seed)
     }
@@ -750,7 +764,6 @@ impl GameHost {
         );
         Roster::init(sim.map_mut().world_mut());
         let game = Game(Arc::new(Mutex::new(Core {
-            now: 0,
             sim,
             models: brush,
             entities: entities
@@ -759,11 +772,11 @@ impl GameHost {
                 .collect(),
             world,
             world_bounds: world_bounds.unwrap_or(Bounds {
-                mins: [-65536.0; 3],
-                maxs: [65536.0; 3],
+                mins: Vec3::splat(-65536.0),
+                maxs: Vec3::splat(65536.0),
             }),
-            rng: Rng::new(seed),
             events: Vec::new(),
+            sim_events: Vec::new(),
         })));
         let mut host = Self {
             game,
@@ -809,7 +822,7 @@ impl GameHost {
             let mut core = self.game.core();
             let mut fields = BTreeMap::new();
             fields.insert("hook".into(), Value::Str(name.to_owned()));
-            fields.insert("tick".into(), Value::Int((core.now / TICK_MS) as i64));
+            fields.insert("tick".into(), Value::Int((core.now_ms() / TICK_MS) as i64));
             fields.insert("message".into(), Value::Str(error.to_string()));
             core.events.push(GameEvent {
                 kind: "script_fault".into(),
@@ -873,8 +886,93 @@ impl GameHost {
 
     /// Advances the simulation by one fixed 8 ms tick.
     pub fn tick(&mut self) -> Result<(), GameError> {
-        self.game.core().now += TICK_MS;
-        self.game.core().run_map();
+        let damage_requests = {
+            let mut core = self.game.core();
+            let world = core.world.clone();
+            let models = core.models.clone();
+            core.sim.tick(&*world, &*models).map_err(script_error)?;
+            let mut damage_requests = Vec::new();
+            for event in core.sim.drain_events() {
+                match &event {
+                    SimEvent::Weapon(WeaponEvent::Damage {
+                        victim,
+                        attacker,
+                        amount,
+                        ..
+                    }) => damage_requests.push(DamageRequest {
+                        victim: *victim,
+                        attacker: Some(*attacker),
+                        amount: *amount,
+                        cause: DamageCause::Weapon,
+                    }),
+                    SimEvent::Trigger(TriggerEvent::Used { source, target }) => {
+                        let fields = [("source", *source), ("target", *target)]
+                            .into_iter()
+                            .map(|(key, value)| (key.to_owned(), Value::Int(value as i64)))
+                            .collect();
+                        core.events.push(GameEvent {
+                            kind: "use".into(),
+                            fields,
+                        });
+                    }
+                    SimEvent::Trigger(TriggerEvent::Hurt { damage, kill, .. }) => {
+                        let amount = if *kill {
+                            core.roster()
+                                .get(0)
+                                .map_or(1.0, |player| player.health + player.armor + 1.0)
+                        } else {
+                            *damage as f32
+                        };
+                        damage_requests.push(DamageRequest {
+                            victim: 0,
+                            attacker: None,
+                            amount,
+                            cause: DamageCause::Trigger,
+                        });
+                    }
+                    SimEvent::Trigger(TriggerEvent::Crush { damage, .. }) => {
+                        damage_requests.push(DamageRequest {
+                            victim: 0,
+                            attacker: None,
+                            amount: *damage as f32,
+                            cause: DamageCause::Crush,
+                        });
+                    }
+                    SimEvent::Trigger(TriggerEvent::Kill { .. }) => {
+                        damage_requests.push(DamageRequest {
+                            victim: 0,
+                            attacker: None,
+                            amount: core
+                                .roster()
+                                .get(0)
+                                .map_or(1.0, |player| player.health + player.armor + 1.0),
+                            cause: DamageCause::World,
+                        });
+                    }
+                    SimEvent::Trigger(TriggerEvent::Telefrag { victim, .. }) => {
+                        let victim = match victim {
+                            Victim::Player => 0,
+                            Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
+                        };
+                        damage_requests.push(DamageRequest {
+                            victim,
+                            attacker: None,
+                            amount: core
+                                .roster()
+                                .get(victim)
+                                .map_or(1.0, |player| player.health + player.armor + 1.0),
+                            cause: DamageCause::Telefrag,
+                        });
+                    }
+                    _ => {}
+                }
+                core.sim_events.push(event);
+            }
+            damage_requests
+        };
+        for request in damage_requests {
+            self.damage(request.victim, request.attacker, request.amount)?;
+        }
         self.call("tick", (self.game.clone(),)).map(drop)?;
         self.publish_hud()
     }
@@ -893,7 +991,18 @@ impl GameHost {
     }
 
     pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
-        let id = self.game.core().roster().add(team);
+        let id = {
+            let mut core = self.game.core();
+            let id = core.roster().add(team);
+            core.sim.add_player(
+                u8::try_from(id).expect("maximum player slot count exceeded"),
+                WalkPlayer::from_noclip(&NoclipPlayer {
+                    position: Vec3::ZERO,
+                    view_angles: qf_math::ViewAngles::ZERO,
+                }),
+            );
+            id
+        };
         self.call("on_player_joined", (self.game.clone(), id as i64))
             .map(drop)?;
         Ok(id)
@@ -975,10 +1084,89 @@ impl GameHost {
         }
         player.yaw = yaw;
         player.pitch = pitch;
+        if let Ok(slot) = u8::try_from(id) {
+            core.sim
+                .map_mut()
+                .set_player_motion(slot, origin, velocity, yaw, pitch);
+        }
+    }
+
+    pub fn push_input(&mut self, id: usize, command: WalkCommand) {
+        if let Ok(slot) = u8::try_from(id) {
+            self.game.core().sim.push_input(slot, command);
+        }
+    }
+
+    pub fn push_weapon_input(&mut self, id: usize, input: PlayerInput) {
+        if let Ok(slot) = u8::try_from(id) {
+            self.game.core().sim.push_weapon_input(slot, input);
+        }
+    }
+
+    pub fn set_alive(&mut self, id: usize, alive: bool) {
+        if let Ok(slot) = u8::try_from(id) {
+            self.game.core().sim.set_alive(slot, alive);
+        }
+    }
+
+    pub fn set_noclip(&mut self, id: usize, noclip: bool) {
+        if let Ok(slot) = u8::try_from(id) {
+            self.game.core().sim.set_noclip(slot, noclip);
+        }
+    }
+
+    pub fn noclip(&self, id: usize) -> bool {
+        if let Ok(slot) = u8::try_from(id) {
+            let mut core = self.game.core();
+            core.sim.noclip(slot)
+        } else {
+            false
+        }
+    }
+
+    pub fn walk(&self, id: usize) -> Option<WalkPlayer> {
+        let slot = u8::try_from(id).ok()?;
+        let mut core = self.game.core();
+        core.sim.map_mut().player(slot).cloned()
+    }
+
+    pub fn inventory(&self, id: usize) -> Option<super::inventory::Inventory> {
+        let slot = u8::try_from(id).ok()?;
+        let mut core = self.game.core();
+        core.sim.inventory(slot).cloned()
+    }
+
+    pub fn projectiles(&self) -> Vec<Projectile> {
+        let mut core = self.game.core();
+        core.sim.view().projectiles
+    }
+
+    pub fn movers(&self) -> Vec<MoverPose> {
+        self.game.core().sim.map().mover_poses()
+    }
+
+    pub fn view(&mut self) -> SimView {
+        self.game.core().sim.view()
+    }
+
+    pub fn edit_walk(&mut self, id: usize, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
+        let Ok(slot) = u8::try_from(id) else {
+            return;
+        };
+        let mut core = self.game.core();
+        if let Some(mut walk) = core.sim.map_mut().player(slot).cloned()
+            && edit(&mut walk)
+        {
+            core.sim.add_player(slot, walk);
+        }
     }
 
     pub fn take_events(&mut self) -> Vec<GameEvent> {
         std::mem::take(&mut self.game.core().events)
+    }
+
+    pub fn take_sim_events(&mut self) -> Vec<SimEvent> {
+        std::mem::take(&mut self.game.core().sim_events)
     }
 
     pub fn movement_locked(&self) -> bool {
@@ -986,7 +1174,7 @@ impl GameHost {
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.game.core().now
+        self.game.core().now_ms()
     }
 
     /// FNV-1a hash of all simulated game state: clock, RNG, every player, the movement
@@ -1001,8 +1189,7 @@ impl GameHost {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        feed(&core.now.to_le_bytes());
-        feed(&core.rng.state().to_le_bytes());
+        feed(&core.now_ms().to_le_bytes());
         feed(&[u8::from(core.roster().movement_locked())]);
         feed(&core.sim.state_hash().to_le_bytes());
         for slot in 0..core.roster().len() {

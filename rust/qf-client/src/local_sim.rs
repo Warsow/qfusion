@@ -23,6 +23,7 @@ const SEED: u64 = 0;
 /// What a frame's ticks produced, in tick order.
 #[derive(Debug, Default)]
 pub struct FrameEvents {
+    #[allow(dead_code)]
     pub ticks: usize,
     pub triggers: Vec<TriggerEvent>,
     pub weapons: Vec<WeaponEvent>,
@@ -70,25 +71,6 @@ impl LocalSim {
         }
     }
 
-    /// Lets `edit` change the walking player (spawn, movement lock); written back only
-    /// when it returns true. Does nothing while flying.
-    pub fn edit_walk(&mut self, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
-        if !self.is_walking() {
-            return;
-        }
-        let mut walk = self.walk.clone();
-        if edit(&mut walk) {
-            self.sim.add_player(LOCAL_SLOT, walk.clone());
-            self.walk = walk;
-        }
-    }
-
-    pub fn set_noclip(&mut self, noclip: bool) {
-        if self.sim.noclip(LOCAL_SLOT) != noclip {
-            self.sim.set_noclip(LOCAL_SLOT, noclip);
-        }
-    }
-
     pub fn set_alive(&mut self, alive: bool) {
         self.sim.set_alive(LOCAL_SLOT, alive);
     }
@@ -96,20 +78,23 @@ impl LocalSim {
     /// Eye position and view angles for rendering.
     pub fn view(&mut self) -> ([f32; 3], [f32; 3]) {
         if self.is_walking() {
-            (self.walk.eye_position(), self.walk.view_angles)
+            (
+                self.walk.eye_position().to_array(),
+                self.walk.view_angles.to_array(),
+            )
         } else {
-            let mut eye = self.walk.state.origin;
+            let mut eye = self.walk.state.origin.to_array();
             eye[2] += NOCLIP_EYE_HEIGHT;
-            (eye, self.walk.view_angles)
+            (eye, self.walk.view_angles.to_array())
         }
     }
 
     /// Velocity in units per second; flying has none.
-    pub fn velocity(&mut self) -> [f32; 3] {
+    pub fn velocity(&mut self) -> qf_math::Vec3 {
         if self.is_walking() {
             self.walk.state.velocity
         } else {
-            [0.0; 3]
+            qf_math::Vec3::ZERO
         }
     }
 
@@ -199,7 +184,7 @@ impl LocalSim {
             }
             if teleported {
                 let angles = self.walk.state.view_angles;
-                self.walk.view_angles = [-angles[0], angles[1], angles[2]];
+                self.walk.view_angles = qf_math::Angles::from_array(angles.to_array()).to_view();
                 self.sim.add_player(LOCAL_SLOT, self.walk.clone());
             }
             if self.tick_log.is_some() && self.is_walking() {
@@ -223,15 +208,16 @@ impl LocalSim {
 mod tests {
     use super::*;
     use qf_engine::simulation::pmove::PmTrace;
+    use qf_math::Vec3;
 
     struct Void;
 
     impl PmoveWorld for Void {
-        fn trace(&self, _: [f32; 3], _: [f32; 3], _: [f32; 3], end: [f32; 3], _: u32) -> PmTrace {
+        fn trace(&self, _: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
             PmTrace::miss(end)
         }
 
-        fn point_contents(&self, _: [f32; 3]) -> u32 {
+        fn point_contents(&self, _: Vec3) -> u32 {
             0
         }
     }
@@ -239,19 +225,19 @@ mod tests {
     struct NoModels;
 
     impl BrushModels for NoModels {
-        fn model_bounds(&self, _: usize) -> Option<([f32; 3], [f32; 3])> {
+        fn model_bounds(&self, _: usize) -> Option<(Vec3, Vec3)> {
             None
         }
 
-        fn box_touches_model(&self, _: usize, _: [f32; 3], _: [f32; 3], _: [f32; 3]) -> bool {
+        fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
             false
         }
     }
 
     fn local() -> LocalSim {
         let player = NoclipPlayer {
-            position: [0.0; 3],
-            view_angles: [0.0; 3],
+            position: qf_math::Vec3::ZERO,
+            view_angles: qf_math::ViewAngles::ZERO,
         };
         LocalSim::new(&player, MapEntities::spawn(&[], &NoModels))
     }

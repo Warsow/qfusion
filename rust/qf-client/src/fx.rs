@@ -2,6 +2,7 @@
 //! flashes, projected from world space. Replaced by real effects once models and particles land.
 
 use qf_engine::game::{Projectile, WeaponEvent};
+use qf_math::{Vec2, Vec3};
 
 use crate::hud::{Canvas, Rect};
 use crate::render::view_projection;
@@ -12,14 +13,14 @@ const MAX_FX: usize = 256;
 
 #[derive(Clone, Copy)]
 struct Tracer {
-    from: [f32; 3],
-    to: [f32; 3],
+    from: Vec3,
+    to: Vec3,
     age: f32,
 }
 
 #[derive(Clone, Copy)]
 struct Impact {
-    origin: [f32; 3],
+    origin: Vec3,
     age: f32,
 }
 
@@ -27,20 +28,6 @@ struct Impact {
 pub struct Fx {
     tracers: Vec<Tracer>,
     impacts: Vec<Impact>,
-}
-
-/// Screen position of a world point, or `None` when behind the camera.
-fn project(mvp: &[[f32; 4]; 4], point: [f32; 3], size: [f32; 2]) -> Option<[f32; 2]> {
-    let clip = |row: usize| {
-        mvp[0][row] * point[0] + mvp[1][row] * point[1] + mvp[2][row] * point[2] + mvp[3][row]
-    };
-    let w = clip(3);
-    if w <= 0.01 {
-        return None;
-    }
-    let x = clip(0) / w;
-    let y = clip(1) / w;
-    Some([(x * 0.5 + 0.5) * size[0], (0.5 - y * 0.5) * size[1]])
 }
 
 fn weapon_color(weapon: qf_engine::game::WeaponId) -> [f32; 3] {
@@ -89,16 +76,19 @@ impl Fx {
         size: [f32; 2],
     ) {
         let mvp = view_projection(eye, angles, size[0] / size[1], fov_x);
+        let viewport = Vec2::from_array(size);
         for t in &self.tracers {
-            let (Some(a), Some(b)) = (project(&mvp, t.from, size), project(&mvp, t.to, size))
-            else {
+            let (Some(a), Some(b)) = (
+                mvp.project_point(t.from, viewport),
+                mvp.project_point(t.to, viewport),
+            ) else {
                 continue;
             };
             let alpha = 1.0 - t.age / TRACER_LIFE;
-            line(canvas, a, b, [1.0, 0.95, 0.6, alpha]);
+            line(canvas, a.to_array(), b.to_array(), [1.0, 0.95, 0.6, alpha]);
         }
         for i in &self.impacts {
-            if let Some(p) = project(&mvp, i.origin, size) {
+            if let Some(p) = mvp.project_point(i.origin, viewport) {
                 let k = i.age / IMPACT_LIFE;
                 let half = 4.0 + 14.0 * k;
                 canvas.rects.push(Rect {
@@ -111,7 +101,7 @@ impl Fx {
             }
         }
         for p in projectiles {
-            if let Some(s) = project(&mvp, p.origin, size) {
+            if let Some(s) = mvp.project_point(p.origin, viewport) {
                 let c = weapon_color(p.weapon);
                 canvas.rects.push(Rect {
                     x: s[0] - 3.0,
@@ -147,9 +137,14 @@ mod tests {
     #[test]
     fn projects_forward_point_to_screen_center() {
         let mvp = view_projection([0.0; 3], [0.0; 3], 1.0, 90.0);
-        let p = project(&mvp, [100.0, 0.0, 0.0], [200.0, 200.0]).unwrap();
+        let p = mvp
+            .project_point(Vec3::new(100.0, 0.0, 0.0), Vec2::splat(200.0))
+            .unwrap();
         assert!((p[0] - 100.0).abs() < 0.5 && (p[1] - 100.0).abs() < 0.5);
-        assert!(project(&mvp, [-100.0, 0.0, 0.0], [200.0, 200.0]).is_none());
+        assert!(
+            mvp.project_point(Vec3::new(-100.0, 0.0, 0.0), Vec2::splat(200.0))
+                .is_none()
+        );
     }
 
     #[test]
@@ -160,8 +155,8 @@ mod tests {
             &[WeaponEvent::Tracer {
                 player: 0,
                 weapon: qf_engine::game::WeaponId::Machinegun,
-                from: [0.0; 3],
-                to: [1.0; 3],
+                from: Vec3::ZERO,
+                to: Vec3::ONE,
             }],
         );
         assert_eq!(fx.tracers.len(), 1);

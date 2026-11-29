@@ -96,15 +96,15 @@ fn walk(sim: &mut ModeSimulation, world: &BspWorld, ticks: u32, command: WalkCom
 
 fn origin(sim: &ModeSimulation) -> [f32; 3] {
     match sim.mode() {
-        MovementMode::Walk(player) => player.state.origin,
+        MovementMode::Walk(player) => player.state.origin.to_array(),
         MovementMode::Noclip(_) => panic!("expected walking"),
     }
 }
 
 fn start() -> ModeSimulation {
     let mut sim = ModeSimulation::new(NoclipPlayer {
-        position: [0.0, 0.0, 60.0],
-        view_angles: [0.0; 3],
+        position: qf_math::Vec3::new(0.0, 0.0, 60.0),
+        view_angles: qf_math::ViewAngles::ZERO,
     });
     sim.toggle_mode();
     sim
@@ -122,7 +122,7 @@ fn falls_lands_and_stands_on_brush_floor() {
         unreachable!()
     };
     assert!(player.state.on_ground());
-    assert_eq!(player.state.velocity, [0.0; 3]);
+    assert_eq!(player.state.velocity, qf_math::Vec3::ZERO);
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn noclip_toggle_keeps_pose() {
     let MovementMode::Noclip(player) = sim.mode() else {
         panic!("expected noclip")
     };
-    assert_eq!(player.position, walking);
+    assert_eq!(player.position.to_array(), walking);
 }
 
 #[test]
@@ -187,5 +187,5 @@ fn real_wbomb1_walk_settles_on_ground() {
         "spawn {spawn:?} -> {:?}",
         player.state.origin
     );
-    assert!(player.state.origin.iter().all(|c| c.is_finite()));
+    assert!(player.state.origin.is_finite());
 }

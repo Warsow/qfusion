@@ -323,7 +323,10 @@ fn point_and_box_traces_match_legacy_brush_reference() {
         .unwrap();
     assert!((point.fraction - 0.37109375).abs() < 1e-5);
     assert!((point.end_position[0] - 1.03125).abs() < 0.05);
-    assert_eq!(point.plane.unwrap().normal, [1.0, 0.0, 0.0]);
+    assert_eq!(
+        point.plane.unwrap().normal,
+        qf_math::Vec3::new(1.0, 0.0, 0.0)
+    );
     assert_eq!(point.contents, 1);
     assert_eq!(point.surface_flags, 2);
 

@@ -3,15 +3,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use qf_engine::content::bsp::Bsp;
-use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost, Team, Value, WeaponEvent};
-use qf_engine::simulation::pmove::{PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveStats};
+use qf_engine::game::{
+    BOMB_SCRIPT, GameError, GameHost, PlayerInput, Projectile, Team, Value, WeaponEvent,
+};
+use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
+use qf_engine::simulation::player::{NoclipPlayer, TICK_DURATION};
+use qf_engine::simulation::pmove::{
+    PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveStats, PredictedEvent,
+};
+use qf_engine::simulation::sim::SimEvent;
+use qf_engine::simulation::walk::{WalkCommand, WalkPlayer};
+use qf_math::{Vec3, ViewAngles};
 
 use crate::hud::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
 use crate::loadout::Loadout;
-use crate::local_sim::LocalSim;
 use crate::menu::TeamChoice;
+use crate::weapon_input::WeaponInput;
 
 const LOCKED_SPEED: i32 = 100;
 
@@ -20,11 +30,21 @@ pub struct BombSession {
     player: usize,
     unlocked_stats: Option<PmoveStats>,
     spectating: bool,
+    remainder: Duration,
+    walk: WalkPlayer,
     /// Last accepted loadout choices (the script is authoritative).
     pub loadout: Loadout,
     pub hud: BombHud,
     /// Origins of explosions since the last drain, for client-only sound and light effects.
-    pub explosions: Vec<[f32; 3]>,
+    pub explosions: Vec<Vec3>,
+}
+
+#[derive(Debug, Default)]
+pub struct BombFrameEvents {
+    pub ticks: usize,
+    pub triggers: Vec<TriggerEvent>,
+    pub weapons: Vec<WeaponEvent>,
+    pub movement: Vec<PredictedEvent>,
 }
 
 impl BombSession {
@@ -32,42 +52,151 @@ impl BombSession {
         let mut host = GameHost::from_bsp(BOMB_SCRIPT, bsp, seed)?;
         let player = host.add_player(team)?;
         host.start_match()?;
+        let walk = host.walk(player).unwrap_or_else(|| {
+            WalkPlayer::from_noclip(&NoclipPlayer {
+                position: Vec3::ZERO,
+                view_angles: ViewAngles::ZERO,
+            })
+        });
         Ok(Self {
             host,
             player,
             unlocked_stats: None,
             spectating: false,
+            remainder: Duration::ZERO,
+            walk,
             loadout: Loadout::default(),
             hud: BombHud::default(),
             explosions: Vec::new(),
         })
     }
 
-    /// Runs `ticks` 125 Hz gametype ticks, teleporting the walking player on spawn events.
-    /// Returns whether a spawn rewrote the player's look direction.
-    pub fn advance(&mut self, ticks: usize, simulation: &mut LocalSim) -> Result<bool, GameError> {
+    pub fn is_walking(&self) -> bool {
+        !self.host.noclip(self.player)
+    }
+
+    pub fn walk(&self) -> Option<&WalkPlayer> {
+        self.is_walking().then_some(&self.walk)
+    }
+
+    pub fn view(&self) -> ([f32; 3], [f32; 3]) {
+        if self.is_walking() {
+            (
+                self.walk.eye_position().to_array(),
+                self.walk.view_angles.to_array(),
+            )
+        } else {
+            let mut eye = self.walk.state.origin;
+            eye[2] += 30.0;
+            (eye.to_array(), self.walk.view_angles.to_array())
+        }
+    }
+
+    pub fn velocity(&self) -> Vec3 {
+        if self.is_walking() {
+            self.walk.state.velocity
+        } else {
+            Vec3::ZERO
+        }
+    }
+
+    pub fn inventory(&self) -> Option<qf_engine::game::Inventory> {
+        self.host.inventory(self.player)
+    }
+
+    pub fn projectiles(&self) -> Vec<Projectile> {
+        self.host.projectiles()
+    }
+
+    pub fn movers(&self) -> Vec<MoverPose> {
+        self.host.movers()
+    }
+
+    pub fn set_noclip(&mut self, noclip: bool) {
+        self.host.set_noclip(self.player, noclip);
+    }
+
+    pub fn set_alive(&mut self, alive: bool) {
+        self.host.set_alive(self.player, alive);
+    }
+
+    pub fn edit_walk(&mut self, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
+        if !self.is_walking() {
+            return;
+        }
+        let mut walk = self.walk.clone();
+        if edit(&mut walk) {
+            let replacement = walk.clone();
+            self.host.edit_walk(self.player, |host_walk| {
+                *host_walk = replacement;
+                true
+            });
+            self.walk = walk;
+        }
+    }
+
+    pub fn advance_frame(
+        &mut self,
+        elapsed: Duration,
+        command: WalkCommand,
+        weapons: &mut WeaponInput,
+    ) -> Result<(BombFrameEvents, bool), GameError> {
+        let accumulated = self
+            .remainder
+            .checked_add(elapsed)
+            .ok_or_else(|| GameError::Script("elapsed time overflow".into()))?;
+        let ticks = accumulated.as_nanos() / TICK_DURATION.as_nanos();
+        let ticks = usize::try_from(ticks)
+            .map_err(|_| GameError::Script("too many fixed ticks in one frame".into()))?;
+
+        self.host.push_input(self.player, command);
+        let weapon_input = if ticks > 0 {
+            weapons.take()
+        } else {
+            PlayerInput::default()
+        };
+
+        let mut frame = BombFrameEvents {
+            ticks,
+            ..BombFrameEvents::default()
+        };
         let mut respawned = false;
-        for _ in 0..ticks {
-            if let Some(walk) = simulation.walk() {
-                let [pitch, yaw, _] = walk.view_angles;
-                self.host.set_player_motion(
-                    self.player,
-                    walk.state.origin,
-                    walk.state.velocity,
-                    yaw,
-                    pitch,
-                );
-            }
+
+        for tick in 0..ticks {
+            let input = if tick == 0 {
+                weapon_input
+            } else {
+                PlayerInput {
+                    select: None,
+                    cycle: 0,
+                    ..weapon_input
+                }
+            };
+            self.host.push_weapon_input(self.player, input);
             self.host.tick()?;
+
+            for event in self.host.take_sim_events() {
+                match event {
+                    SimEvent::Pmove { slot, event } if slot as usize == self.player => {
+                        frame.movement.push(event);
+                    }
+                    SimEvent::Trigger(trigger) => {
+                        frame.triggers.push(trigger);
+                    }
+                    SimEvent::Weapon(event) => frame.weapons.push(event),
+                    SimEvent::Pmove { .. } => {}
+                }
+            }
+
             for event in self.host.take_events() {
                 match event.kind.as_str() {
                     "spawn" if event.int("player") == Some(self.player as i64) => {
                         if let Some(origin) = event.vec3("origin") {
                             let yaw = event.float("yaw").unwrap_or(0.0) as f32;
-                            simulation.edit_walk(|walk| {
+                            self.edit_walk(|walk| {
                                 walk.state.origin = origin;
-                                walk.state.velocity = [0.0; 3];
-                                walk.view_angles = [0.0, yaw, 0.0];
+                                walk.state.velocity = Vec3::ZERO;
+                                walk.view_angles = ViewAngles::new(0.0, yaw, 0.0);
                                 respawned = true;
                                 true
                             });
@@ -83,20 +212,25 @@ impl BombSession {
                     _ => {}
                 }
             }
+
+            if let Some(walk) = self.host.walk(self.player) {
+                self.walk = walk;
+            }
         }
+
+        self.remainder =
+            Duration::from_nanos((accumulated.as_nanos() % TICK_DURATION.as_nanos()) as u64);
         self.hud = BombHud::from_values(&self.host.hud(self.player)?);
         if self.spectating && self.hud.alive {
-            // The gametype has no spectator state; keep the player out of the round.
             self.command("suicide", "");
         }
-        Ok(respawned)
+        Ok((frame, respawned))
     }
 
-    /// Applies the gametype's movement lock (round countdown, death) to the pmove stats.
-    pub fn apply_movement_lock(&mut self, simulation: &mut LocalSim) {
+    pub fn apply_movement_lock(&mut self) {
         let locked = self.host.movement_locked() || !self.hud.alive;
         let unlocked_stats = &mut self.unlocked_stats;
-        simulation.edit_walk(|walk| {
+        self.host.edit_walk(self.player, |walk| {
             let stats = &mut walk.state.stats;
             match (locked, *unlocked_stats) {
                 (true, None) => {
@@ -114,12 +248,8 @@ impl BombSession {
                 _ => false,
             }
         });
-    }
-
-    /// Routes the weapon events' damage through the gametype's rules.
-    pub fn apply_weapon_events(&mut self, events: &[WeaponEvent]) {
-        if let Err(error) = self.host.apply_weapon_events(events) {
-            eprintln!("weapon damage: {error}");
+        if let Some(walk) = self.host.walk(self.player) {
+            self.walk = walk;
         }
     }
 
@@ -166,8 +296,7 @@ impl BombSession {
         }
     }
 
-    /// Joins `choice`. Spectating switches the player to noclip; joining a team returns to walking.
-    pub fn set_team(&mut self, choice: TeamChoice, simulation: &mut LocalSim) {
+    pub fn set_team(&mut self, choice: TeamChoice) {
         if choice == self.team_choice() {
             return;
         }
@@ -176,12 +305,12 @@ impl BombSession {
             TeamChoice::Beta => Team::Beta,
             TeamChoice::Spectator => {
                 self.spectating = true;
-                simulation.set_noclip(true);
+                self.set_noclip(true);
                 return;
             }
         };
         self.spectating = false;
-        simulation.set_noclip(false);
+        self.set_noclip(false);
         if let Err(error) = self.host.change_team(self.player, team) {
             eprintln!("team change: {error}");
         }

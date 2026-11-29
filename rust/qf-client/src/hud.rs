@@ -8,6 +8,7 @@
 
 use std::fmt::Write;
 
+use qf_math::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::hud_layout::{self, ElementLayout, HudLayout};
@@ -185,14 +186,14 @@ fn glyph(ch: char) -> Option<[u8; GLYPH_HEIGHT]> {
 /// Snapshot of render-side state for HUD elements.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HudState {
-    pub velocity: [f32; 3],
+    pub velocity: Vec3,
     pub frame_seconds: f32,
 }
 
 /// Horizontal speed in units per second, as the legacy `viewState->xyspeed`
 /// (`source/client/cgame/cg_view.cpp`) used by `cg_showSpeed`.
-pub fn horizontal_speed(velocity: [f32; 3]) -> f32 {
-    velocity[0].hypot(velocity[1])
+pub fn horizontal_speed(velocity: Vec3) -> f32 {
+    velocity.length_xy()
 }
 
 pub trait HudElement {
@@ -555,8 +556,8 @@ mod tests {
 
     #[test]
     fn speed_is_horizontal_only() {
-        assert_eq!(horizontal_speed([3.0, 4.0, 1000.0]), 5.0);
-        assert_eq!(horizontal_speed([0.0, 0.0, -500.0]), 0.0);
+        assert_eq!(horizontal_speed(Vec3::new(3.0, 4.0, 1000.0)), 5.0);
+        assert_eq!(horizontal_speed(Vec3::new(0.0, 0.0, -500.0)), 0.0);
     }
 
     #[test]
@@ -569,7 +570,7 @@ mod tests {
     fn counter_refreshes_at_fixed_rate_with_rounding() {
         let mut ups = UpsCounter::new();
         let state = |speed: f32, dt: f32| HudState {
-            velocity: [speed, 0.0, 0.0],
+            velocity: Vec3::new(speed, 0.0, 0.0),
             frame_seconds: dt,
         };
         ups.update(&state(320.4, 0.001));
@@ -584,7 +585,7 @@ mod tests {
     fn counter_draws_centered_near_bottom() {
         let mut ups = UpsCounter::new();
         ups.update(&HudState {
-            velocity: [320.0, 0.0, 0.0],
+            velocity: Vec3::new(320.0, 0.0, 0.0),
             frame_seconds: 1.0,
         });
         let mut canvas = Canvas::default();
@@ -618,7 +619,7 @@ mod tests {
         let mut rec = RecordIndicator::new();
         rec.show_message("REC SAVED");
         let tick = |dt| HudState {
-            velocity: [0.0; 3],
+            velocity: Vec3::ZERO,
             frame_seconds: dt,
         };
         rec.update(&tick(1.0));

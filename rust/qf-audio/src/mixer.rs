@@ -164,7 +164,7 @@ fn target_gains(voice: &Voice, listener: &Listener, master: f32) -> (f32, f32) {
     let (l, r) = match voice.params.placement {
         Placement::Local => (1.0, 1.0),
         Placement::World { rolloff, .. } if rolloff <= 0.0 => (1.0, 1.0),
-        Placement::World { origin, rolloff } => spatial_gains(listener, origin, rolloff),
+        Placement::World { origin, rolloff } => spatial_gains(listener, origin.into(), rolloff),
     };
     (l * volume, r * volume)
 }
@@ -435,7 +435,10 @@ mod tests {
     #[test]
     fn world_voice_pans_and_attenuates() {
         let (mut h, mut m) = create(RATE);
-        h.send(Command::SetListener(Listener::from_yaw([0.0; 3], 0.0)));
+        h.send(Command::SetListener(Listener::from_yaw(
+            qf_math::Vec3::ZERO,
+            0.0,
+        )));
         let b = buffer(RATE, 1, vec![1.0; 4000]);
         let mut p = params(1, Priority::OneShot);
         // Hard right (negative y when facing +x) and three times the reference distance.
