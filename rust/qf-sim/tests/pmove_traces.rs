@@ -15,7 +15,7 @@ use qf_sim::movement::pmove::*;
 const FIXTURE: &str = include_str!("fixtures/pmove_traces.csv");
 const RATES: &[f32] = &[125.0, 100.0, 62.5, 60.0, 50.0, 30.0];
 
-/// Same-compiler tolerance from `docs/movement-reference.md`.
+/// Same-compiler tolerance from `rust/docs/movement-and-collision.md`.
 const DEFAULT_TOLERANCE: f32 = 0.05;
 /// The dash scenarios differ from the legacy build by up to ~0.033 velocity units (the
 /// legacy x64 build normalises the dash direction with the SSE `rsqrtss` estimate; Rust

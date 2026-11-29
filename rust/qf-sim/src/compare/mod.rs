@@ -3,7 +3,7 @@
 //!
 //! Exact invariants (grounded state, flags, timers, water level, events, touched entities)
 //! are compared separately from the floating-point trajectory (position, velocity, view
-//! height, step height), which uses a tolerance. See `docs/movement-recording.md`.
+//! height, step height), which uses a tolerance. See `rust/docs/movement-and-collision.md`.
 
 use crate::movement::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER};
 use crate::recording::TickResult;

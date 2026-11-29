@@ -3,67 +3,24 @@
 This is <a href="https://www.warsow.net/">Warsow</a>'s fork
 of <a href="http://qfusion.github.io/qfusion/">qfusion</a>, the id Tech 2 derived game engine
 
-## Engine port
+## Rust engine port
 
-For the proposed full engine port, its compatibility questions, architecture, and phased implementation plan, see [ENGINE_PORT.md](ENGINE_PORT.md).
+Documentation for the Rust engine port—including how to run the client and headless CLI tools, the crate layout (`qf-math`, `qf-engine`, `qf-audio`, `qf-client`), high-level architectural seams, movement parity harnesses, and the phased roadmap—lives in [`rust/docs/README.md`](rust/docs/README.md).
 
-### Rust crate shortlist
+Quick start from the repository root (against a local Warsow 2.1 installation):
 
-These are candidate building blocks for the port, not a finalized dependency manifest. The ecosystem catalog [Are We Game Yet?](https://arewegameyet.rs) is a useful discovery resource, not a quality certification.
-
-| Area | Candidate crates | Notes |
-|---|---|---|
-| Graphics and windowing | [`wgpu`](https://crates.io/crates/wgpu), [`winit`](https://crates.io/crates/winit) | Direct `wgpu` rendering with `winit` window and input events, as described in `ENGINE_PORT.md`. |
-| ECS and math | [`bevy_ecs`](https://crates.io/crates/bevy_ecs), [`glam`](https://crates.io/crates/glam) | Use the ECS without adopting the full Bevy engine; keep it behind engine-owned interfaces. |
-| Collision | [`parry3d`](https://crates.io/crates/parry3d) candidate; [`rapier3d`](https://crates.io/crates/rapier3d) if rigid-body simulation is needed | Parry offers collision queries without requiring a rigid-body simulation. Rapier includes Parry and adds rigid bodies, joints, and world simulation. Neither guarantees qfusion-compatible BSP traces or Warsow movement; validate candidates against reference traces. |
-| Audio | [`cpal`](https://crates.io/crates/cpal); evaluate [`kira`](https://crates.io/crates/kira) | CPAL provides low-level audio I/O. Compare Kira's game-audio features before committing to a custom mixer. |
-| Scripting | [`rhai`](https://crates.io/crates/rhai) | Embedded scripting direction; initially for built-in maps and modes. |
-| Content import | [`binrw`](https://crates.io/crates/binrw), [`image`](https://crates.io/crates/image) | Binary parsing and image decoding for import tools; validate offsets, lengths, and malformed inputs. |
-| Configuration and paths | [`serde`](https://crates.io/crates/serde), [`toml`](https://crates.io/crates/toml), [`directories`](https://crates.io/crates/directories) | Configuration serialization and platform-specific user-data paths. |
-| Diagnostics and testing | [`tracing`](https://crates.io/crates/tracing), [`proptest`](https://crates.io/crates/proptest), [`criterion`](https://crates.io/crates/criterion) | Structured diagnostics, property-based tests, and benchmarks. |
-| Multiplayer transport | Evaluate [`renet`](https://crates.io/crates/renet) | Compare with the custom UDP protocol requirements and test under the planned latency/loss envelope before adopting. |
-
-Treat deterministic movement as an explicit cross-platform test requirement; a fixed 125 Hz tick or a particular math/collision crate does not guarantee determinism by itself. See `ENGINE_PORT.md` for the port scope, performance targets, and validation strategy.
-
-### Rust engine and client workspace
-
-The early Rust prototype is organized as a Cargo workspace with two crates:
-
-- `rust/qf-engine` is a GPU- and window-independent library for BSP/PK3 content,
-  collision, parsed map entities, and fixed-step player simulation.
-- `rust/qf-client` is the desktop binary. It owns `winit` window/input,
-  `wgpu` rendering, and `cpal` audio, and consumes engine data through the
-  library interfaces.
-
-From the repository root, build and run the client with an installed Rust
-toolchain and a GPU driver supported by `wgpu`:
-
-```
-cargo run -p qf-client -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3"
+```sh
+cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3"
 ```
 
-The client also accepts a `.bsp` file directly. For a PK3, `--entry` selects
-the BSP path and defaults to `maps/wbomb1.bsp`. Use **WASD** to move, **R/F**
-to rise/fall, the **arrow keys** to look, **B** to play the test beep, and
-**Esc** to quit. The engine's BSP inspection utility can be run with
-`cargo run -p qf-engine --bin bsp-inspect -- <map.bsp | pack.pk3> [--entry maps/wbomb1.bsp] [--obj out.obj]`.
-For PK3 input, pass `--entry`; the client defaults this option to
-`maps/wbomb1.bsp`.
+Workspace checks:
 
-Workspace checks from the repository root:
-
-```
+```sh
 cargo fmt --all -- --check
-cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo build --workspace
+cargo test --workspace
 ```
-
-On Linux, CPAL requires ALSA development headers (for example,
-`libasound2-dev`), and Winit requires the platform's X11 or Wayland development
-libraries. Tests do not require a GPU or audio device. The client preserves
-the prototype's map-preview and noclip controls; this remains a structural
-slice rather than a complete engine port.
 
 ## License (GPLv2)
 

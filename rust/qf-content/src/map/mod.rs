@@ -1,3 +1,3 @@
-//! Format-agnostic map representation (see `docs/MAP_IR.md`).
+//! Format-agnostic map representation (see `rust/docs/content-and-map-ir.md`).
 
 pub mod flags;

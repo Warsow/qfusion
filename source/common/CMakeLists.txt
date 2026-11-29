@@ -93,7 +93,7 @@ endif()
 qf_set_output_dir(pmove_trace "")
 
 # Replays Rust-port movement recordings through gs_pmove.cpp on a real BSP (see
-# docs/movement-recording.md). Unlike pmove_trace it links the actual collision model.
+# rust/docs/movement-and-collision.md). Unlike pmove_trace it links the actual collision model.
 add_executable(pmove_replay
     tools/pmove_replay.cpp
     facilities/gs_pmove.cpp

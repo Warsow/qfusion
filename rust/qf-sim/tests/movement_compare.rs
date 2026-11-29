@@ -1,4 +1,4 @@
-//! Movement recording replay and legacy comparison (see `docs/movement-recording.md`).
+//! Movement recording replay and legacy comparison (see `rust/docs/movement-and-collision.md`).
 //!
 //! The legacy side is the checked-in `wbomb1_sample.legacy.qfrec`, produced by the
 //! `pmove_replay` tool from the same recording. Tests that need the real wbomb1 pack skip

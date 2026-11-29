@@ -1,0 +1,160 @@
+# Qfusion Rust Port Documentation
+
+This directory documents the Rust implementation of the Qfusion / Warsow engine: how the current workspace is structured and run, the high-level architectural seams between subsystems, and the planned roadmap toward a complete, deterministic multiplayer engine.
+
+The existing C/C++ codebase under `source/` serves as the behavioral and physics reference. The Rust port owns its own runtime, ECS simulation, content loaders, renderer, audio engine, and scripting layer rather than translating C++ files one-for-one or adopting a monolithic game framework.
+
+## Documentation Index
+
+- **[Architecture, Seams, and Roadmap](./architecture.md)** — Design principles, crate boundaries, the nine high-level architectural seams, and the phased engineering plan.
+- **[Simulation, ECS, and Gameplay](./simulation-and-gameplay.md)** — The fixed 125 Hz `bevy_ecs` schedule, map triggers and movers, weapons, pickups, sandboxed Rhai scripting, Bomb and Defuse rules, and the remaining ECS unification plan.
+- **[Movement and Collision](./movement-and-collision.md)** — The `pmove` physics port, brush/patch/submodel collision, `.qfrec` movement recording, and C++ parity verification (`pmove_trace`, `pmove_replay`, `qf-movecmp`).
+- **[Content Pipeline and Map IR](./content-and-map-ir.md)** — Virtual filesystem (`Vfs`), `FBSP`/`IBSP` parsing, Quake shaders, images/KTX1, lightmaps, lightgrids, MD3 models, content auditing, and the planned format-agnostic `MapIr`.
+- **[Client, Rendering, and UI](./client-rendering-and-ui.md)** — `winit` event loop and input routing, `wgpu` world/model/HUD passes, menus, loadout/team screens, HUD layout editor, and TOML configuration.
+- **[Audio](./audio.md)** — Device-free engine `SoundEvent`s, WAV/Ogg decoding, caching, OpenAL-equivalent spatialization, the lock-free 128-voice real-time mixer, and `cpal` output.
+- **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone `networking-poc` protocol spike.
+
+---
+
+## Workspace Layout
+
+The root `Cargo.toml` defines a four-crate Rust 2024 workspace under `rust/`:
+
+| Crate | Path | Role |
+|---|---|---|
+| `qf-math` | `rust/qf-math` | Engine-owned math types (`Vec2`, `Vec3`, `Vec4`, `Mat3`, `Mat4`, `Affine2D`, `Angles`, `ViewAngles`, `Basis`, `Bounds`, `Pose`) with optional `bytemuck` support for GPU buffers. |
+| `qf-engine` | `rust/qf-engine` | Window-, GPU-, and audio-device-free engine library (`content`, `simulation`, `game`, `sound`), embedded Rhai gametype scripts (`scripts/gametypes/bomb.rhai`), and headless CLI tools (`bsp-inspect`, `entity-survey`, `world-audit`, `qf-movecmp`). |
+| `qf-audio` | `rust/qf-audio` | WAV and Ogg Vorbis decoding, asset caching, legacy-compatible distance attenuation/stereo panning, a lock-free SPSC 128-voice mixer, and `cpal` device output. |
+| `qf-client` | `rust/qf-client` | Desktop client binary (`winit` window/input, `wgpu` BSP/MD3/HUD renderer, immediate-mode menus and HUD editor, `qf-audio` integration, local `Sim` and Bomb sessions, `.qfrec` recording, and headless `--screenshot`). |
+
+Outside the main Cargo workspace:
+
+- `networking-poc/` (`qfusion-networking-poc`, binary `net-poc`) is an isolated single-client UDP protocol proof of concept exercising datagram framing, sequence handling, and decoupled tick/snapshot rates.
+- `source/common/tools/` contains two minimal C++ reference executables (`pmove_trace` and `pmove_replay`) built via CMake to verify movement and collision parity against `source/common/facilities/gs_pmove.cpp`.
+
+---
+
+## Content Discovery
+
+The repository does not vendor Warsow game archives. Runtime tools and optional real-asset tests read an existing Warsow 2.1 installation read-only:
+
+1. **Map input**: `qf-client` accepts either a `.pk3` archive or a raw `.bsp` path. For `.pk3` inputs, `--entry <bsp-path>` selects the map inside the archive and defaults to `maps/wbomb1.bsp`.
+2. **Game archives (`basewsw`)**: Pass one or more `--game-dir <path>` flags to mount every `*.pk3` in each directory in alphabetical order (later archives override earlier ones), followed by the map `.pk3` itself.
+3. **Default search roots**: When `--game-dir` is omitted, the client mounts `C:\Program Files (x86)\Warsow 2.1\basewsw` and `%APPDATA%\Warsow 2.1\basewsw` if present.
+4. **Test environment variables**:
+   - `WARSOW_BASEWSW` overrides the default `basewsw` path used by `qf-engine` real-map smoke tests, `entity-survey`, and `qf-movecmp`.
+   - `QF_BASEWSW` overrides the `basewsw` path for `qf-audio` headless content tests (`offline_render`).
+   - Tests that require external game packs skip cleanly when the directory is absent.
+
+---
+
+## Running the Desktop Client (`qf-client`)
+
+From the repository root, launch Bomb and Defuse (the default mode) on `wbomb1`:
+
+```sh
+cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3"
+```
+
+Run in freeplay mode (spawns with all 10 weapons at full ammo on `LocalSim` without match rules):
+
+```sh
+cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3" --freeplay
+```
+
+Render a single offscreen frame to a PNG without opening a window or initializing audio:
+
+```sh
+cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3" \
+  --freeplay --screenshot shot.png --shot-size 1920x1080
+```
+
+### CLI Options
+
+| Option | Description |
+|---|---|
+| `<map.bsp \| pack.pk3>` | Map file or `.pk3` archive to load. |
+| `--entry <path>` | BSP entry inside a `.pk3` archive (default: `maps/wbomb1.bsp`). |
+| `--game-dir <dir>` | Repeatable `basewsw` directory to mount for textures, shaders, models, and sounds. |
+| `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |
+| `--team <alpha\|beta>` | Initial team in Bomb and Defuse mode (default: `alpha`). |
+| `--fullscreen` | Start in borderless fullscreen on the active monitor. |
+| `--fov <degrees>` | Horizontal field of view in `(1, 179)` degrees (default: `110`). |
+| `--sensitivity <n>` | Mouse look sensitivity multiplier (default: `3.0`, `0.022` degrees per raw count). |
+| `--record <file.qfrec>` | Start recording walking movement ticks immediately on launch. |
+| `--screenshot <out.png>` | Render one offscreen frame and exit. Supports `--shot-eye x,y,z`, `--shot-angles p,y,r`, and `--shot-size WxH` (default `1280x720`). |
+
+### Controls
+
+| Input | Action |
+|---|---|
+| `W` / `S`, `A` / `D` | Move forward/backward, strafe right/left |
+| `Space` / `C` | Jump / Crouch (walking mode) |
+| `R` / `F` | Fly up / down (spectator noclip mode) |
+| `Right Mouse` or `Left Shift` | Special movement (ground dash, air walljump) |
+| Mouse / `Arrow` keys | Look around |
+| `Left Mouse` | Fire current weapon (or re-grab cursor when ungrabbed) |
+| `1`–`9`, `0` / Mouse Wheel | Select weapon directly (`1` Gunblade … `0` Instagun) / cycle owned weapons |
+| `+` (`=`) / `-` (`_`) | Increase / decrease mouse sensitivity (`0.5` steps) |
+| `M` *(configurable)* | Open Team Join menu (`Alpha`, `Beta`, `Spectate` noclip) in Bomb mode |
+| `L` *(configurable)* | Open Bomb Loadout menu (2 primaries of `RL`/`LG`/`EB`, 1 secondary of `PG`/`RG`/`MG`/`GL`/`GB`) |
+| `G` / `K` *(configurable)* | Drop bomb / Suicide in Bomb mode |
+| `H` *(configurable)* | Open interactive HUD Layout Editor |
+| `B` *(configurable)* | Play UI test sound (`sounds/menu/ok`) / retry audio device init |
+| `F9` | Start / stop `.qfrec` movement recording (freeplay walking ticks) |
+| `F11` or `Alt+Enter` | Toggle borderless fullscreen |
+| `Esc` / `Shift+Esc` | Open/close Pause menu (releases mouse) / Quit client immediately |
+
+### Configuration Files
+
+Client-only UI preferences are stored under `%APPDATA%\qfusion` (Windows) or `$XDG_CONFIG_HOME/qfusion` / `~/.config/qfusion` (Linux/macOS):
+
+- `hud.toml` — Per-element visibility, 3x3 screen anchor, margins, scale, RGBA color overrides, and `[crosshair]` shape (`style`, `size`, `thickness`, `gap`).
+- `keybinds.toml` — `[keys]` overrides for `sound_test`, `drop_bomb`, `suicide`, `loadout_menu`, `team_menu`, and `hud_editor`.
+
+### Diagnostic Environment Variables
+
+- `QF_SHADER_WARNINGS=1` — Print shader script parser warnings on startup.
+- `QF_DEBUG_SHADERS=1` — Print compiled world draw batches and stage counts.
+
+---
+
+## Engine CLI Utilities
+
+All four engine utilities live in `rust/qf-engine/src/bin/` and run headlessly without GPU or window dependencies:
+
+```sh
+# Inspect BSP header, lump counts, collision stats, world bounds, diagnostics, and optional OBJ export
+cargo run -p qf-engine --release --bin bsp-inspect -- "<basewsw>/map_wbomb1.pk3" --entry maps/wbomb1.bsp --obj wbomb1.obj
+
+# Audit shader scripts, textures, sounds, and unhandled entity/item classnames across all map_*.pk3 packs
+cargo run -p qf-engine --release --bin world-audit -- "<basewsw>" --verbose
+
+# Survey inline brush entity classnames (*1..*N) across all official maps
+cargo run -p qf-engine --release --bin entity-survey -- --dump "<basewsw>"
+
+# Generate a scripted movement recording or compare a .qfrec run against Rust and/or C++ pmove_replay
+cargo run -p qf-engine --release --bin qf-movecmp -- sample --map "<basewsw>/map_wbomb1.pk3" --out sample.qfrec
+cargo run -p qf-engine --release --bin qf-movecmp -- compare --recording sample.qfrec --rust-only
+```
+
+---
+
+## Building, Linting, and Testing
+
+Run standard checks from the repository root:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo build --workspace
+cargo test --workspace
+```
+
+Linux builds of `qf-audio` and `qf-client` require system headers for ALSA (`libasound2-dev`) and X11/Wayland. Automated unit and integration tests do not require a display, GPU, or audio output device.
+
+Cross-platform simulation determinism is enforced in CI (`.github/workflows/rust-determinism.yml`) across Ubuntu, Windows, and macOS against pinned FNV-1a state-hash checkpoints and legacy movement trace fixtures:
+
+```sh
+cargo test -p qf-engine --test bomb_synthetic --test pmove_traces --test game_host --test game_sandbox
+```

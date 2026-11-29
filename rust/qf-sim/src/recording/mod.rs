@@ -1,7 +1,7 @@
 //! Versioned movement recordings: the exact per-tick `usercmd` fed to `pmove`, the initial
 //! player state, the map identity and the Rust engine's resulting per-tick state.
 //!
-//! The text format is documented in `docs/movement-recording.md`. Floats are printed with
+//! The text format is documented in `rust/docs/movement-and-collision.md`. Floats are printed with
 //! Rust's shortest round-trip formatting, so parsing a file reproduces the exact `f32`
 //! values and replaying it is bit-for-bit deterministic on the same build.
 

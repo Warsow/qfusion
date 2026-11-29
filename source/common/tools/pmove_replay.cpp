@@ -1,4 +1,4 @@
-// Replays a Rust-port movement recording (docs/movement-recording.md) through the original
+// Replays a Rust-port movement recording (rust/docs/movement-and-collision.md) through the original
 // gs_pmove.cpp against the real BSP collision model (cm_*.cpp), and writes the result in the
 // same recording format so the Rust comparison tool can diff it tick by tick.
 //
