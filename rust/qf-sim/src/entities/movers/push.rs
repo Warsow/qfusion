@@ -1,0 +1,143 @@
+use crate::movement::pmove::{MASK_PLAYERSOLID, PmType};
+
+use super::step::{door_go_down, door_go_up, linear_position, plat_go_down, plat_go_up};
+use super::*;
+
+pub(super) fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], time_ms: i64) {
+    let mut moved: Vec<(usize, Vec3, Vec3)> = Vec::new();
+    let mut blocked = None;
+    for &part in team {
+        let m = mv(world, part);
+        if m.velocity.is_zero() && m.avelocity.is_zero() {
+            continue;
+        }
+        let amove = m.avelocity * FRAME_S;
+        let delta = match &m.linear {
+            Some(linear) => linear_position(linear, time_ms) - m.origin,
+            None => m.velocity * FRAME_S,
+        };
+        let ok = if m.pushes {
+            push(world, ctx, part, delta, amove)
+        } else {
+            let m = mv(world, part);
+            m.origin += delta;
+            m.angles += amove;
+            true
+        };
+        if !ok {
+            blocked = Some(part);
+            break;
+        }
+        moved.push((part, delta, amove));
+    }
+    let Some(obstacle_of) = blocked else {
+        return;
+    };
+    for (part, delta, amove) in moved {
+        let m = mv(world, part);
+        m.origin -= delta;
+        m.angles -= amove;
+    }
+    for &part in team {
+        if let Some((due, _)) = &mut mv(world, part).think {
+            *due += FRAME_MS;
+        }
+    }
+    blocked_by_player(world, obstacle_of);
+}
+
+/// `moveinfo.blocked` with the player as the obstacle.
+fn blocked_by_player(world: &mut World, i: usize) {
+    let m = mv(world, i);
+    let (lump, dmg, kind, state, flags, wait) =
+        (m.lump, m.dmg, m.kind, m.state, m.spawnflags, m.wait_s);
+    if kind == MoverKind::Button {
+        return;
+    }
+    world
+        .resource_mut::<super::components::Outbox>()
+        .events
+        .push(TriggerEvent::Crush {
+            entity: lump,
+            damage: dmg,
+        });
+    match kind {
+        MoverKind::Door | MoverKind::DoorRotating => {
+            if flags & DOOR_CRUSHER != 0 || wait < 0.0 {
+                return;
+            }
+            let leader = mv(world, i).leader;
+            for part in team_of(world, leader) {
+                if state == State::Down {
+                    door_go_up(world, part);
+                } else {
+                    door_go_down(world, part);
+                }
+            }
+        }
+        MoverKind::Plat => match state {
+            State::Up => plat_go_down(world, i),
+            State::Down => plat_go_up(world, i),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn blocked_at(world: &World, ctx: &Ctx, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
+    let all = MoverWorld::new(ctx.world, ctx.models, poses(world));
+    let trace = all.trace(origin, mins, maxs, origin, MASK_PLAYERSOLID);
+    trace.start_solid || trace.all_solid
+}
+
+/// `SV_Push` for one pusher; false when the player blocks it.
+fn push(world: &mut World, ctx: &mut Ctx, i: usize, delta: Vec3, amove: Vec3) -> bool {
+    let m = mv(world, i);
+    let (old_origin, old_angles) = (m.origin, m.angles);
+    m.origin += delta;
+    m.angles += amove;
+    let (lump, pusher_origin, bounds) = (
+        m.lump,
+        m.origin,
+        abs_bounds(m.origin, m.angles, m.mins, m.maxs),
+    );
+
+    let Some((origin, mins, maxs, ground)) = ctx
+        .player
+        .as_ref()
+        .filter(|p| p.state.pm_type <= PmType::Normal)
+        .map(|p| (p.state.origin, p.state.mins, p.state.maxs, p.ground_entity))
+    else {
+        return true;
+    };
+    let riding = ground == Some(lump as i32);
+    if !riding {
+        let overlaps = bounds.overlaps_open(&Bounds::at(origin, mins, maxs));
+        if !overlaps || !blocked_at(world, ctx, origin, mins, maxs) {
+            return true;
+        }
+    }
+
+    let mut pushed = origin + delta;
+    if !amove.is_zero() {
+        let relative = pushed - pusher_origin;
+        let rotated = Angles::from_array((-amove).to_array())
+            .to_axis()
+            .mul_vec3(relative);
+        pushed += rotated - relative;
+    }
+    if !blocked_at(world, ctx, pushed, mins, maxs) {
+        if let Some(player) = ctx.player.as_mut() {
+            player.state.origin = pushed;
+        }
+        return true;
+    }
+    // Staying put is fine when the old position is still free.
+    if !blocked_at(world, ctx, origin, mins, maxs) {
+        return true;
+    }
+    let m = mv(world, i);
+    m.origin = old_origin;
+    m.angles = old_angles;
+    false
+}
