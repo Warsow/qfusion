@@ -1,7 +1,7 @@
 //! Deterministic tests of the brush movers against box worlds.
 
 use super::*;
-use crate::simulation::pmove::{
+use crate::simulation::movement::pmove::{
     CONTENTS_SOLID, PmTrace, PmoveCommand, PmoveRules, PmoveWorld, pmove_with_touch,
 };
 

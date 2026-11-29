@@ -4,16 +4,16 @@
 //! fixed 8 ms ticks, drain [`SimEvent`]s and read a [`SimView`]. It wraps the private
 //! entity world, so callers never see a Bevy type or entity id (players are addressed
 //! by slot, map entities by lump index). It owns no wall clock: the caller decides how
-//! many ticks to run, as [`ModeSimulation`](super::walk::ModeSimulation) does with its
+//! many ticks to run, as [`ModeSimulation`](super::movement::walk::ModeSimulation) does with its
 //! accumulator. It is GPU- and window-free.
 
 use qf_math::Vec3;
 use qf_math::ViewAngles;
 
 use super::entities::{BrushModels, MapEntities, MoverPose, TriggerEvent};
-use super::player::{StepError, TICK_DURATION};
-use super::pmove::{PmoveWorld, PredictedEvent};
-use super::walk::{WalkCommand, WalkPlayer};
+use super::movement::player::{StepError, TICK_DURATION};
+use super::movement::pmove::{PmoveWorld, PredictedEvent};
+use super::movement::walk::{WalkCommand, WalkPlayer};
 use crate::simulation::combat::{PlayerInput, Projectile, WeaponEvent, WeaponId};
 
 /// Everything the simulation reports, in the order it happened within a tick.
@@ -128,7 +128,7 @@ impl SimLog {
                     view_angles,
                 } => sim.add_player(
                     *slot,
-                    WalkPlayer::from_noclip(&crate::simulation::player::NoclipPlayer {
+                    WalkPlayer::from_noclip(&crate::simulation::movement::player::NoclipPlayer {
                         position: *origin,
                         view_angles: *view_angles,
                     }),

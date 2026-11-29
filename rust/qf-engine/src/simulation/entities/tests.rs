@@ -1,5 +1,7 @@
 use super::*;
-use crate::simulation::pmove::{PmTrace, PmoveCommand, PmoveRules, PmoveWorld, pmove_with_touch};
+use crate::simulation::movement::pmove::{
+    PmTrace, PmoveCommand, PmoveRules, PmoveWorld, pmove_with_touch,
+};
 
 /// Axis-aligned boxes standing in for inline brush models.
 struct Boxes(Vec<(Vec3, Vec3)>);

@@ -7,7 +7,7 @@ use qf_audio::{AudioDevice, AudioSystem};
 use qf_engine::content::bsp::Bsp;
 use qf_engine::content::vfs::Vfs;
 use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
-use qf_engine::simulation::pmove::PredictedEvent;
+use qf_engine::simulation::movement::pmove::PredictedEvent;
 use qf_engine::sound::{
     ATTN_NORM, MoverSounds, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT, SoundChannel, SoundEvent,
     SoundName, SoundPosition, SpeakerSet, sound_for_pmove_event, sounds_for_trigger_event,

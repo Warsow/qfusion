@@ -10,7 +10,7 @@ use qf_math::{Angles, Bounds, Vec3};
 
 use super::inventory::Inventory;
 use super::weapons::WeaponId;
-use crate::simulation::pmove::{CONTENTS_SOLID, PmoveWorld};
+use crate::simulation::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
 use crate::simulation::rng::Rng;
 
 pub const EYE_HEIGHT: f32 = 22.0;
@@ -513,7 +513,7 @@ impl Weapons {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simulation::pmove::PmTrace;
+    use crate::simulation::movement::pmove::PmTrace;
     use WeaponId::*;
 
     /// A solid wall on the plane x = 1000 facing -x.

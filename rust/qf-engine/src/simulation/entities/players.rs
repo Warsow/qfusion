@@ -11,9 +11,9 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use crate::simulation::combat::Inventory;
-use crate::simulation::player::{PlayerCommand, StepError};
-use crate::simulation::pmove::{PmoveState, PmoveTouch, PredictedEvent, TouchContext};
-use crate::simulation::walk::{TickOutcome, WalkCommand, WalkPlayer};
+use crate::simulation::movement::player::{PlayerCommand, StepError};
+use crate::simulation::movement::pmove::{PmoveState, PmoveTouch, PredictedEvent, TouchContext};
+use crate::simulation::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
 
 use super::components::{Player, PlayerPresence, Slot};
 use super::movers::{self, MoverWorld};

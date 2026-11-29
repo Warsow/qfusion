@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use qf_engine::content::bsp::{Bsp, read_pk3_entry};
-use qf_engine::simulation::bsp_world::BspWorld;
 use qf_engine::simulation::compare::{
     Cause, LoggingWorld, Report, Tolerances, classify, compare, first_exact_mismatch,
     parse_trace_log, trace_log_to_text,
 };
-use qf_engine::simulation::player::NoclipPlayer;
-use qf_engine::simulation::pmove::PmoveRules;
+use qf_engine::simulation::movement::bsp_world::BspWorld;
+use qf_engine::simulation::movement::player::NoclipPlayer;
+use qf_engine::simulation::movement::pmove::PmoveRules;
 use qf_engine::simulation::recording::{
     MapIdentity, Recording, TickResult, record_script, replay, replay_per_step, replay_with,
     sample_script,

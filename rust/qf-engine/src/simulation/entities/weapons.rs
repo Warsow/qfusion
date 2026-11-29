@@ -12,7 +12,7 @@ use qf_math::Vec3;
 
 use crate::simulation::combat::firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
 use crate::simulation::combat::inventory::Inventory;
-use crate::simulation::player::TICK_DURATION;
+use crate::simulation::movement::player::TICK_DURATION;
 
 use super::components::{Level, Outbox, SimRng};
 use super::movers::MoverWorld;

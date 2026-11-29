@@ -3,7 +3,7 @@
 use bevy_ecs::prelude::Component;
 
 use super::*;
-use crate::simulation::pmove::{PmTrace, PmoveWorld};
+use crate::simulation::movement::pmove::{PmTrace, PmoveWorld};
 
 struct Models;
 

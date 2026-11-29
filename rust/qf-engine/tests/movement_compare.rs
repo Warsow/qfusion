@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 
 use qf_engine::content::bsp::{Bsp, read_pk3_entry};
-use qf_engine::simulation::bsp_world::BspWorld;
 use qf_engine::simulation::compare::{Tolerances, compare, first_exact_mismatch};
-use qf_engine::simulation::pmove::PmoveRules;
+use qf_engine::simulation::movement::bsp_world::BspWorld;
+use qf_engine::simulation::movement::pmove::PmoveRules;
 use qf_engine::simulation::recording::{Recording, TickResult, replay};
 
 const SAMPLE: &str = include_str!("fixtures/wbomb1_sample.qfrec");

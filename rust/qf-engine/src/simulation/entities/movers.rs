@@ -12,7 +12,7 @@ use qf_math::{Angles, Bounds, Vec3};
 
 use crate::content::bsp::ModelPose;
 use crate::content::bsp::entities::Entity as LumpEntity;
-use crate::simulation::pmove::{
+use crate::simulation::movement::pmove::{
     CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_PLAYERSOLID, PmTrace, PmType, PmoveState, PmoveWorld,
 };
 

@@ -3,10 +3,10 @@
 use qf_engine::content::bsp::entities::Entity;
 use qf_engine::simulation::combat::{PlayerInput, WeaponEvent, WeaponId};
 use qf_engine::simulation::entities::{BrushModels, MapEntities};
-use qf_engine::simulation::player::NoclipPlayer;
-use qf_engine::simulation::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
+use qf_engine::simulation::movement::player::NoclipPlayer;
+use qf_engine::simulation::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
+use qf_engine::simulation::movement::walk::{WalkCommand, WalkPlayer};
 use qf_engine::simulation::sim::{Sim, SimEvent};
-use qf_engine::simulation::walk::{WalkCommand, WalkPlayer};
 use qf_math::Vec3;
 
 struct Models;

@@ -36,13 +36,13 @@ use qf_math::{Angles, Bounds, Pose, Vec3, ViewAngles};
 use crate::content::bsp::entities::Entity;
 use crate::content::bsp::{ModelPose, Trace, TracePlane};
 
-const CONTENT_SOLID: u32 = super::pmove::CONTENTS_SOLID;
+const CONTENT_SOLID: u32 = super::movement::pmove::CONTENTS_SOLID;
 
-use super::player::StepError;
+use super::movement::player::StepError;
 #[cfg(test)]
-use super::pmove::{PMF_ON_GROUND, PMF_TIME_TELEPORT, PmEvent, PmType};
-use super::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext};
-use super::walk::{TickOutcome, WalkCommand, WalkPlayer};
+use super::movement::pmove::{PMF_ON_GROUND, PMF_TIME_TELEPORT, PmEvent, PmType};
+use super::movement::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext};
+use super::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
 use crate::simulation::combat::{Inventory, PlayerInput, Projectile, WeaponEvent};
 
 mod components;

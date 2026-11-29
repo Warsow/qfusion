@@ -6,7 +6,7 @@
 
 use crate::content::bsp::entities::Entity;
 use crate::simulation::entities::TriggerEvent;
-use crate::simulation::pmove::{PmEvent, PredictedEvent};
+use crate::simulation::movement::pmove::{PmEvent, PredictedEvent};
 use qf_math::Vec3;
 
 pub const ATTN_NONE: f32 = 0.0;

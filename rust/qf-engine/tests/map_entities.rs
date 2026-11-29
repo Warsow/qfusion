@@ -5,9 +5,9 @@ use std::time::Duration;
 use qf_engine::content::bsp::entities::Entity;
 use qf_engine::content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
-use qf_engine::simulation::player::NoclipPlayer;
-use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
-use qf_engine::simulation::walk::{ModeSimulation, MovementMode, WalkCommand};
+use qf_engine::simulation::movement::player::NoclipPlayer;
+use qf_engine::simulation::movement::pmove::{PmTrace, PmoveWorld};
+use qf_engine::simulation::movement::walk::{ModeSimulation, MovementMode, WalkCommand};
 use qf_math::Vec3;
 
 struct Boxes(Vec<(Vec3, Vec3)>);
@@ -201,8 +201,8 @@ fn all_official_maps_spawn_without_warnings() {
 /// all, and checks that nothing goes non-finite.
 #[test]
 fn all_official_maps_with_movers_run_headlessly() {
-    use qf_engine::simulation::bsp_world::BspWorld;
     use qf_engine::simulation::entities::SUPPORTED_MOVERS;
+    use qf_engine::simulation::movement::bsp_world::BspWorld;
     let base = std::env::var("WARSOW_BASEWSW")
         .unwrap_or_else(|_| r"C:\Program Files (x86)\Warsow 2.1\basewsw".into());
     let Ok(dir) = std::fs::read_dir(&base) else {
@@ -297,7 +297,7 @@ fn all_official_maps_with_movers_run_headlessly() {
 
 #[test]
 fn real_wbomb1_pads_launch_a_walking_player() {
-    use qf_engine::simulation::bsp_world::BspWorld;
+    use qf_engine::simulation::movement::bsp_world::BspWorld;
     let base = std::env::var("WARSOW_BASEWSW")
         .unwrap_or_else(|_| r"C:\Program Files (x86)\Warsow 2.1\basewsw".into());
     let pk3 = std::path::Path::new(&base).join("map_wbomb1.pk3");

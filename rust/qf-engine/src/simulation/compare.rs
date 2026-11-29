@@ -10,7 +10,9 @@ use std::fmt::{self, Write as _};
 
 use qf_math::Vec3;
 
-use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld};
+use super::movement::pmove::{
+    CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld,
+};
 use super::recording::{Recording, TickResult};
 
 /// Content bits a point query can report in the Rust world; movement only reads these.

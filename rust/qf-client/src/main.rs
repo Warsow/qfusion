@@ -29,12 +29,12 @@ use std::time::{Duration, Instant};
 use hud::HudElement;
 use qf_engine::content::bsp::{Bsp, WorldMesh, read_pk3_entry};
 use qf_engine::content::shader::ShaderLib;
-use qf_engine::simulation::bsp_world::BspWorld;
 use qf_engine::simulation::combat::Team;
 use qf_engine::simulation::entities::{MapEntities, TriggerEvent};
-use qf_engine::simulation::player::NoclipPlayer;
+use qf_engine::simulation::movement::bsp_world::BspWorld;
+use qf_engine::simulation::movement::player::NoclipPlayer;
+use qf_engine::simulation::movement::walk::WalkCommand;
 use qf_engine::simulation::recording::{MapIdentity, Recorder};
-use qf_engine::simulation::walk::WalkCommand;
 use winit::application::ApplicationHandler;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,

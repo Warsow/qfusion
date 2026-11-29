@@ -9,7 +9,7 @@
 //! harness' own plane/box world, so these tests exercise movement integration only;
 //! BSP collision is validated separately in `tests/bsp.rs` and `tests/pmove_bsp.rs`.
 
-use qf_engine::simulation::pmove::*;
+use qf_engine::simulation::movement::pmove::*;
 use qf_math::Vec3;
 
 const FIXTURE: &str = include_str!("fixtures/pmove_traces.csv");

@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use qf_math::{Angles, Vec3, ViewAngles, angle_to_short};
 
-use super::entities::{BrushModels, MapEntities, TriggerEvent};
 use super::player::{NoclipPlayer, PlayerCommand, StepError, TICK_DURATION};
 use super::pmove::{
     BUTTON_SPECIAL, PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveTouch,
     PmoveWorld, PredictedEvent, pmove, pmove_with_touch,
 };
+use crate::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
 
 pub const MOVE_AXIS: f32 = 127.0;
 /// Slot of the local player in the entity world.

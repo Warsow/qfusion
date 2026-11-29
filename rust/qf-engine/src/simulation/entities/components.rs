@@ -7,8 +7,8 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use super::{Destination, Occupant, TriggerEvent};
-use crate::simulation::player::TICK_DURATION;
-use crate::simulation::pmove::{PmoveState, PredictedEvent, TouchContext};
+use crate::simulation::movement::player::TICK_DURATION;
+use crate::simulation::movement::pmove::{PmoveState, PredictedEvent, TouchContext};
 use crate::simulation::rng::Rng;
 
 /// Stable engine-facing player slot. Shared by physics and gametype entities,

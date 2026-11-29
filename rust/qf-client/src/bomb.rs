@@ -9,13 +9,13 @@ use qf_engine::content::bsp::Bsp;
 use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost};
 use qf_engine::simulation::combat::{PlayerInput, Projectile, Team, WeaponEvent};
 use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
-use qf_engine::simulation::player::{NoclipPlayer, TICK_DURATION};
-use qf_engine::simulation::pmove::{
+use qf_engine::simulation::movement::player::{NoclipPlayer, TICK_DURATION};
+use qf_engine::simulation::movement::pmove::{
     PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveStats, PredictedEvent,
 };
+use qf_engine::simulation::movement::walk::{WalkCommand, WalkPlayer};
 use qf_engine::simulation::sim::SimEvent;
 use qf_engine::simulation::value::Value;
-use qf_engine::simulation::walk::{WalkCommand, WalkPlayer};
 use qf_math::{Vec3, ViewAngles};
 
 use crate::hud::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};

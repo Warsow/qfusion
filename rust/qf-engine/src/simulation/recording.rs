@@ -9,13 +9,13 @@ use std::fmt::{self, Write as _};
 
 use qf_math::Vec3;
 
-use super::player::{NoclipPlayer, StepError, TICK_DURATION};
-use super::pmove::{
+use super::movement::player::{NoclipPlayer, StepError, TICK_DURATION};
+use super::movement::pmove::{
     PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveStats, PmoveTouch, PmoveWorld,
     PredictedEvent, TouchContext, pmove, pmove_with_touch,
 };
 
-use super::walk::{ModeSimulation, MovementMode, TickLogEntry, WalkCommand};
+use super::movement::walk::{ModeSimulation, MovementMode, TickLogEntry, WalkCommand};
 
 pub const FORMAT_NAME: &str = "qfusion-movement-recording";
 pub const FORMAT_VERSION: u32 = 1;
@@ -711,7 +711,7 @@ pub fn record_script<W: PmoveWorld>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simulation::pmove::{PmTrace, PmoveCommand};
+    use crate::simulation::movement::pmove::{PmTrace, PmoveCommand};
 
     /// Infinite floor at z = 0.
     struct Floor;
@@ -803,7 +803,7 @@ mod tests {
         let mut recording = sample();
         recording.ticks[10].result.trigger = true;
         recording.ticks[10].result.velocity = Vec3::new(0.0, 0.0, 900.0);
-        recording.ticks[10].result.flags |= crate::simulation::pmove::PMF_JUMPPAD_TIME;
+        recording.ticks[10].result.flags |= crate::simulation::movement::pmove::PMF_JUMPPAD_TIME;
         let replayed = replay(&Floor, &PmoveRules::default(), &recording);
         assert_eq!(replayed[10].velocity, Vec3::new(0.0, 0.0, 900.0));
         assert!(replayed[11].origin[2] > replayed[10].origin[2]);

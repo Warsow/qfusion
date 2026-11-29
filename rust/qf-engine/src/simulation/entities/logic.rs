@@ -5,7 +5,7 @@
 use bevy_ecs::prelude::*;
 use qf_math::{Angles, Bounds, Vec3};
 
-use crate::simulation::pmove::{
+use crate::simulation::movement::pmove::{
     PMF_JUMPPAD_TIME, PMF_ON_GROUND, PMF_TIME_TELEPORT, PMF_WALLJUMPCOUNT, PmEvent, PmType,
     PmoveState, PredictedEvent, TouchContext,
 };

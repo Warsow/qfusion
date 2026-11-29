@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use qf_engine::content::bsp::{Bsp, read_pk3_entry};
-use qf_engine::simulation::bsp_world::BspWorld;
-use qf_engine::simulation::player::NoclipPlayer;
-use qf_engine::simulation::walk::{ModeSimulation, MovementMode, WalkCommand};
+use qf_engine::simulation::movement::bsp_world::BspWorld;
+use qf_engine::simulation::movement::player::NoclipPlayer;
+use qf_engine::simulation::movement::walk::{ModeSimulation, MovementMode, WalkCommand};
 
 fn le(v: i32) -> [u8; 4] {
     v.to_le_bytes()

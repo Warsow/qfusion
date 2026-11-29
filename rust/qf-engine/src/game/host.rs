@@ -16,7 +16,6 @@ use rhai::{
 use crate::content::bsp::entities::Entity;
 use crate::content::bsp::{Bsp, Model};
 
-use crate::simulation::bsp_world::BspWorld;
 use crate::simulation::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::simulation::combat::player::{DamageCause, DamageRequest, Player, Team};
 use crate::simulation::combat::weapons::WeaponId;
@@ -24,11 +23,12 @@ use crate::simulation::entities::roster::Roster;
 use crate::simulation::entities::{
     BrushModels, Gametype, MapEntities, MoverPose, MoverWorld, TriggerEvent, Victim,
 };
-use crate::simulation::player::NoclipPlayer;
-use crate::simulation::pmove::{PmTrace, PmoveWorld};
+use crate::simulation::movement::bsp_world::BspWorld;
+use crate::simulation::movement::player::NoclipPlayer;
+use crate::simulation::movement::pmove::{PmTrace, PmoveWorld};
+use crate::simulation::movement::walk::{WalkCommand, WalkPlayer};
 use crate::simulation::sim::{Sim, SimEvent, SimView};
 use crate::simulation::value::Value;
-use crate::simulation::walk::{WalkCommand, WalkPlayer};
 
 pub const TICK_MS: u64 = 8;
 type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
@@ -162,7 +162,7 @@ impl Core {
             mins,
             maxs,
             end,
-            crate::simulation::pmove::CONTENTS_SOLID,
+            crate::simulation::movement::pmove::CONTENTS_SOLID,
         )
     }
 

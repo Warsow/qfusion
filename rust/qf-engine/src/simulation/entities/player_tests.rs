@@ -1,7 +1,7 @@
 //! The ECS `Movement` system against the direct `pmove` + touch-hook path.
 
 use super::*;
-use crate::simulation::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
+use crate::simulation::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 
 struct Models;
 
@@ -88,7 +88,7 @@ fn command(tick: usize) -> WalkCommand {
 }
 
 fn walker() -> WalkPlayer {
-    let mut player = WalkPlayer::from_noclip(&crate::simulation::player::NoclipPlayer {
+    let mut player = WalkPlayer::from_noclip(&crate::simulation::movement::player::NoclipPlayer {
         position: Vec3::new(-140.0, 0.0, 0.0),
         view_angles: qf_math::ViewAngles::ZERO,
     });

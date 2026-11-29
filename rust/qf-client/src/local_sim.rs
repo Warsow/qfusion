@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use qf_engine::simulation::combat::{PlayerInput, WeaponEvent, WeaponId};
 use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
-use qf_engine::simulation::player::{NoclipPlayer, StepError, TICK_DURATION};
-use qf_engine::simulation::pmove::{PmoveWorld, PredictedEvent};
+use qf_engine::simulation::movement::player::{NoclipPlayer, StepError, TICK_DURATION};
+use qf_engine::simulation::movement::pmove::{PmoveWorld, PredictedEvent};
+use qf_engine::simulation::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
 use qf_engine::simulation::sim::{Sim, SimEvent};
-use qf_engine::simulation::walk::{TickLogEntry, WalkCommand, WalkPlayer};
 
 use crate::weapon_input::WeaponInput;
 
@@ -207,7 +207,7 @@ impl LocalSim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qf_engine::simulation::pmove::PmTrace;
+    use qf_engine::simulation::movement::pmove::PmTrace;
     use qf_math::Vec3;
 
     struct Void;
