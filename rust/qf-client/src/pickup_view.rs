@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use qf_engine::content::bsp::entities::Entity;
-use qf_engine::game::pickups::{PickupEvent, Pickups};
-use qf_engine::game::{Player, Team};
+use qf_engine::simulation::combat::pickups::{PickupEvent, Pickups};
+use qf_engine::simulation::combat::{Player, Team};
 use qf_math::Vec3;
 
 /// Standing eye height above the player origin (`PLAYER_STAND_VIEWHEIGHT`).

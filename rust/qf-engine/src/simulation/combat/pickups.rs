@@ -15,8 +15,8 @@ use qf_math::{Bounds, Vec3};
 
 use crate::content::bsp::entities::Entity;
 
-use super::combat::{Player, START_HEALTH};
 use super::items::{ARMOR_GA_MAX, ARMOR_YA_MAX, ItemDef, ItemId, ItemKind, item_by_classname};
+use super::player::{Player, START_HEALTH};
 
 const ITEM_MINS: Vec3 = Vec3::new(-15.0, -15.0, -15.0);
 const ITEM_MAXS: Vec3 = Vec3::new(15.0, 15.0, 31.0);
@@ -212,8 +212,8 @@ pub fn apply_item(player: &mut Player, def: &ItemDef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::combat::Team;
-    use crate::game::weapons::WeaponId;
+    use crate::simulation::combat::player::Team;
+    use crate::simulation::combat::weapons::WeaponId;
 
     fn ent(pairs: &[(&str, &str)]) -> Entity {
         Entity {
@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(
             player
                 .inventory
-                .powerup_seconds(crate::game::items::Powerup::Quad),
+                .powerup_seconds(crate::simulation::combat::items::Powerup::Quad),
             31
         );
     }

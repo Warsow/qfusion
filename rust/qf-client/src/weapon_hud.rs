@@ -4,7 +4,7 @@
 //! client feeds `WeaponSnapshot::from_inventory` from `Sim` once per frame, outside the sim.
 use std::fmt::Write;
 
-use qf_engine::game::{Inventory, WeaponId};
+use qf_engine::simulation::combat::{Inventory, WeaponId};
 
 use crate::hud::{Canvas, Rect, Screen, text_size};
 use crate::hud_layout::{self, ElementLayout, HudLayout};

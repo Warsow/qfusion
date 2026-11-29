@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use qf_engine::game::{PlayerInput, WeaponEvent, WeaponId};
+use qf_engine::simulation::combat::{PlayerInput, WeaponEvent, WeaponId};
 use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
 use qf_engine::simulation::player::{NoclipPlayer, StepError, TICK_DURATION};
 use qf_engine::simulation::pmove::{PmoveWorld, PredictedEvent};
@@ -98,11 +98,11 @@ impl LocalSim {
         }
     }
 
-    pub fn inventory(&mut self) -> Option<&qf_engine::game::Inventory> {
+    pub fn inventory(&mut self) -> Option<&qf_engine::simulation::combat::Inventory> {
         self.sim.inventory(LOCAL_SLOT)
     }
 
-    pub fn projectiles(&mut self) -> Vec<qf_engine::game::Projectile> {
+    pub fn projectiles(&mut self) -> Vec<qf_engine::simulation::combat::Projectile> {
         self.sim.view().projectiles
     }
 

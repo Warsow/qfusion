@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
 
-use super::combat::{Player, Team};
-use super::host::Value;
-use crate::simulation::entities::Slot;
+use super::components::Slot;
+use crate::simulation::combat::player::{Player, Team};
+use crate::simulation::value::Value;
 
 #[derive(Component, Debug)]
 pub(crate) struct GamePlayer(pub(crate) Player);
@@ -38,13 +38,13 @@ pub struct Roster<'w> {
 impl<'w> Roster<'w> {
     /// Registers the roster resources in `world` once. Movement starts locked until the
     /// script opens the round.
-    pub fn init(world: &mut World) {
+    pub(crate) fn init(world: &mut World) {
         world.insert_resource(MovementLock(true));
         world.insert_resource(HudState::default());
         world.insert_resource(SlotIndex::default());
     }
 
-    pub fn new(world: &'w mut World) -> Self {
+    pub(crate) fn new(world: &'w mut World) -> Self {
         Self { world }
     }
 

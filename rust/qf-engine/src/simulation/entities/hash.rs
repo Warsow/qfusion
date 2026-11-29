@@ -73,7 +73,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
         hash.text(&slot);
         component::<super::players::Cmd>(&mut hash, world, entity);
         component::<super::players::Walker>(&mut hash, world, entity);
-        component::<crate::game::Inventory>(&mut hash, world, entity);
+        component::<crate::simulation::combat::Inventory>(&mut hash, world, entity);
         component::<super::weapons::WeaponCmd>(&mut hash, world, entity);
         component::<super::weapons::Alive>(&mut hash, world, entity);
     }

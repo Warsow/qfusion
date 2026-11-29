@@ -1,9 +1,12 @@
 pub mod bsp_world;
+pub mod combat;
 pub mod compare;
 pub mod directions;
 pub mod entities;
 pub mod player;
 pub mod pmove;
 pub mod recording;
+pub mod rng;
 pub mod sim;
+pub mod value;
 pub mod walk;

@@ -10,7 +10,7 @@ use qf_engine::content::bsp::Bsp;
 use qf_engine::content::image::load_image;
 use qf_engine::content::shader::{MapSource, ShaderLib};
 use qf_engine::content::vfs::Vfs;
-use qf_engine::game::Pickups;
+use qf_engine::simulation::combat::Pickups;
 use qf_engine::simulation::entities::MapEntities;
 use qf_engine::sound::{
     SOUND_JUMPPAD, SOUND_LAUNCHPAD, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT, SOUND_WALLJUMP_FAILED,

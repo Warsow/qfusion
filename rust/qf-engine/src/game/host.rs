@@ -17,18 +17,18 @@ use crate::content::bsp::entities::Entity;
 use crate::content::bsp::{Bsp, Model};
 
 use crate::simulation::bsp_world::BspWorld;
+use crate::simulation::combat::firing::{PlayerInput, Projectile, WeaponEvent};
+use crate::simulation::combat::player::{DamageCause, DamageRequest, Player, Team};
+use crate::simulation::combat::weapons::WeaponId;
+use crate::simulation::entities::roster::Roster;
 use crate::simulation::entities::{
     BrushModels, Gametype, MapEntities, MoverPose, MoverWorld, TriggerEvent, Victim,
 };
 use crate::simulation::player::NoclipPlayer;
 use crate::simulation::pmove::{PmTrace, PmoveWorld};
 use crate::simulation::sim::{Sim, SimEvent, SimView};
+use crate::simulation::value::Value;
 use crate::simulation::walk::{WalkCommand, WalkPlayer};
-
-use super::combat::{DamageCause, DamageRequest, Player, Team};
-use super::firing::{PlayerInput, Projectile, WeaponEvent};
-use super::roster::Roster;
-use super::weapons::WeaponId;
 
 pub const TICK_MS: u64 = 8;
 type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
@@ -84,32 +84,21 @@ impl fmt::Display for GameError {
 
 impl std::error::Error for GameError {}
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Str(String),
-    Vec3(Vec3),
-}
-
-impl Value {
-    fn from_dynamic(value: &Dynamic) -> Option<Self> {
-        if let Ok(int) = value.as_int() {
-            Some(Self::Int(int))
-        } else if let Ok(float) = value.as_float() {
-            Some(Self::Float(float))
-        } else if let Ok(flag) = value.as_bool() {
-            Some(Self::Bool(flag))
-        } else if let Some(text) = value.clone().try_cast::<ImmutableString>() {
-            Some(Self::Str(text.to_string()))
-        } else {
-            value
-                .clone()
-                .try_cast::<rhai::Array>()
-                .and_then(|array| to_vec3(&array).ok())
-                .map(Self::Vec3)
-        }
+fn value_from_dynamic(value: &Dynamic) -> Option<Value> {
+    if let Ok(int) = value.as_int() {
+        Some(Value::Int(int))
+    } else if let Ok(float) = value.as_float() {
+        Some(Value::Float(float))
+    } else if let Ok(flag) = value.as_bool() {
+        Some(Value::Bool(flag))
+    } else if let Some(text) = value.clone().try_cast::<ImmutableString>() {
+        Some(Value::Str(text.to_string()))
+    } else {
+        value
+            .clone()
+            .try_cast::<rhai::Array>()
+            .and_then(|array| to_vec3(&array).ok())
+            .map(Value::Vec3)
     }
 }
 
@@ -178,7 +167,7 @@ impl Core {
     }
 
     fn roster(&mut self) -> Roster<'_> {
-        Roster::new(self.sim.map_mut().world_mut())
+        self.sim.map_mut().roster()
     }
 
     fn forward_map_events(&mut self) {
@@ -597,7 +586,7 @@ fn register_api(engine: &mut Engine) {
     engine.register_fn("emit", |g: &mut Game, kind: &str, data: Map| {
         let fields = data
             .iter()
-            .filter_map(|(key, value)| Some((key.to_string(), Value::from_dynamic(value)?)))
+            .filter_map(|(key, value)| Some((key.to_string(), value_from_dynamic(value)?)))
             .collect();
         g.core().events.push(GameEvent {
             kind: kind.to_owned(),
@@ -762,7 +751,7 @@ impl GameHost {
             MapEntities::spawn_for_gametype(entities, &*brush, &Gametype::bomb()),
             seed,
         );
-        Roster::init(sim.map_mut().world_mut());
+        sim.map_mut().init_roster();
         let game = Game(Arc::new(Mutex::new(Core {
             sim,
             models: brush,
@@ -1130,7 +1119,7 @@ impl GameHost {
         core.sim.map_mut().player(slot).cloned()
     }
 
-    pub fn inventory(&self, id: usize) -> Option<super::inventory::Inventory> {
+    pub fn inventory(&self, id: usize) -> Option<crate::simulation::combat::inventory::Inventory> {
         let slot = u8::try_from(id).ok()?;
         let mut core = self.game.core();
         core.sim.inventory(slot).cloned()
@@ -1228,7 +1217,7 @@ impl GameHost {
         let map = result.try_cast::<Map>().unwrap_or_default();
         Ok(map
             .iter()
-            .filter_map(|(key, value)| Some((key.to_string(), Value::from_dynamic(value)?)))
+            .filter_map(|(key, value)| Some((key.to_string(), value_from_dynamic(value)?)))
             .collect())
     }
 }

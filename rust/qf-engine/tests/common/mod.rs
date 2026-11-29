@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use qf_engine::game::{GameEvent, GameHost, Value};
+use qf_engine::game::{GameEvent, GameHost};
+use qf_engine::simulation::value::Value;
 use qf_math::Vec3;
 
 /// Drives a `GameHost` at the fixed tick with scripted player positions.

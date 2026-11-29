@@ -7,9 +7,9 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use super::{Destination, Occupant, TriggerEvent};
-use crate::game::Rng;
 use crate::simulation::player::TICK_DURATION;
 use crate::simulation::pmove::{PmoveState, PredictedEvent, TouchContext};
+use crate::simulation::rng::Rng;
 
 /// Stable engine-facing player slot. Shared by physics and gametype entities,
 /// so there is no separate roster entity per player.
@@ -208,5 +208,5 @@ pub(super) struct PendingTouches(pub Vec<Entity>);
 pub(super) struct Outbox {
     pub events: Vec<TriggerEvent>,
     pub predicted: Vec<PredictedEvent>,
-    pub weapons: Vec<crate::game::firing::WeaponEvent>,
+    pub weapons: Vec<crate::simulation::combat::firing::WeaponEvent>,
 }

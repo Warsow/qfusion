@@ -14,7 +14,7 @@ use super::entities::{BrushModels, MapEntities, MoverPose, TriggerEvent};
 use super::player::{StepError, TICK_DURATION};
 use super::pmove::{PmoveWorld, PredictedEvent};
 use super::walk::{WalkCommand, WalkPlayer};
-use crate::game::{PlayerInput, Projectile, WeaponEvent, WeaponId};
+use crate::simulation::combat::{PlayerInput, Projectile, WeaponEvent, WeaponId};
 
 /// Everything the simulation reports, in the order it happened within a tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -237,11 +237,11 @@ impl Sim {
         self.map.push_weapon_input(slot, input);
     }
 
-    pub fn inventory(&mut self, slot: u8) -> Option<&crate::game::Inventory> {
+    pub fn inventory(&mut self, slot: u8) -> Option<&crate::simulation::combat::Inventory> {
         self.map.inventory(slot)
     }
 
-    pub fn inventory_mut(&mut self, slot: u8) -> Option<&mut crate::game::Inventory> {
+    pub fn inventory_mut(&mut self, slot: u8) -> Option<&mut crate::simulation::combat::Inventory> {
         self.map.inventory_mut(slot)
     }
 

@@ -1,7 +1,7 @@
 //! Weapons inside the `Sim`: usercmd buttons in, `SimEvent::Weapon` and entity state out.
 
 use qf_engine::content::bsp::entities::Entity;
-use qf_engine::game::{PlayerInput, WeaponEvent, WeaponId};
+use qf_engine::simulation::combat::{PlayerInput, WeaponEvent, WeaponId};
 use qf_engine::simulation::entities::{BrushModels, MapEntities};
 use qf_engine::simulation::player::NoclipPlayer;
 use qf_engine::simulation::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};

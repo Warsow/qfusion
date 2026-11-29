@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use qf_engine::content::bsp::entities::Entity;
-use qf_engine::game::{GameHost, Team, Value};
+use qf_engine::game::GameHost;
+use qf_engine::simulation::combat::Team;
 use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
+use qf_engine::simulation::value::Value;
 use qf_math::Vec3;
 
 /// Infinite floor at z = 0.
@@ -238,7 +240,7 @@ fn hud_is_published_once_per_tick() {
 
 #[test]
 fn weapon_events_route_damage_through_the_script() {
-    use qf_engine::game::{WeaponEvent, WeaponId};
+    use qf_engine::simulation::combat::{WeaponEvent, WeaponId};
     let mut host = host(1);
     let id = host.add_player(Team::Alpha).unwrap();
     host.start_match().unwrap();

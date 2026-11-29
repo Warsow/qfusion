@@ -1,7 +1,7 @@
 //! Placeholder weapon effects drawn on the HUD canvas: tracer lines, projectile dots and impact
 //! flashes, projected from world space. Replaced by real effects once models and particles land.
 
-use qf_engine::game::{Projectile, WeaponEvent};
+use qf_engine::simulation::combat::{Projectile, WeaponEvent};
 use qf_math::{Vec2, Vec3};
 
 use crate::hud::{Canvas, Rect};
@@ -30,8 +30,8 @@ pub struct Fx {
     impacts: Vec<Impact>,
 }
 
-fn weapon_color(weapon: qf_engine::game::WeaponId) -> [f32; 3] {
-    use qf_engine::game::WeaponId::*;
+fn weapon_color(weapon: qf_engine::simulation::combat::WeaponId) -> [f32; 3] {
+    use qf_engine::simulation::combat::WeaponId::*;
     match weapon {
         Machinegun | Riotgun => [1.0, 0.9, 0.4],
         Lasergun => [1.0, 0.3, 0.3],
@@ -154,7 +154,7 @@ mod tests {
             0.0,
             &[WeaponEvent::Tracer {
                 player: 0,
-                weapon: qf_engine::game::WeaponId::Machinegun,
+                weapon: qf_engine::simulation::combat::WeaponId::Machinegun,
                 from: Vec3::ZERO,
                 to: Vec3::ONE,
             }],

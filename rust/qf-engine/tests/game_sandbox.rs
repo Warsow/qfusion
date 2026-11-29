@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use qf_engine::game::{GameHost, Team, Value};
+use qf_engine::game::GameHost;
+use qf_engine::simulation::combat::Team;
 use qf_engine::simulation::pmove::{PmTrace, PmoveWorld};
+use qf_engine::simulation::value::Value;
 use qf_math::Vec3;
 
 struct Empty;

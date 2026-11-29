@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qf_engine::content::bsp::Bsp;
-use qf_engine::game::{
-    BOMB_SCRIPT, GameError, GameHost, PlayerInput, Projectile, Team, Value, WeaponEvent,
-};
+use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost};
+use qf_engine::simulation::combat::{PlayerInput, Projectile, Team, WeaponEvent};
 use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
 use qf_engine::simulation::player::{NoclipPlayer, TICK_DURATION};
 use qf_engine::simulation::pmove::{
     PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveStats, PredictedEvent,
 };
 use qf_engine::simulation::sim::SimEvent;
+use qf_engine::simulation::value::Value;
 use qf_engine::simulation::walk::{WalkCommand, WalkPlayer};
 use qf_math::{Vec3, ViewAngles};
 
@@ -100,7 +100,7 @@ impl BombSession {
         }
     }
 
-    pub fn inventory(&self) -> Option<qf_engine::game::Inventory> {
+    pub fn inventory(&self) -> Option<qf_engine::simulation::combat::Inventory> {
         self.host.inventory(self.player)
     }
 

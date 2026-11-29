@@ -15,8 +15,8 @@ use std::fmt::{self, Write as _};
 
 use qf_math::Vec3;
 
-use super::combat::Team;
 use super::host::{GameError, GameHost, TICK_MS};
+use crate::simulation::combat::player::Team;
 
 pub const FORMAT_NAME: &str = "qfusion-game-recording";
 pub const FORMAT_VERSION: u32 = 1;

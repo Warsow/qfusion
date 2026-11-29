@@ -43,8 +43,7 @@ use super::player::StepError;
 use super::pmove::{PMF_ON_GROUND, PMF_TIME_TELEPORT, PmEvent, PmType};
 use super::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext};
 use super::walk::{TickOutcome, WalkCommand, WalkPlayer};
-use crate::game::roster::GamePlayer;
-use crate::game::{Inventory, PlayerInput, Projectile, WeaponEvent};
+use crate::simulation::combat::{Inventory, PlayerInput, Projectile, WeaponEvent};
 
 mod components;
 #[cfg(test)]
@@ -58,13 +57,12 @@ mod parse;
 #[cfg(test)]
 mod player_tests;
 mod players;
+pub mod roster;
 mod schedule;
 mod spawn;
 #[cfg(test)]
 mod tests;
 mod weapons;
-
-pub(crate) use components::Slot;
 
 #[cfg(test)]
 use parse::atof;
@@ -72,6 +70,7 @@ use parse::atof;
 pub use movers::{MoverWorld, PushedPlayer};
 
 use components::{Classname, Level, LumpIndex, Occupants, Registry, TouchKind};
+use roster::{GamePlayer, Roster};
 
 /// Legacy `g_gravity` default, used when worldspawn has no `gravity` key.
 pub const DEFAULT_LEVEL_GRAVITY: f32 = 850.0;
@@ -495,7 +494,7 @@ impl MapEntities {
 
     /// Deterministic generator for `(current tick, purpose)`; independent of any
     /// other consumer's draws.
-    pub fn rng_stream(&self, purpose: u32) -> crate::game::Rng {
+    pub fn rng_stream(&self, purpose: u32) -> crate::simulation::rng::Rng {
         let tick = self.tick();
         self.world
             .resource::<components::SimRng>()
@@ -507,9 +506,14 @@ impl MapEntities {
         hash::state_hash(&self.world)
     }
 
-    /// Mutable ECS world access for engine-owned adapters.
-    pub(crate) fn world_mut(&mut self) -> &mut World {
-        &mut self.world
+    /// Registers the gametype roster resources in the entity world.
+    pub fn init_roster(&mut self) {
+        Roster::init(&mut self.world);
+    }
+
+    /// The gametype's view of the players stored in the entity world.
+    pub fn roster(&mut self) -> Roster<'_> {
+        Roster::new(&mut self.world)
     }
 
     /// Entities with a supported classname that could not be created.

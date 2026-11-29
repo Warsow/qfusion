@@ -9,9 +9,9 @@
 use qf_math::{Angles, Bounds, Vec3};
 
 use super::inventory::Inventory;
-use super::rng::Rng;
 use super::weapons::WeaponId;
 use crate::simulation::pmove::{CONTENTS_SOLID, PmoveWorld};
+use crate::simulation::rng::Rng;
 
 pub const EYE_HEIGHT: f32 = 22.0;
 pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);

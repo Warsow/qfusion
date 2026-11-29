@@ -2,7 +2,7 @@
 //!
 //! Player entities carry an [`Inventory`], a [`WeaponCmd`] (the attack and weapon
 //! select buttons of the usercmd) and an [`Alive`] flag. The `Weapons` system runs right
-//! after `Movement`: it lends the rules of [`crate::game::firing`] a snapshot of every
+//! after `Movement`: it lends the rules of [`crate::simulation::combat::firing`] a snapshot of every
 //! player, applies the changed inventories and knockback back to the entities, keeps
 //! projectiles as [`Shot`] entities and reports what happened through the outbox as
 //! [`WeaponEvent`]s. Damage is only reported: whoever owns health applies it.
@@ -10,8 +10,8 @@
 use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
-use crate::game::firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
-use crate::game::inventory::Inventory;
+use crate::simulation::combat::firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
+use crate::simulation::combat::inventory::Inventory;
 use crate::simulation::player::TICK_DURATION;
 
 use super::components::{Level, Outbox, SimRng};
