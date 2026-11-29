@@ -33,8 +33,8 @@ use std::fmt;
 use bevy_ecs::prelude::World;
 use qf_math::{Angles, Bounds, Pose, Vec3, ViewAngles};
 
-use crate::content::bsp::entities::Entity;
-use crate::content::bsp::{ModelPose, Trace, TracePlane};
+use qf_content::bsp::entities::Entity;
+use qf_content::bsp::{ModelPose, Trace, TracePlane};
 
 const CONTENT_SOLID: u32 = super::movement::pmove::CONTENTS_SOLID;
 
@@ -210,7 +210,7 @@ fn sweep_box(lo: Vec3, hi: Vec3, start: Vec3, end: Vec3) -> Trace {
     }
 }
 
-impl BrushModels for crate::content::bsp::Bsp {
+impl BrushModels for qf_content::bsp::Bsp {
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
         self.models
             .get(index)

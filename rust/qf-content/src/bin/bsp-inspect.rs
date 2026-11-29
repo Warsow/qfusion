@@ -1,4 +1,4 @@
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::{Bsp, read_pk3_entry};
 use std::path::Path;
 
 const USAGE: &str =
@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
     for (i, l) in bsp.lumps.iter().enumerate() {
         println!(
             "  {i:2} {:<12} offset={:<9} len={}",
-            qf_engine::content::bsp::LUMP_NAMES[i],
+            qf_content::bsp::LUMP_NAMES[i],
             l.offset,
             l.len
         );

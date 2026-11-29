@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use qf_math::{Vec3, ViewAngles};
 
-use crate::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 
 pub const TICK_RATE_HZ: u32 = 125;
 pub const TICK_DURATION: Duration = Duration::from_millis(8);

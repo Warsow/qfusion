@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use qf_engine::content::bsp::entities::Entity;
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::entities::Entity;
+use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
 use qf_engine::simulation::movement::player::NoclipPlayer;
 use qf_engine::simulation::movement::pmove::{PmTrace, PmoveWorld};

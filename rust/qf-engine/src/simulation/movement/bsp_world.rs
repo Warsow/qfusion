@@ -1,6 +1,6 @@
 use qf_math::Vec3;
 
-use crate::content::bsp::Bsp;
+use qf_content::bsp::Bsp;
 
 use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, PmoveWorld};
 

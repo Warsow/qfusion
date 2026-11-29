@@ -1,4 +1,4 @@
-use qf_engine::content::bsp::Bsp;
+use qf_content::bsp::Bsp;
 
 fn le(v: i32) -> [u8; 4] {
     v.to_le_bytes()
@@ -236,7 +236,7 @@ fn survey_maps_tessellate_and_collide() {
                 .collect()
         };
         for name in names {
-            let data = qf_engine::content::bsp::read_pk3_entry(&path, &name).unwrap();
+            let data = qf_content::bsp::read_pk3_entry(&path, &name).unwrap();
             let bsp = Bsp::parse(&data).unwrap();
             let mesh = bsp.model_mesh(0).unwrap();
             assert!(

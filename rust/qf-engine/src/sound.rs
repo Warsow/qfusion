@@ -4,9 +4,9 @@
 //! client decides how (and whether) to play them. Attenuation values are the legacy
 //! OpenAL rolloff factors from `gs_public.h` (`S_DEFAULT_ATTENUATION_MODEL 3`).
 
-use crate::content::bsp::entities::Entity;
 use crate::simulation::entities::TriggerEvent;
 use crate::simulation::movement::pmove::{PmEvent, PredictedEvent};
+use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 
 pub const ATTN_NONE: f32 = 0.0;
@@ -489,8 +489,8 @@ impl MoverSounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::bsp::entities::parse_entities;
     use crate::simulation::entities::MoverPose;
+    use qf_content::bsp::entities::parse_entities;
 
     fn pose(entity: usize, z: f32) -> MoverPose {
         MoverPose {

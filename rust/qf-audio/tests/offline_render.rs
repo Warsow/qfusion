@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use qf_audio::AudioSystem;
 use qf_audio::mixer;
-use qf_engine::content::bsp::entities::parse_entities;
-use qf_engine::content::vfs::Vfs;
+use qf_content::bsp::entities::parse_entities;
+use qf_content::vfs::Vfs;
 use qf_engine::sound::{
     ATTN_IDLE, PlayerSound, SoundChannel, SoundEvent, SoundName, SoundPosition, SpeakerSet,
 };

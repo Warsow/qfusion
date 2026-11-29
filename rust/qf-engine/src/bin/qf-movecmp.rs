@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::simulation::compare::{
     Cause, LoggingWorld, Report, Tolerances, classify, compare, first_exact_mismatch,
     parse_trace_log, trace_log_to_text,

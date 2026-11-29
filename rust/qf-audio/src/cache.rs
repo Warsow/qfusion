@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use qf_engine::content::vfs::Vfs;
+use qf_content::vfs::Vfs;
 
 use crate::decode::{self, DecodeError};
 use crate::mixer::Buffer;

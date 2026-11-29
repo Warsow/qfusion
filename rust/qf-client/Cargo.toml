@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 qf-audio = { path = "../qf-audio" }
+qf-content = { path = "../qf-content" }
 qf-engine = { path = "../qf-engine" }
 qf-math = { path = "../qf-math", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }

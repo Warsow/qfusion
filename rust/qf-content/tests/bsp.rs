@@ -1,4 +1,4 @@
-use qf_engine::content::bsp::{
+use qf_content::bsp::{
     Bsp, BspError, Format, TraceError, entities::parse_entities, read_pk3_entry,
 };
 

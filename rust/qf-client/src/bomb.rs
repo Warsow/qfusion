@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use qf_engine::content::bsp::Bsp;
+use qf_content::bsp::Bsp;
 use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost};
 use qf_engine::simulation::combat::{PlayerInput, Projectile, Team, WeaponEvent};
 use qf_engine::simulation::entities::{MoverPose, TriggerEvent};

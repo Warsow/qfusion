@@ -6,10 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use qf_engine::content::bsp::Bsp;
-use qf_engine::content::image::load_image;
-use qf_engine::content::shader::{MapSource, ShaderLib};
-use qf_engine::content::vfs::Vfs;
+use qf_content::bsp::Bsp;
+use qf_content::image::load_image;
+use qf_content::shader::{MapSource, ShaderLib};
+use qf_content::vfs::Vfs;
 use qf_engine::simulation::combat::Pickups;
 use qf_engine::simulation::entities::MapEntities;
 use qf_engine::sound::{
@@ -103,7 +103,7 @@ fn run() -> Result<(), String> {
         for name in &images {
             match load_image(&vfs, name) {
                 Ok(_) => {}
-                Err(qf_engine::content::image::ImageError::NotFound(_)) => {
+                Err(qf_content::image::ImageError::NotFound(_)) => {
                     missing.insert(name.clone());
                 }
                 Err(e) => {

@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use qf_audio::{AudioDevice, AudioSystem};
-use qf_engine::content::bsp::Bsp;
-use qf_engine::content::vfs::Vfs;
+use qf_content::bsp::Bsp;
+use qf_content::vfs::Vfs;
 use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
 use qf_engine::simulation::movement::pmove::PredictedEvent;
 use qf_engine::sound::{

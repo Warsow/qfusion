@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use qf_engine::content::bsp::entities::Entity;
-use qf_engine::content::bsp::lightgrid::{GridLight, LightGrid};
-use qf_engine::content::image::{Rgba8Image, load_mip_chain};
-use qf_engine::content::md3::{self, Md3Surface};
-use qf_engine::content::shader::{Blend, MapSource, Shader};
+use qf_content::bsp::entities::Entity;
+use qf_content::bsp::lightgrid::{GridLight, LightGrid};
+use qf_content::image::{Rgba8Image, load_mip_chain};
+use qf_content::md3::{self, Md3Surface};
+use qf_content::shader::{Blend, MapSource, Shader};
 
 use qf_math::{Mat4, Vec3, Vec4};
 
@@ -149,8 +149,8 @@ fn surface_look(shader: &Shader, fallback: &str) -> (String, Option<Blend>, bool
         };
         // Lightmap-modulate blends (`dst_color zero`) are plain opaque on a model.
         let blend = stage.blend.filter(|b| {
-            !(b.src == qf_engine::content::shader::BlendFactor::DstColor
-                && b.dst == qf_engine::content::shader::BlendFactor::Zero)
+            !(b.src == qf_content::shader::BlendFactor::DstColor
+                && b.dst == qf_content::shader::BlendFactor::Zero)
         });
         return (image, blend, stage.alpha_func.is_some());
     }

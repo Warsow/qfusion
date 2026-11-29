@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use bevy_ecs::prelude::*;
 use qf_math::{Bounds, Vec3};
 
-use crate::content::bsp::entities::Entity as LumpEntity;
+use qf_content::bsp::entities::Entity as LumpEntity;
 
 use super::components::{
     Classname, Enabled, Level, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player,

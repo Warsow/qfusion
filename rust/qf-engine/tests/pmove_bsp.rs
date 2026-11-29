@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::simulation::movement::bsp_world::BspWorld;
 use qf_engine::simulation::movement::player::NoclipPlayer;
 use qf_engine::simulation::movement::walk::{ModeSimulation, MovementMode, WalkCommand};

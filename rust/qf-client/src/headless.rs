@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use qf_engine::content::bsp::{Bsp, WorldMesh};
+use qf_content::bsp::{Bsp, WorldMesh};
 
 use crate::model_render::{ModelRenderer, props_from_entities};
 use crate::render::{begin_world_pass, create_depth_view, view_projection};

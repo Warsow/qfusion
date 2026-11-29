@@ -1,6 +1,6 @@
 //! `Sim` against the `ModeSimulation` adapter on the same usercmd stream.
 
-use qf_engine::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 use qf_engine::simulation::entities::{BrushModels, MapEntities};
 use qf_engine::simulation::movement::player::{NoclipPlayer, TICK_DURATION};
 use qf_engine::simulation::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};

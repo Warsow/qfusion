@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use qf_engine::content::md3;
-use qf_engine::content::vfs::Vfs;
+use qf_content::md3;
+use qf_content::vfs::Vfs;
 
 #[test]
 fn parses_all_item_weapon_and_object_models() {

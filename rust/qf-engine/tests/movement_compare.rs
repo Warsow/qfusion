@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::simulation::compare::{Tolerances, compare, first_exact_mismatch};
 use qf_engine::simulation::movement::bsp_world::BspWorld;
 use qf_engine::simulation::movement::pmove::PmoveRules;

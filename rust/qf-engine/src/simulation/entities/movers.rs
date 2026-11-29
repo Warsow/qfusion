@@ -10,11 +10,11 @@
 use bevy_ecs::prelude::*;
 use qf_math::{Angles, Bounds, Vec3};
 
-use crate::content::bsp::ModelPose;
-use crate::content::bsp::entities::Entity as LumpEntity;
 use crate::simulation::movement::pmove::{
     CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_PLAYERSOLID, PmTrace, PmType, PmoveState, PmoveWorld,
 };
+use qf_content::bsp::ModelPose;
+use qf_content::bsp::entities::Entity as LumpEntity;
 
 use super::components::{Enabled, Level, LumpIndex, Registry, TouchKind, UseKind, Volume};
 use super::logic;

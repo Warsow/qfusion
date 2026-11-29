@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::Harness;
-use qf_engine::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 use qf_engine::game::{BOMB_SCRIPT, GameHost};
 use qf_engine::simulation::combat::Team;
 use qf_engine::simulation::movement::pmove::{PmTrace, PmoveWorld};

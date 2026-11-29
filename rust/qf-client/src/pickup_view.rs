@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use qf_engine::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 use qf_engine::simulation::combat::pickups::{PickupEvent, Pickups};
 use qf_engine::simulation::combat::{Player, Team};
 use qf_math::Vec3;
@@ -59,7 +59,7 @@ mod tests {
     use super::*;
 
     fn lump(text: &str) -> Vec<Entity> {
-        qf_engine::content::bsp::entities::parse_entities(text).unwrap()
+        qf_content::bsp::entities::parse_entities(text).unwrap()
     }
 
     #[test]

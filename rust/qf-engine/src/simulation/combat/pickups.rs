@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use qf_math::{Bounds, Vec3};
 
-use crate::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 
 use super::items::{ARMOR_GA_MAX, ARMOR_YA_MAX, ItemDef, ItemId, ItemKind, item_by_classname};
 use super::player::{Player, START_HEALTH};

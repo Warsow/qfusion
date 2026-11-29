@@ -1,0 +1,11 @@
+[package]
+name = "qf-content"
+version = "0.1.0"
+edition = "2024"
+description = "qfusion content: virtual filesystem, BSP maps, shaders, images and models"
+
+[dependencies]
+qf-math = { path = "../qf-math" }
+image = { version = "0.25", default-features = false, features = ["tga", "jpeg", "png"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+texture2ddecoder = "0.1.2"

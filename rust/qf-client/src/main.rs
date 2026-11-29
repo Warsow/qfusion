@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hud::HudElement;
-use qf_engine::content::bsp::{Bsp, WorldMesh, read_pk3_entry};
-use qf_engine::content::shader::ShaderLib;
+use qf_content::bsp::{Bsp, WorldMesh, read_pk3_entry};
+use qf_content::shader::ShaderLib;
 use qf_engine::simulation::combat::Team;
 use qf_engine::simulation::entities::{MapEntities, TriggerEvent};
 use qf_engine::simulation::movement::bsp_world::BspWorld;

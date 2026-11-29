@@ -6,7 +6,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
 
-use qf_engine::content::bsp::{Bsp, WorldMesh};
+use qf_content::bsp::{Bsp, WorldMesh};
 use qf_engine::simulation::entities::MoverPose;
 use qf_math::{Mat4, Vec3, ViewAngles, fov_y_from_x};
 

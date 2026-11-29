@@ -7,14 +7,14 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use qf_engine::content::bsp::{Bsp, WorldMesh};
-use qf_engine::content::image::{Rgba8Image, load_mip_chain};
-use qf_engine::content::map::flags;
-use qf_engine::content::shader::{
+use qf_content::bsp::{Bsp, WorldMesh};
+use qf_content::image::{Rgba8Image, load_mip_chain};
+use qf_content::map::flags;
+use qf_content::shader::{
     AlphaFunc, AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, ShaderLib, Stage, TcGen,
     TcMod,
 };
-use qf_engine::content::vfs::Vfs;
+use qf_content::vfs::Vfs;
 use qf_engine::simulation::entities::MoverPose;
 use qf_math::{Affine2D, Mat4, Vec3};
 

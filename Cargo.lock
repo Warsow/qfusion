@@ -2009,6 +2009,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "lewton",
+ "qf-content",
  "qf-engine",
  "qf-math",
  "rtrb",
@@ -2022,6 +2023,7 @@ dependencies = [
  "image",
  "pollster",
  "qf-audio",
+ "qf-content",
  "qf-engine",
  "qf-math",
  "serde",
@@ -2031,15 +2033,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qf-content"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "qf-math",
+ "texture2ddecoder",
+ "zip",
+]
+
+[[package]]
 name = "qf-engine"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
- "image",
+ "qf-content",
  "qf-math",
  "rhai",
- "texture2ddecoder",
- "zip",
 ]
 
 [[package]]

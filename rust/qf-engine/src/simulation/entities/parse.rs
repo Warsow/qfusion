@@ -2,7 +2,7 @@
 
 use qf_math::{Angles, Vec3};
 
-use crate::content::bsp::entities::Entity;
+use qf_content::bsp::entities::Entity;
 
 use super::Gametype;
 use super::components::{Links, Placement};

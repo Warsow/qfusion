@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use qf_engine::content::bsp::{Bsp, read_pk3_entry};
+use qf_content::bsp::{Bsp, read_pk3_entry};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

@@ -13,8 +13,8 @@ use rhai::{
     AST, CallFnOptions, Dynamic, Engine, EvalAltResult, FuncArgs, ImmutableString, Map, Scope,
 };
 
-use crate::content::bsp::entities::Entity;
-use crate::content::bsp::{Bsp, Model};
+use qf_content::bsp::entities::Entity;
+use qf_content::bsp::{Bsp, Model};
 
 use crate::simulation::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::simulation::combat::player::{DamageCause, DamageRequest, Player, Team};
