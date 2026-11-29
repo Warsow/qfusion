@@ -7,12 +7,12 @@
 
 use std::time::Duration;
 
-use qf_engine::simulation::combat::{PlayerInput, WeaponEvent, WeaponId};
-use qf_engine::simulation::entities::{BrushModels, MapEntities, TriggerEvent};
-use qf_engine::simulation::movement::player::{NoclipPlayer, StepError, TICK_DURATION};
-use qf_engine::simulation::movement::pmove::{PmoveWorld, PredictedEvent};
-use qf_engine::simulation::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
-use qf_engine::simulation::sim::{Sim, SimEvent};
+use qf_sim::combat::{PlayerInput, WeaponEvent, WeaponId};
+use qf_sim::entities::{BrushModels, MapEntities, TriggerEvent};
+use qf_sim::movement::player::{NoclipPlayer, StepError, TICK_DURATION};
+use qf_sim::movement::pmove::{PmoveWorld, PredictedEvent};
+use qf_sim::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
+use qf_sim::sim::{Sim, SimEvent};
 
 use crate::weapon_input::WeaponInput;
 
@@ -98,15 +98,15 @@ impl LocalSim {
         }
     }
 
-    pub fn inventory(&mut self) -> Option<&qf_engine::simulation::combat::Inventory> {
+    pub fn inventory(&mut self) -> Option<&qf_sim::combat::Inventory> {
         self.sim.inventory(LOCAL_SLOT)
     }
 
-    pub fn projectiles(&mut self) -> Vec<qf_engine::simulation::combat::Projectile> {
+    pub fn projectiles(&mut self) -> Vec<qf_sim::combat::Projectile> {
         self.sim.view().projectiles
     }
 
-    pub fn movers(&self) -> Vec<qf_engine::simulation::entities::MoverPose> {
+    pub fn movers(&self) -> Vec<qf_sim::entities::MoverPose> {
         self.sim.map().mover_poses()
     }
 
@@ -207,8 +207,8 @@ impl LocalSim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qf_engine::simulation::movement::pmove::PmTrace;
     use qf_math::Vec3;
+    use qf_sim::movement::pmove::PmTrace;
 
     struct Void;
 

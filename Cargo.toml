@@ -1,4 +1,4 @@
 [workspace]
-members = ["rust/qf-math", "rust/qf-content", "rust/qf-engine", "rust/qf-audio", "rust/qf-client"]
-default-members = ["rust/qf-math", "rust/qf-content", "rust/qf-engine", "rust/qf-audio", "rust/qf-client"]
+members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-engine", "rust/qf-audio", "rust/qf-client"]
+default-members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-engine", "rust/qf-audio", "rust/qf-client"]
 resolver = "3"

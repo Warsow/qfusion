@@ -1,0 +1,10 @@
+[package]
+name = "qf-sim"
+version = "0.1.0"
+edition = "2024"
+description = "qfusion simulation: movement, map entities, combat and device-free sound events"
+
+[dependencies]
+qf-content = { path = "../qf-content" }
+qf-math = { path = "../qf-math" }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }

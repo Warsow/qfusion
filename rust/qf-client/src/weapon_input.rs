@@ -4,7 +4,7 @@
 //! hands them over once and clears them, so a keypress that lands between ticks is not lost
 //! and is not applied twice.
 
-use qf_engine::simulation::combat::{PlayerInput, WeaponId};
+use qf_sim::combat::{PlayerInput, WeaponId};
 
 #[derive(Debug, Default)]
 pub struct WeaponInput {

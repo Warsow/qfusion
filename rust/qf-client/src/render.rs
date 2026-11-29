@@ -7,8 +7,8 @@ use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
 
 use qf_content::bsp::{Bsp, WorldMesh};
-use qf_engine::simulation::entities::MoverPose;
 use qf_math::{Mat4, Vec3, ViewAngles, fov_y_from_x};
+use qf_sim::entities::MoverPose;
 
 use crate::hud::Canvas;
 use crate::model_render::{ModelRenderer, props_from_entities};

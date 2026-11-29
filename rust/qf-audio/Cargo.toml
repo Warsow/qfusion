@@ -6,8 +6,8 @@ description = "qfusion game audio: decoding, mixing and spatial sound (cpal outp
 
 [dependencies]
 qf-content = { path = "../qf-content" }
-qf-engine = { path = "../qf-engine" }
 qf-math = { path = "../qf-math" }
+qf-sim = { path = "../qf-sim" }
 cpal = "0.18.2"
 lewton = "0.10.2"
 rtrb = "0.4.1"

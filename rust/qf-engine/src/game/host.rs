@@ -16,19 +16,19 @@ use rhai::{
 use qf_content::bsp::entities::Entity;
 use qf_content::bsp::{Bsp, Model};
 
-use crate::simulation::combat::firing::{PlayerInput, Projectile, WeaponEvent};
-use crate::simulation::combat::player::{DamageCause, DamageRequest, Player, Team};
-use crate::simulation::combat::weapons::WeaponId;
-use crate::simulation::entities::roster::Roster;
-use crate::simulation::entities::{
+use qf_sim::combat::firing::{PlayerInput, Projectile, WeaponEvent};
+use qf_sim::combat::player::{DamageCause, DamageRequest, Player, Team};
+use qf_sim::combat::weapons::WeaponId;
+use qf_sim::entities::roster::Roster;
+use qf_sim::entities::{
     BrushModels, Gametype, MapEntities, MoverPose, MoverWorld, TriggerEvent, Victim,
 };
-use crate::simulation::movement::bsp_world::BspWorld;
-use crate::simulation::movement::player::NoclipPlayer;
-use crate::simulation::movement::pmove::{PmTrace, PmoveWorld};
-use crate::simulation::movement::walk::{WalkCommand, WalkPlayer};
-use crate::simulation::sim::{Sim, SimEvent, SimView};
-use crate::simulation::value::Value;
+use qf_sim::movement::bsp_world::BspWorld;
+use qf_sim::movement::player::NoclipPlayer;
+use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
+use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
+use qf_sim::sim::{Sim, SimEvent, SimView};
+use qf_sim::value::Value;
 
 pub const TICK_MS: u64 = 8;
 type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
@@ -162,7 +162,7 @@ impl Core {
             mins,
             maxs,
             end,
-            crate::simulation::movement::pmove::CONTENTS_SOLID,
+            qf_sim::movement::pmove::CONTENTS_SOLID,
         )
     }
 
@@ -1119,7 +1119,7 @@ impl GameHost {
         core.sim.map_mut().player(slot).cloned()
     }
 
-    pub fn inventory(&self, id: usize) -> Option<crate::simulation::combat::inventory::Inventory> {
+    pub fn inventory(&self, id: usize) -> Option<qf_sim::combat::inventory::Inventory> {
         let slot = u8::try_from(id).ok()?;
         let mut core = self.game.core();
         core.sim.inventory(slot).cloned()

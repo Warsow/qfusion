@@ -1,14 +1,14 @@
 //! Client side of game audio: mounts game content, owns the output device and plays the
-//! device-independent sound events emitted by qf-engine.
+//! device-independent sound events emitted by qf-sim.
 
 use std::path::{Path, PathBuf};
 
 use qf_audio::{AudioDevice, AudioSystem};
 use qf_content::bsp::Bsp;
 use qf_content::vfs::Vfs;
-use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
-use qf_engine::simulation::movement::pmove::PredictedEvent;
-use qf_engine::sound::{
+use qf_sim::entities::{MoverPose, TriggerEvent};
+use qf_sim::movement::pmove::PredictedEvent;
+use qf_sim::sound::{
     ATTN_NORM, MoverSounds, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT, SoundChannel, SoundEvent,
     SoundName, SoundPosition, SpeakerSet, sound_for_pmove_event, sounds_for_trigger_event,
 };

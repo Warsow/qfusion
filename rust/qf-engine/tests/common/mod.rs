@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 use qf_engine::game::{GameEvent, GameHost};
-use qf_engine::simulation::value::Value;
 use qf_math::Vec3;
+use qf_sim::value::Value;
 
 /// Drives a `GameHost` at the fixed tick with scripted player positions.
 pub struct Harness {

@@ -7,5 +7,5 @@ description = "GPU- and window-independent qfusion engine components"
 [dependencies]
 qf-content = { path = "../qf-content" }
 qf-math = { path = "../qf-math" }
-bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+qf-sim = { path = "../qf-sim" }
 rhai = { version = "1.27.0", features = ["sync"] }

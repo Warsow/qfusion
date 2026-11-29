@@ -2010,8 +2010,8 @@ dependencies = [
  "cpal",
  "lewton",
  "qf-content",
- "qf-engine",
  "qf-math",
+ "qf-sim",
  "rtrb",
 ]
 
@@ -2026,6 +2026,7 @@ dependencies = [
  "qf-content",
  "qf-engine",
  "qf-math",
+ "qf-sim",
  "serde",
  "toml",
  "wgpu",
@@ -2046,9 +2047,9 @@ dependencies = [
 name = "qf-engine"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "qf-content",
  "qf-math",
+ "qf-sim",
  "rhai",
 ]
 
@@ -2057,6 +2058,15 @@ name = "qf-math"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "qf-sim"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "qf-content",
+ "qf-math",
 ]
 
 [[package]]

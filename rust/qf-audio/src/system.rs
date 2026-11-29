@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use qf_engine::sound::{
+use qf_sim::sound::{
     PlayerSound, SOUND_JUMPPAD, SOUND_LAUNCHPAD, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
     SOUND_WALLJUMP_FAILED, SoundChannel, SoundEvent, SoundName, SoundPosition,
 };
@@ -287,7 +287,7 @@ mod tests {
     use super::*;
     use crate::decode::tests::make_wav;
     use crate::mixer::{self, Mixer};
-    use qf_engine::sound::{ATTN_NORM, SoundChannel};
+    use qf_sim::sound::{ATTN_NORM, SoundChannel};
 
     const RATE: u32 = 8000;
 

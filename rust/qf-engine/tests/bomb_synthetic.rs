@@ -8,9 +8,9 @@ use std::sync::Arc;
 use common::Harness;
 use qf_content::bsp::entities::Entity;
 use qf_engine::game::{BOMB_SCRIPT, GameHost};
-use qf_engine::simulation::combat::Team;
-use qf_engine::simulation::movement::pmove::{PmTrace, PmoveWorld};
 use qf_math::Vec3;
+use qf_sim::combat::Team;
+use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
 
 /// Infinite floor at z = 0.
 struct Floor;

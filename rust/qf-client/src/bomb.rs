@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use qf_content::bsp::Bsp;
 use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost};
-use qf_engine::simulation::combat::{PlayerInput, Projectile, Team, WeaponEvent};
-use qf_engine::simulation::entities::{MoverPose, TriggerEvent};
-use qf_engine::simulation::movement::player::{NoclipPlayer, TICK_DURATION};
-use qf_engine::simulation::movement::pmove::{
+use qf_math::{Vec3, ViewAngles};
+use qf_sim::combat::{PlayerInput, Projectile, Team, WeaponEvent};
+use qf_sim::entities::{MoverPose, TriggerEvent};
+use qf_sim::movement::player::{NoclipPlayer, TICK_DURATION};
+use qf_sim::movement::pmove::{
     PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveStats, PredictedEvent,
 };
-use qf_engine::simulation::movement::walk::{WalkCommand, WalkPlayer};
-use qf_engine::simulation::sim::SimEvent;
-use qf_engine::simulation::value::Value;
-use qf_math::{Vec3, ViewAngles};
+use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
+use qf_sim::sim::SimEvent;
+use qf_sim::value::Value;
 
 use crate::hud::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
 use crate::loadout::Loadout;
@@ -100,7 +100,7 @@ impl BombSession {
         }
     }
 
-    pub fn inventory(&self) -> Option<qf_engine::simulation::combat::Inventory> {
+    pub fn inventory(&self) -> Option<qf_sim::combat::Inventory> {
         self.host.inventory(self.player)
     }
 

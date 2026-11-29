@@ -7,12 +7,10 @@ use std::sync::Arc;
 use common::Harness;
 use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_engine::game::{BOMB_SCRIPT, GameHost};
-use qf_engine::simulation::combat::Team;
-use qf_engine::simulation::movement::bsp_world::BspWorld;
-use qf_engine::simulation::movement::pmove::{
-    CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveWorld,
-};
 use qf_math::Vec3;
+use qf_sim::combat::Team;
+use qf_sim::movement::bsp_world::BspWorld;
+use qf_sim::movement::pmove::{CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveWorld};
 
 const ALPHA: usize = 0;
 const BETA: usize = 1;

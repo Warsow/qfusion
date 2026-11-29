@@ -15,8 +15,8 @@ use qf_content::shader::{
     TcMod,
 };
 use qf_content::vfs::Vfs;
-use qf_engine::simulation::entities::MoverPose;
 use qf_math::{Affine2D, Mat4, Vec3};
+use qf_sim::entities::MoverPose;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
