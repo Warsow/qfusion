@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use qf_engine::game::GameHost;
+use qf_game::GameHost;
 use qf_math::Vec3;
 use qf_sim::combat::Team;
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};

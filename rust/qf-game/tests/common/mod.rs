@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use qf_engine::game::{GameEvent, GameHost};
+use qf_game::{GameEvent, GameHost};
 use qf_math::Vec3;
 use qf_sim::value::Value;
 

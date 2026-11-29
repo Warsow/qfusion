@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::Harness;
 use qf_content::bsp::{Bsp, read_pk3_entry};
-use qf_engine::game::{BOMB_SCRIPT, GameHost};
+use qf_game::{BOMB_SCRIPT, GameHost};
 use qf_math::Vec3;
 use qf_sim::combat::Team;
 use qf_sim::movement::bsp_world::BspWorld;
@@ -191,7 +191,7 @@ fn match_ends_at_score_limit_with_two_round_lead() {
     assert_eq!(h.hud_text(0, "match_state"), "postmatch");
 }
 
-fn fingerprint(bsp: &Arc<Bsp>, seed: u64) -> Vec<qf_engine::game::GameEvent> {
+fn fingerprint(bsp: &Arc<Bsp>, seed: u64) -> Vec<qf_game::GameEvent> {
     let mut h = harness(bsp, seed);
     plant_and_arm(&mut h, bsp);
     h.run_until(40_000, |h| h.bomb_state() == "exploded");

@@ -1,8 +1,8 @@
 [package]
-name = "qf-engine"
+name = "qf-game"
 version = "0.1.0"
 edition = "2024"
-description = "GPU- and window-independent qfusion engine components"
+description = "qfusion game rules: the Rhai gametype host over the simulation"
 
 [dependencies]
 qf-content = { path = "../qf-content" }

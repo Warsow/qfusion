@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use common::Harness;
 use qf_content::bsp::entities::Entity;
-use qf_engine::game::{BOMB_SCRIPT, GameHost};
+use qf_game::{BOMB_SCRIPT, GameHost};
 use qf_math::Vec3;
 use qf_sim::combat::Team;
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
@@ -206,7 +206,7 @@ fn script_swap_rule_matches_legacy() {
 
 mod replay {
     use super::*;
-    use qf_engine::game::replay::{GameLog, Op, Recorder, ReplayError};
+    use qf_game::replay::{GameLog, Op, Recorder, ReplayError};
 
     pub fn record() -> GameLog {
         let mut r = Recorder::new(host(&map()), BOMB_SCRIPT, 5, 50);

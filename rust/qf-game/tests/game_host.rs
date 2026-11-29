@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use qf_content::bsp::entities::Entity;
-use qf_engine::game::GameHost;
+use qf_game::GameHost;
 use qf_math::Vec3;
 use qf_sim::combat::Team;
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
@@ -86,7 +86,7 @@ fn ticks_advance_the_clock_by_one_tick_each() {
     for _ in 0..5 {
         host.tick().unwrap();
     }
-    assert_eq!(host.now_ms(), 5 * qf_engine::game::TICK_MS);
+    assert_eq!(host.now_ms(), 5 * qf_game::TICK_MS);
     let five = host
         .take_events()
         .into_iter()

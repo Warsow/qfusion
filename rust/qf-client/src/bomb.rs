@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qf_content::bsp::Bsp;
-use qf_engine::game::{BOMB_SCRIPT, GameError, GameHost};
+use qf_game::{BOMB_SCRIPT, GameError, GameHost};
 use qf_math::{Vec3, ViewAngles};
 use qf_sim::combat::{PlayerInput, Projectile, Team, WeaponEvent};
 use qf_sim::entities::{MoverPose, TriggerEvent};
