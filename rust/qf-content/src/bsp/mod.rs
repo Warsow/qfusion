@@ -18,7 +18,11 @@ mod pk3;
 
 pub use collision::{ModelPose, Trace, TraceError, TracePlane};
 pub use error::BspError;
-pub use format::*;
+pub use format::{
+    Brush, BrushSide, Bsp, Counts, FACETYPE_FLARE, FACETYPE_FOLIAGE, FACETYPE_PATCH,
+    FACETYPE_PLANAR, FACETYPE_TRISURF, Face, Format, LUMP_NAMES, Leaf, Lump, Model, Node, Plane,
+    SURF_NONSOLID, ShaderRef, Vertex,
+};
 pub use lightmap::LightmapAtlas;
 pub use mesh::WorldMesh;
 pub use pk3::read_pk3_entry;
