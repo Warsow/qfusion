@@ -1,0 +1,131 @@
+use qf_math::Vec3;
+
+use super::{Bsp, ModelPose, Trace, TraceError};
+
+impl Bsp {
+    pub fn box_touches_model(
+        &self,
+        model: usize,
+        origin: [f32; 3],
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        contents_mask: u32,
+    ) -> Result<bool, TraceError> {
+        if origin
+            .iter()
+            .chain(mins.iter())
+            .chain(maxs.iter())
+            .any(|x| !x.is_finite())
+        {
+            return Err(TraceError::NonFiniteInput);
+        }
+        if (0..3).any(|axis| mins[axis] > maxs[axis]) {
+            return Err(TraceError::InvertedBounds);
+        }
+        let trace = self.trace_model(
+            model,
+            &ModelPose::translated(Vec3::from_array(origin)),
+            ([0.0; 3], [0.0; 3], mins, maxs),
+            contents_mask,
+        );
+        Ok(trace.is_ok_and(|t| t.start_solid))
+    }
+
+    /// Sweeps a box through an inline brush model placed at `pose`
+    /// (`CM_TransformedBoxTrace`).
+    ///
+    /// The end points are moved into the model's frame, so the box itself is
+    /// never rotated; the hit plane normal is rotated back to world space.
+    /// Brushes and solid patch faces of the model are both clipped. Model 0
+    /// and unknown models never hit.
+    pub fn trace_model(
+        &self,
+        model: usize,
+        pose: &ModelPose,
+        sweep: ([f32; 3], [f32; 3], [f32; 3], [f32; 3]),
+        contents_mask: u32,
+    ) -> Result<Trace, TraceError> {
+        let (start, end, mins, maxs) = sweep;
+        if start
+            .iter()
+            .chain(end.iter())
+            .chain(mins.iter())
+            .chain(maxs.iter())
+            .chain(pose.origin.to_array().iter())
+            .any(|x| !x.is_finite())
+        {
+            return Err(TraceError::NonFiniteInput);
+        }
+        if (0..3).any(|axis| mins[axis] > maxs[axis]) {
+            return Err(TraceError::InvertedBounds);
+        }
+        let mut result = Trace {
+            fraction: 1.0,
+            end_position: Vec3::from_array(end),
+            plane: None,
+            contents: 0,
+            surface_flags: 0,
+            shader: None,
+            start_solid: false,
+            all_solid: false,
+        };
+        if model == 0 || contents_mask == 0 {
+            return Ok(result);
+        }
+        let Some(model) = self.models.get(model) else {
+            return Ok(result);
+        };
+
+        let start_local = pose
+            .world_to_local_point(Vec3::from_array(start))
+            .to_array();
+        let end_local = pose.world_to_local_point(Vec3::from_array(end)).to_array();
+        let local_sweep = (start_local, end_local, mins, maxs);
+        self.clip_model(model, local_sweep, contents_mask, &mut result);
+
+        if result.fraction < 1.0 {
+            if let Some(plane) = result.plane.as_mut() {
+                plane.normal = pose.local_to_world_dir(plane.normal);
+            }
+            result.end_position =
+                Vec3::from_array(start).lerp(Vec3::from_array(end), result.fraction);
+        } else {
+            result.end_position = Vec3::from_array(end);
+        }
+        Ok(result)
+    }
+
+    fn clip_model(
+        &self,
+        model: &super::super::Model,
+        sweep: ([f32; 3], [f32; 3], [f32; 3], [f32; 3]),
+        contents_mask: u32,
+        result: &mut Trace,
+    ) {
+        let (start, end, mins, maxs) = sweep;
+        let (first, count) = (model.first_brush as usize, model.num_brushes as usize);
+        if let Some(brushes) = self.brushes.get(first..first + count) {
+            for brush in brushes {
+                if brush.contents as u32 & contents_mask != 0 {
+                    self.clip_brush(brush, start, end, mins, maxs, result);
+                    if result.all_solid {
+                        return;
+                    }
+                }
+            }
+        }
+        let (first, count) = (model.first_face as usize, model.num_faces as usize);
+        let Some(faces) = self.face_patch.get(first..first + count) else {
+            return;
+        };
+        for patch_index in faces.iter().flatten() {
+            let patch = &self.patches[*patch_index];
+            if patch.contents as u32 & contents_mask != 0 {
+                self.clip_patch(patch, sweep, result);
+                if result.all_solid {
+                    return;
+                }
+            }
+        }
+    }
+}
