@@ -28,8 +28,8 @@ struct HudState(BTreeMap<usize, BTreeMap<String, Value>>);
 #[derive(Resource, Debug, Default)]
 struct SlotIndex(Vec<Entity>);
 
-/// The gametype's view of the players stored in the shared entity world. Create one per
-/// access with [`Roster::new`] (cheap); it borrows the world.
+/// The gametype's view of the players stored in the shared entity world. Get one per
+/// access from [`MapEntities::roster`](super::MapEntities::roster) (cheap); it borrows the world.
 #[derive(Debug)]
 pub struct Roster<'w> {
     world: &'w mut World,
