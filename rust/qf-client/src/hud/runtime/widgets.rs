@@ -1,11 +1,12 @@
+#![allow(clippy::too_many_arguments)]
 use qf_content::hud::constants::{TEAM_ALPHA, TEAM_BETA, TEAM_PLAYERS, TEAM_SPECTATOR};
 use qf_content::items;
 use qf_sim::combat::WeaponId;
 
-use crate::hud::{Canvas, FontSpec, HudAlign, HudBlend};
-use crate::hud_world_overlays::{
+use crate::hud::world_overlays::{
     MiniMapIcon, MiniMapParams, TeammateMarker, draw_minimap, draw_teammates,
 };
+use qf_render::canvas::{Canvas, FontSpec, HudAlign, HudBlend};
 
 use super::env::{HudEnv, tag_to_weapon_id, weapon_id_to_tag};
 
@@ -114,8 +115,8 @@ pub fn draw_pic(
 }
 
 pub fn draw_crosshair(canvas: &mut Canvas, env: &HudEnv, center: [f32; 2]) {
-    use crate::crosshair::CrosshairStyle;
-    use crate::hud::Rect;
+    use crate::hud::crosshair::CrosshairStyle;
+    use qf_render::canvas::Rect;
     let shape = env.crosshair.shape.sanitized();
     let scale = env.vid_height / 600.0;
     let thickness = (shape.thickness * scale).round().max(1.0);
@@ -226,7 +227,7 @@ pub fn draw_team_locations(canvas: &mut Canvas, env: &HudEnv) {
         canvas,
         env.teammate_mvp,
         env.eye,
-        crate::hud_runtime::env::view_forward(env.view_angles),
+        crate::hud::runtime::env::view_forward(env.view_angles),
         env.vid_width,
         env.vid_height,
         team,

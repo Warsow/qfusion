@@ -1,3 +1,4 @@
+#![allow(clippy::manual_clamp, clippy::if_same_then_else)]
 use std::collections::HashMap;
 
 use qf_content::hud::constants::*;
@@ -7,9 +8,9 @@ use qf_math::{Mat4, Vec3, ViewAngles};
 use qf_sim::combat::items::ItemId as SimItemId;
 use qf_sim::combat::{Team, WeaponId};
 
-use crate::crosshair::CrosshairShape;
-use crate::hud_world_overlays::{MiniMapItem, MiniMapPlayer, TeammateMarker};
-use crate::weapon_hud::WeaponSnapshot;
+use crate::hud::crosshair::CrosshairShape;
+use crate::hud::weapon::WeaponSnapshot;
+use crate::hud::world_overlays::{MiniMapItem, MiniMapPlayer, TeammateMarker};
 
 pub const IMG_NONE: i32 = 0;
 pub const IMG_BOMB_CARRYING: i32 = 1;
@@ -343,7 +344,7 @@ impl Default for HudCrosshair {
     fn default() -> Self {
         Self {
             shape: CrosshairShape::default(),
-            color: crate::crosshair::DEFAULT_COLOR,
+            color: crate::hud::crosshair::DEFAULT_COLOR,
         }
     }
 }

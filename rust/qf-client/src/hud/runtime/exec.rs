@@ -1,3 +1,8 @@
+#![allow(
+    clippy::assign_op_pattern,
+    clippy::collapsible_if,
+    clippy::too_many_arguments
+)]
 use qf_content::hud::HudStat;
 use qf_content::hud::HudStatProvider;
 use qf_content::hud::ast::{FontSizeArg, HudProgram, HudStmt, NumExpr, StrOrExpr};
@@ -5,8 +10,8 @@ use qf_content::hud::constants::{HEIGHT, MATCH_STATE_PLAYTIME, WIDTH};
 use qf_content::items;
 use qf_sim::combat::WeaponId;
 
-use crate::font::strip_color_tokens;
-use crate::hud::{Canvas, FontSpec, FontStyle, HAnchor, HudAlign, HudModelDraw, VAnchor};
+use qf_render::canvas::font::strip_color_tokens;
+use qf_render::canvas::{Canvas, FontSpec, FontStyle, HAnchor, HudAlign, HudModelDraw, VAnchor};
 
 use super::env::HudEnv;
 use super::widgets::{self, WeaponSlot};
