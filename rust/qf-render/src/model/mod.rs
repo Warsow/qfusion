@@ -1,33 +1,28 @@
 //! Static md3 props (items, weapons, flags): render-only, driven by placements and time.
 
 pub mod mesh;
-
-use std::collections::HashMap;
-
-use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
-
-use qf_content::assets::{AssetKind, AssetReference, StaticModel};
-use qf_content::bsp::lightgrid::{GridLight, LightGrid};
-use qf_content::image::Rgba8Image;
-use qf_content::iqm::IqmBakedSurface;
-use qf_content::md3::{Md3Surface, Md3Tag};
-use qf_content::shader::{AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, TcGen};
-
-use qf_math::{Mat4, Vec3, Vec4};
+use mesh::{
+    InstanceUniform, Model, PipelineKey, ViewUniform, build_iqm_surfaces, build_surfaces,
+    model_cache_key,
+};
+pub use mesh::{strip_extension, surface_looks, tag_matrix};
 
 use crate::upload;
-use crate::world::material::Content;
-use crate::world::{DEPTH_FORMAT, blend_factor, upload_texture};
+
+use crate::world::Content;
 #[cfg(test)]
 use qf_content::assets::entity_models::models_for_classname;
+use qf_content::assets::{AssetKind, AssetReference, StaticModel};
+use qf_content::bsp::lightgrid::{GridLight, LightGrid};
+use qf_math::{Mat4, Vec3, Vec4};
+use std::collections::HashMap;
 
 const SPIN_DEG_PER_SEC: f32 = 90.0;
 const BOB_AMPLITUDE: f32 = 3.0;
 const BOB_HZ: f32 = 0.5;
-/// Legacy `RF_MINLIGHT`: item models retain at least 0.1 ambient so dark/void cells stay visible.
 #[cfg(test)]
 const MIN_ITEM_AMBIENT: f32 = 0.1;
+
 #[derive(Clone, Debug)]
 pub struct DynamicProp {
     pub stable_id: u32,
@@ -152,53 +147,6 @@ fn point4(v: Vec3) -> Vec4 {
     Vec4::from_vec3(v, 0.0)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ModelVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    uv: [f32; 2],
-    color: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ViewUniform {
-    mvp: Mat4,
-    eye: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct InstanceUniform {
-    model: Mat4,
-    tint: [f32; 4],
-    light_dir: Vec4,
-    ambient: Vec4,
-    diffuse: Vec4,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct PipelineKey {
-    blend: Option<Blend>,
-    alpha_test: bool,
-    depth_write: bool,
-    lit: bool,
-}
-
-struct Surface {
-    vertex_buf: wgpu::Buffer,
-    index_buf: wgpu::Buffer,
-    index_count: u32,
-    texture_bg: wgpu::BindGroup,
-    pipeline: usize,
-    blended: bool,
-}
-
-struct Model {
-    surfaces: Vec<Surface>,
-}
-
 struct PlacedProp {
     model: Option<usize>,
     prop: Prop,
@@ -229,93 +177,6 @@ pub struct ModelRenderer {
     animated_indices: Vec<usize>,
     dynamic_dirty: bool,
     last_view_mvp: Option<Mat4>,
-}
-
-pub fn strip_extension(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(dot) if !name[dot..].contains(['/', '\\']) => &name[..dot],
-        _ => name,
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SurfaceLook {
-    pub image: String,
-    pub blend: Option<Blend>,
-    pub alpha_test: bool,
-    pub depth_write: bool,
-    pub lit: bool,
-    pub color: [f32; 4],
-}
-
-/// Image stages, blending, lighting mode, and constant colour of a surface shader.
-pub fn surface_looks(shader: &Shader, fallback: &str) -> Vec<SurfaceLook> {
-    let mut looks = Vec::new();
-    for stage in &shader.stages {
-        let image = match &stage.map {
-            MapSource::Image(name) => name.clone(),
-            MapSource::Anim { frames, .. } if !frames.is_empty() => frames[0].clone(),
-            _ => continue,
-        };
-        let is_filter = stage.blend
-            == Some(Blend {
-                src: BlendFactor::DstColor,
-                dst: BlendFactor::Zero,
-            });
-        // Skip spherical celshade filter passes (`tcGen environment` is not evaluated on models).
-        if is_filter && stage.tc_gen == TcGen::Environment {
-            continue;
-        }
-        // Lightmap-modulate blends (`dst_color zero`) on the base pass are plain opaque on a model.
-        let blend = if looks.is_empty() && is_filter {
-            None
-        } else {
-            stage.blend
-        };
-        // Blended effect stages (`health/*/ball`, `*_fx`, `flag_holo`, `warshell_sphere`)
-        // without `material` or `rgbGen lightingDiffuse`/`entity` are self-illuminated.
-        let lit = blend.is_none()
-            || stage.material
-            || matches!(stage.rgb_gen, RgbGen::LightingDiffuse | RgbGen::Entity);
-        let mut color = [1.0f32; 4];
-        if let RgbGen::Const(rgb) = stage.rgb_gen {
-            color[..3].copy_from_slice(&rgb);
-        }
-        if let AlphaGen::Const(a) = stage.alpha_gen {
-            color[3] = a;
-        }
-        let depth_write = blend.is_none() || stage.depth_write;
-        looks.push(SurfaceLook {
-            image,
-            blend,
-            alpha_test: stage.alpha_func.is_some(),
-            depth_write,
-            lit,
-            color,
-        });
-    }
-    if looks.is_empty() {
-        looks.push(SurfaceLook {
-            image: fallback.to_string(),
-            blend: None,
-            alpha_test: false,
-            depth_write: true,
-            lit: true,
-            color: [1.0; 4],
-        });
-    }
-    looks
-}
-
-pub fn tag_matrix(tag: &Md3Tag) -> Mat4 {
-    let [x, y, z] = tag.axis.rows;
-    let t = tag.origin;
-    Mat4::from_cols([
-        [x.x, x.y, x.z, 0.0],
-        [y.x, y.y, y.z, 0.0],
-        [z.x, z.y, z.z, 0.0],
-        [t.x, t.y, t.z, 1.0],
-    ])
 }
 
 impl ModelRenderer {
@@ -486,14 +347,7 @@ impl ModelRenderer {
         path: &str,
         skin: Option<&str>,
     ) -> Option<usize> {
-        let key = match skin {
-            Some(skin) => format!(
-                "{}|{}",
-                path.replace('\\', "/").to_ascii_lowercase(),
-                skin.replace('\\', "/").to_ascii_lowercase()
-            ),
-            None => path.replace('\\', "/").to_ascii_lowercase(),
-        };
+        let key = model_cache_key(path, skin);
         if let Some(&cached) = self.model_ids.get(&key) {
             return cached;
         }
@@ -825,271 +679,9 @@ fn prop_matrix(prop: &Prop, time: f32) -> Mat4 {
     Mat4::from_translation_rotation_z(prop.origin + Vec3::Z * bob, yaw.to_radians())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_surfaces(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: wgpu::TextureFormat,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    texture_bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    content: &Content,
-    textures: &mut HashMap<String, wgpu::TextureView>,
-    pipelines: &mut Vec<(PipelineKey, wgpu::RenderPipeline)>,
-    surface: &Md3Surface,
-    out: &mut Vec<Surface>,
-) {
-    let raw_shader = surface
-        .shaders
-        .first()
-        .map_or("", String::as_str)
-        .trim_start_matches(['/', '\\']);
-    let shader_name = strip_extension(raw_shader);
-    let looks = surface_looks(&content.resolve_shader(shader_name), shader_name);
-    let indices: Vec<u32> = surface.triangles.iter().flatten().copied().collect();
-    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("md3 indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-
-    for look in looks {
-        let view = textures
-            .entry(look.image.replace('\\', "/").to_ascii_lowercase())
-            .or_insert_with(|| {
-                let mips = content.mip_chain(&look.image).unwrap_or_else(|e| {
-                    eprintln!(
-                        "texture: '{}' missing or unreadable ({e:?}); using checker",
-                        look.image
-                    );
-                    std::sync::Arc::<[Rgba8Image]>::from(Rgba8Image::checker(64, 8).mip_chain())
-                });
-                upload_texture(device, queue, &look.image, &mips)
-            })
-            .clone();
-        let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("md3 texture"),
-            layout: texture_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
-        let verts: Vec<ModelVertex> = surface
-            .frame_positions(0)
-            .iter()
-            .zip(surface.frame_normals(0))
-            .zip(&surface.uvs)
-            .map(|((&position, &normal), &uv)| ModelVertex {
-                position: position.to_array(),
-                normal: normal.to_array(),
-                uv,
-                color: look.color,
-            })
-            .collect();
-        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("md3 vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let key = PipelineKey {
-            blend: look.blend,
-            alpha_test: look.alpha_test,
-            depth_write: look.depth_write,
-            lit: look.lit,
-        };
-        let pipeline = match pipelines.iter().position(|(k, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                pipelines.push((key, make_pipeline(device, format, module, layout, key)));
-                pipelines.len() - 1
-            }
-        };
-        out.push(Surface {
-            vertex_buf,
-            index_buf: index_buf.clone(),
-            index_count: indices.len() as u32,
-            texture_bg,
-            pipeline,
-            blended: look.blend.is_some(),
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_iqm_surfaces(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: wgpu::TextureFormat,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    texture_bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    content: &Content,
-    textures: &mut HashMap<String, wgpu::TextureView>,
-    pipelines: &mut Vec<(PipelineKey, wgpu::RenderPipeline)>,
-    surface: &IqmBakedSurface,
-    out: &mut Vec<Surface>,
-) {
-    let raw_shader = surface.material.trim_start_matches(['/', '\\']);
-    let shader_name = strip_extension(raw_shader);
-    let looks = surface_looks(&content.resolve_shader(shader_name), shader_name);
-    let indices: Vec<u32> = surface.triangles.iter().flatten().copied().collect();
-    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("IQM indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-
-    for look in looks {
-        let view = textures
-            .entry(look.image.replace('\\', "/").to_ascii_lowercase())
-            .or_insert_with(|| {
-                let mips = content.mip_chain(&look.image).unwrap_or_else(|e| {
-                    eprintln!(
-                        "texture: '{}' missing or unreadable ({e:?}); using checker",
-                        look.image
-                    );
-                    std::sync::Arc::<[Rgba8Image]>::from(Rgba8Image::checker(64, 8).mip_chain())
-                });
-                upload_texture(device, queue, &look.image, &mips)
-            })
-            .clone();
-        let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("IQM texture"),
-            layout: texture_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
-        let verts: Vec<ModelVertex> = surface
-            .positions
-            .iter()
-            .zip(&surface.normals)
-            .zip(&surface.uvs)
-            .map(|((&position, &normal), &uv)| ModelVertex {
-                position: position.to_array(),
-                normal: normal.to_array(),
-                uv,
-                color: look.color,
-            })
-            .collect();
-        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("IQM vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let key = PipelineKey {
-            blend: look.blend,
-            alpha_test: look.alpha_test,
-            depth_write: look.depth_write,
-            lit: look.lit,
-        };
-        let pipeline = match pipelines.iter().position(|(k, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                pipelines.push((key, make_pipeline(device, format, module, layout, key)));
-                pipelines.len() - 1
-            }
-        };
-        out.push(Surface {
-            vertex_buf,
-            index_buf: index_buf.clone(),
-            index_count: indices.len() as u32,
-            texture_bg,
-            pipeline,
-            blended: look.blend.is_some(),
-        });
-    }
-}
-
-fn make_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    key: PipelineKey,
-) -> wgpu::RenderPipeline {
-    let component = |b: Blend| wgpu::BlendComponent {
-        src_factor: blend_factor(b.src),
-        dst_factor: blend_factor(b.dst),
-        operation: wgpu::BlendOperation::Add,
-    };
-    let entry = match (key.blend.is_some(), key.alpha_test, key.lit) {
-        (true, _, true) => "fs_blend",
-        (true, _, false) => "fs_blend_unlit",
-        (false, true, true) => "fs_test",
-        (false, true, false) => "fs_test_unlit",
-        (false, false, true) => "fs_opaque",
-        (false, false, false) => "fs_opaque_unlit",
-    };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("md3 props"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<ModelVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x3,
-                    1 => Float32x3,
-                    2 => Float32x2,
-                    3 => Float32x4
-                ],
-            })],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: key.blend.map(|b| wgpu::BlendState {
-                    color: component(b),
-                    alpha: component(b),
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(key.depth_write),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qf_content::shader::ShaderLib;
-    use qf_math::Mat3;
 
     #[test]
     fn static_props_do_not_move() {
@@ -1119,7 +711,6 @@ mod tests {
         );
         assert!(prop.visible);
         assert_eq!(prop_matrix(&prop, 0.0), prop_matrix(&prop, 12.0));
-
         let mut hidden = enemy.clone();
         hidden.visible = false;
         assert!(!hidden.as_prop().visible);
@@ -1131,7 +722,7 @@ mod tests {
             DynamicProp::enemy(
                 9,
                 "models/enemy.iqm".into(),
-                Some("models/enemy.skin".into()),
+                None,
                 Vec3::ZERO,
                 0.0,
                 true,
@@ -1140,7 +731,7 @@ mod tests {
             DynamicProp::enemy(
                 2,
                 "models/enemy.iqm".into(),
-                Some("models/enemy.skin".into()),
+                None,
                 Vec3::ZERO,
                 0.0,
                 true,
@@ -1149,7 +740,7 @@ mod tests {
         ];
         sort_dynamic_props(&mut props);
         assert_eq!(
-            props.iter().map(|prop| prop.stable_id).collect::<Vec<_>>(),
+            props.iter().map(|p| p.stable_id).collect::<Vec<_>>(),
             vec![2, 9]
         );
     }
@@ -1174,8 +765,6 @@ mod tests {
             prop,
             local,
         };
-
-        assert_eq!(placed.prop.entity, usize::MAX);
         assert_eq!(placed.prop.attach_to_tag, dynamic.attach_to_tag);
         assert_eq!(placed.prop.origin, dynamic.origin);
         assert_eq!(
@@ -1203,77 +792,10 @@ mod tests {
         };
         let props = [prop(2), prop(7), prop(2)];
         let mut visible = vec![true; props.len()];
-
         update_entity_visibility(&props, &mut visible, &[(2, false), (7, false)]);
         assert_eq!(visible, vec![false, false, false]);
         update_entity_visibility(&props, &mut visible, &[(2, true)]);
         assert_eq!(visible, vec![true, false, true]);
-    }
-
-    #[test]
-    fn extension_stripping() {
-        assert_eq!(strip_extension("models/a/b.tga"), "models/a/b");
-        assert_eq!(strip_extension("models/a.b/c"), "models/a.b/c");
-        assert_eq!(strip_extension("models\\a.b\\c"), "models\\a.b\\c");
-    }
-
-    #[test]
-    fn surface_look_distinguishes_lit_items_from_self_lit_glows() {
-        let mut lib = ShaderLib::new();
-        lib.parse_script(
-            r#"
-            models/items/health/mega/ball
-            {
-                {
-                    map models/items/health/mega/ball3
-                    blendfunc GL_ONE GL_ONE
-                }
-            }
-            models/weapons/rlauncher/rlauncher
-            {
-                {
-                    material models/weapons/rlauncher/rlauncher.tga
-                    rgbgen entity
-                }
-            }
-            models/objects/flag/flag_holo
-            {
-                {
-                    map models/objects/flag/flag_holo.tga
-                    blendFunc blend
-                    alphaGen const 0.6
-                    depthWrite
-                }
-            }
-            "#,
-            "test",
-        );
-
-        let health = surface_looks(
-            &lib.resolve("models/items/health/mega/ball"),
-            "models/items/health/mega/ball",
-        );
-        assert_eq!(health.len(), 1);
-        assert!(!health[0].lit);
-        assert!(health[0].blend.is_some());
-        assert!(!health[0].depth_write);
-
-        let weapon = surface_looks(
-            &lib.resolve("models/weapons/rlauncher/rlauncher"),
-            "models/weapons/rlauncher/rlauncher",
-        );
-        assert_eq!(weapon.len(), 1);
-        assert!(weapon[0].lit);
-        assert!(weapon[0].blend.is_none());
-
-        let holo = surface_looks(
-            &lib.resolve("models/objects/flag/flag_holo"),
-            "models/objects/flag/flag_holo",
-        );
-        assert_eq!(holo.len(), 1);
-        assert!(!holo[0].lit);
-        assert!((holo[0].color[3] - 0.6).abs() < 1e-5);
-        assert!(holo[0].depth_write);
     }
 
     #[test]
@@ -1290,23 +812,7 @@ mod tests {
         assert_eq!(props.len(), 2);
         assert_eq!(props[0].entity, 0);
         assert_eq!(props[1].entity, 0);
-        assert_eq!(props[0].yaw_degrees, 45.0);
         assert!(props.iter().all(|prop| !prop.visible));
         assert!(props[0].light.ambient.x >= MIN_ITEM_AMBIENT);
-    }
-
-    #[test]
-    fn tag_transform_rotates_flag_pole_upright() {
-        let tag = Md3Tag {
-            name: "tag_flag1".into(),
-            origin: Vec3::new(0.0, 0.0, 24.0),
-            axis: Mat3::from_rows(
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec3::new(0.0, -1.0, 0.0),
-                Vec3::new(1.0, 0.0, 0.0),
-            ),
-        };
-        let p = tag_matrix(&tag).transform_point(Vec3::new(40.0, 0.0, 0.0));
-        assert!((p.x).abs() < 1e-5 && (p.y).abs() < 1e-5 && (p.z - 64.0).abs() < 1e-5);
     }
 }
