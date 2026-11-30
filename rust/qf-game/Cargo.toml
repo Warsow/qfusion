@@ -8,4 +8,6 @@ description = "qfusion game rules: the Rhai gametype host over the simulation"
 qf-content = { path = "../qf-content" }
 qf-math = { path = "../qf-math" }
 qf-sim = { path = "../qf-sim" }
+profiling = { workspace = true }
+tracing = { workspace = true }
 rhai = { version = "1.27.0", features = ["sync"] }

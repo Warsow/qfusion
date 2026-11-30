@@ -2,3 +2,9 @@
 members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-client"]
 default-members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-client"]
 resolver = "3"
+
+[workspace.dependencies]
+profiling = { version = "1.0.18", default-features = false }
+tracing = "0.1.44"
+tracing-chrome = "0.7"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }

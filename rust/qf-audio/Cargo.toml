@@ -8,6 +8,8 @@ description = "qfusion game audio: decoding, mixing and spatial sound (cpal outp
 qf-content = { path = "../qf-content" }
 qf-math = { path = "../qf-math" }
 qf-sim = { path = "../qf-sim" }
+profiling = { workspace = true }
+tracing = { workspace = true }
 cpal = "0.18.2"
 lewton = "0.10.2"
 rtrb = "0.4.1"
