@@ -294,8 +294,10 @@ impl App {
                     self.set_mouse_grab(false);
                 }
                 ClientCommand::OpenTeamMenu => {
-                    self.ui.open_team(self.session.team_choice());
-                    self.set_mouse_grab(false);
+                    if matches!(&self.session, ActiveSession::Bomb(_)) {
+                        self.ui.open_team(self.session.team_choice());
+                        self.set_mouse_grab(false);
+                    }
                 }
                 ClientCommand::OpenLoadoutMenu(id) => {
                     if let Some(loadout) = self.session.loadout() {
@@ -367,6 +369,9 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         profiling::scope!("client::redraw");
+        if !self.commands.is_empty() {
+            self.process_commands(event_loop);
+        }
         let now = Instant::now();
         let elapsed = self
             .last_frame
@@ -611,6 +616,7 @@ impl ApplicationHandler for App {
                             };
                             if let Some(action) = self.ui.key(menu_key) {
                                 self.commands.push(action);
+                                self.process_commands(event_loop);
                             }
                             return;
                         }
@@ -623,7 +629,7 @@ impl ApplicationHandler for App {
                     &mut self.input,
                     &self.keybinds,
                     self.ui.input_context(),
-                    code,
+                    None,
                     &event.logical_key,
                     event.state,
                     event.repeat,

@@ -38,12 +38,15 @@ pub fn route_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
     context: InputContext,
-    _code: Option<KeyCode>,
+    code: Option<KeyCode>,
     logical: &Key,
     element_state: ElementState,
     repeat: bool,
     queue: &mut CommandQueue,
 ) {
+    if let Some(code) = code {
+        state.update_physical_key(code, element_state);
+    }
     if context == InputContext::Menu {
         if element_state == ElementState::Pressed && !repeat {
             match logical {
@@ -98,7 +101,7 @@ pub fn translate_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
     context: InputContext,
-    _code: Option<KeyCode>,
+    code: Option<KeyCode>,
     logical: &Key,
     element_state: ElementState,
     repeat: bool,
@@ -108,7 +111,7 @@ pub fn translate_keyboard_input(
         state,
         keybinds,
         context,
-        _code,
+        code,
         logical,
         element_state,
         repeat,
