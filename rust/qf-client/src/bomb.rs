@@ -37,6 +37,9 @@ pub struct BombSession {
     pub hud: BombHud,
     /// Origins of explosions since the last drain, for client-only sound and light effects.
     pub explosions: Vec<Vec3>,
+    pub hud_kills: Vec<(Option<usize>, usize, qf_sim::combat::WeaponId)>,
+    pub hud_announcements: Vec<String>,
+    last_fired_weapon: BTreeMap<usize, qf_sim::combat::WeaponId>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +48,10 @@ pub struct BombFrameEvents {
     pub triggers: Vec<TriggerEvent>,
     pub weapons: Vec<WeaponEvent>,
     pub movement: Vec<PredictedEvent>,
+    pub visibility: Vec<(usize, bool)>,
+    pub pickup_events: Vec<qf_sim::combat::pickups::PickupEvent>,
+    pub pickup_sounds: Vec<qf_sim::sound::SoundEvent>,
+    pub sounds: Vec<qf_sim::sound::SoundEvent>,
 }
 
 impl BombSession {
@@ -52,6 +59,7 @@ impl BombSession {
         let mut host = GameHost::from_bsp(BOMB_SCRIPT, bsp, seed)?;
         let player = host.add_player(team)?;
         host.start_match()?;
+        let hud = host.with_hud(player, BombHud::from_values)?;
         let walk = host.walk(player).unwrap_or_else(|| {
             WalkPlayer::from_noclip(&NoclipPlayer {
                 position: Vec3::ZERO,
@@ -66,13 +74,119 @@ impl BombSession {
             remainder: Duration::ZERO,
             walk,
             loadout: Loadout::default(),
-            hud: BombHud::default(),
+            hud,
             explosions: Vec::new(),
+            hud_kills: Vec::new(),
+            hud_announcements: Vec::new(),
+            last_fired_weapon: BTreeMap::new(),
         })
     }
 
+    pub fn set_asset_manager(&mut self, assets: Arc<qf_content::assets::AssetManager>) {
+        self.host.set_asset_manager(assets);
+    }
+
+    pub fn asset_manager(&self) -> Option<Arc<qf_content::assets::AssetManager>> {
+        self.host.asset_manager()
+    }
+
+    pub fn static_asset_references(&self) -> Option<Arc<[qf_content::assets::AssetReference]>> {
+        self.host.static_asset_references()
+    }
+
+    pub fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
+        self.host.entity_asset_requirements()
+    }
+
+    pub fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
+        self.host.dynamic_models()
+    }
+
+    pub fn speaker_sounds(&self) -> Vec<String> {
+        self.host.speaker_sounds()
+    }
+
+    pub fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
+        self.host.initial_speaker_events()
+    }
+
+    pub fn speaker_warnings(&self) -> Vec<qf_sim::sound::SpeakerWarning> {
+        self.host.speaker_warnings()
+    }
+
+    pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
+        self.host.mover_sound_specs()
+    }
+    pub fn team_alive_counts(&self) -> (i32, i32) {
+        let mut counts = (0, 0);
+        for id in 0..self.host.player_count() {
+            let player = self.host.player(id);
+            if player.alive {
+                match player.team {
+                    Team::Alpha => counts.0 += 1,
+                    Team::Beta => counts.1 += 1,
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn is_spectating(&self) -> bool {
+        self.spectating
+    }
+
+    pub fn hud_players(&self) -> Vec<crate::hud_runtime::HudPlayer> {
+        use qf_content::hud::constants::{TEAM_ALPHA, TEAM_BETA};
+        (0..self.host.player_count())
+            .map(|id| {
+                let player = self.host.player(id);
+                crate::hud_runtime::HudPlayer {
+                    id: id as i32 + 1,
+                    name: format!("PLAYER {}", id + 1),
+                    team: match player.team {
+                        Team::Alpha => TEAM_ALPHA,
+                        Team::Beta => TEAM_BETA,
+                    },
+                    origin: player.origin,
+                    alive: player.alive,
+                    is_self: id == self.player,
+                }
+            })
+            .collect()
+    }
+
+    pub fn teammate_markers(
+        &self,
+        world: &qf_sim::movement::bsp_world::BspWorld<'_>,
+        eye: Vec3,
+    ) -> Vec<crate::hud_world_overlays::TeammateMarker> {
+        use qf_sim::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
+        let own_team = self.host.player(self.player).team;
+        (0..self.host.player_count())
+            .filter_map(|id| {
+                if id == self.player {
+                    return None;
+                }
+                let player = self.host.player(id);
+                if !player.alive || player.team != own_team {
+                    return None;
+                }
+                let target = player.origin + Vec3::new(0.0, 0.0, 56.0);
+                let trace = world.trace(eye, Vec3::ZERO, Vec3::ZERO, target, CONTENTS_SOLID);
+                Some(crate::hud_world_overlays::TeammateMarker {
+                    origin: player.origin,
+                    is_carrier: false,
+                    occluded: trace.fraction < 1.0,
+                })
+            })
+            .collect()
+    }
     pub fn is_walking(&self) -> bool {
         !self.host.noclip(self.player)
+    }
+
+    pub fn player_id(&self) -> usize {
+        self.player
     }
 
     pub fn walk(&self) -> Option<&WalkPlayer> {
@@ -97,6 +211,14 @@ impl BombSession {
             self.walk.state.velocity
         } else {
             Vec3::ZERO
+        }
+    }
+
+    pub fn zoom_time(&self) -> i32 {
+        if self.is_walking() {
+            self.walk.state.stats.zoom_time
+        } else {
+            0
         }
     }
 
@@ -141,6 +263,7 @@ impl BombSession {
         command: WalkCommand,
         weapons: &mut WeaponInput,
     ) -> Result<(BombFrameEvents, bool), GameError> {
+        profiling::scope!("client::bomb_advance_frame");
         let accumulated = self
             .remainder
             .checked_add(elapsed)
@@ -161,6 +284,7 @@ impl BombSession {
             ..BombFrameEvents::default()
         };
         let mut respawned = false;
+        let mut teleported = false;
 
         for tick in 0..ticks {
             let input = if tick == 0 {
@@ -181,9 +305,35 @@ impl BombSession {
                         frame.movement.push(event);
                     }
                     SimEvent::Trigger(trigger) => {
+                        teleported |= matches!(trigger, TriggerEvent::Teleport { .. });
                         frame.triggers.push(trigger);
                     }
-                    SimEvent::Weapon(event) => frame.weapons.push(event),
+                    SimEvent::Weapon(event) => {
+                        if let WeaponEvent::Fired { player, weapon, .. } = &event {
+                            self.last_fired_weapon.insert(*player, *weapon);
+                        }
+                        frame.weapons.push(event);
+                    }
+                    SimEvent::Pickup { event, origin } => {
+                        frame.pickup_events.push(event);
+                        let (pickup, visible) = match event {
+                            qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => {
+                                (pickup, false)
+                            }
+                            qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
+                                (pickup, true)
+                            }
+                        };
+                        frame.visibility.push((pickup, visible));
+                        frame
+                            .pickup_sounds
+                            .push(qf_sim::sound::sound_for_pickup_event(
+                                &event,
+                                origin,
+                                self.player,
+                            ));
+                    }
+                    SimEvent::Sound(sound) => frame.sounds.push(sound),
                     SimEvent::Pmove { .. } => {}
                 }
             }
@@ -196,7 +346,7 @@ impl BombSession {
                             self.edit_walk(|walk| {
                                 walk.state.origin = origin;
                                 walk.state.velocity = Vec3::ZERO;
-                                walk.view_angles = ViewAngles::new(0.0, yaw, 0.0);
+                                walk.adopt_view_angles(ViewAngles::new(0.0, yaw, 0.0));
                                 respawned = true;
                                 true
                             });
@@ -207,8 +357,32 @@ impl BombSession {
                             self.explosions.push(origin);
                         }
                     }
-                    "round_won" | "match_won" | "bomb_planted" | "bomb_defused"
-                    | "bomb_exploded" => println!("{}: {:?}", event.kind, event.fields),
+                    "killed" => {
+                        if let Some(victim) =
+                            event.int("victim").and_then(|id| usize::try_from(id).ok())
+                        {
+                            let attacker = event
+                                .int("attacker")
+                                .and_then(|id| usize::try_from(id).ok());
+                            let weapon = attacker
+                                .and_then(|id| self.last_fired_weapon.get(&id).copied())
+                                .unwrap_or(qf_sim::combat::WeaponId::Gunblade);
+                            self.hud_kills.push((attacker, victim, weapon));
+                        }
+                    }
+                    "round_won" | "match_won" | "bomb_planted" | "bomb_armed" | "bomb_defused"
+                    | "bomb_exploded" => {
+                        let text = match event.kind.as_str() {
+                            "round_won" => "ROUND WON",
+                            "match_won" => "MATCH WON",
+                            "bomb_planted" => "BOMB PLANTED",
+                            "bomb_armed" => "BOMB ARMED",
+                            "bomb_defused" => "BOMB DEFUSED",
+                            "bomb_exploded" => "BOMB EXPLODED",
+                            _ => unreachable!(),
+                        };
+                        self.hud_announcements.push(text.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -217,10 +391,19 @@ impl BombSession {
                 self.walk = walk;
             }
         }
+        if teleported {
+            let view_angles = self.walk.view_angles;
+            self.edit_walk(|walk| {
+                walk.adopt_view_angles(view_angles);
+                true
+            });
+        }
 
         self.remainder =
             Duration::from_nanos((accumulated.as_nanos() % TICK_DURATION.as_nanos()) as u64);
-        self.hud = BombHud::from_values(&self.host.hud(self.player)?);
+        if ticks > 0 {
+            self.hud = self.host.with_hud(self.player, BombHud::from_values)?;
+        }
         if self.spectating && self.hud.alive {
             self.command("suicide", "");
         }
@@ -260,7 +443,12 @@ impl BombSession {
 
     pub fn command(&mut self, name: &str, args: &str) -> bool {
         match self.host.command(self.player, name, args) {
-            Ok(true) => true,
+            Ok(true) => {
+                if let Ok(hud) = self.host.with_hud(self.player, BombHud::from_values) {
+                    self.hud = hud;
+                }
+                true
+            }
             Ok(false) => {
                 println!("{name}: not allowed right now");
                 false
@@ -311,8 +499,13 @@ impl BombSession {
         };
         self.spectating = false;
         self.set_noclip(false);
-        if let Err(error) = self.host.change_team(self.player, team) {
-            eprintln!("team change: {error}");
+        match self.host.change_team(self.player, team) {
+            Ok(()) => {
+                if let Ok(hud) = self.host.with_hud(self.player, BombHud::from_values) {
+                    self.hud = hud;
+                }
+            }
+            Err(error) => eprintln!("team change: {error}"),
         }
     }
 }
@@ -332,6 +525,7 @@ pub struct BombHud {
     pub armor: i64,
     pub carrying: bool,
     pub bomb: String,
+    pub bomb_origin: Option<Vec3>,
     pub site: String,
     /// Letter of the bomb site the carrier currently stands in, empty otherwise.
     pub plant_site: String,
@@ -364,6 +558,10 @@ impl BombHud {
             armor: int("armor"),
             carrying: flag("carrying"),
             bomb: text("bomb"),
+            bomb_origin: match values.get("bomb_origin") {
+                Some(Value::Vec3(v)) => Some(*v),
+                _ => None,
+            },
             site: text("bomb_site"),
             plant_site: text("plant_site"),
             progress: match values.get("progress") {

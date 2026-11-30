@@ -78,6 +78,16 @@ pub struct HudLayout {
     pub elements: BTreeMap<String, ElementLayout>,
     /// Shape of the crosshair element.
     pub crosshair: CrosshairShape,
+    pub hud: String,
+    pub spec_hud: String,
+    pub show_fps: bool,
+    pub show_speed: i32,
+    pub show_pickup: bool,
+    pub show_item_timers: bool,
+    pub show_strafe: bool,
+    pub show_pressed_keys: bool,
+    pub show_minimap: i32,
+    pub show_teammates: i32,
 }
 
 impl HudLayout {
@@ -130,7 +140,32 @@ impl HudLayout {
             *element = Self::pinned(name, element.sanitized(&Self::default_for(name)));
         }
         layout.crosshair = layout.crosshair.sanitized();
+        layout.hud = layout.hud.trim().to_owned();
+        if layout.hud.is_empty() {
+            layout.hud = "adem".to_owned();
+        }
+        layout.spec_hud = layout.spec_hud.trim().to_owned();
+        if layout.spec_hud.is_empty() {
+            layout.spec_hud = "spec".to_owned();
+        }
+        layout.show_speed = layout.show_speed.clamp(0, 3);
+        layout.show_minimap = layout.show_minimap.clamp(0, 2);
+        layout.show_teammates = layout.show_teammates.clamp(0, 2);
         Ok(layout)
+    }
+
+    pub fn to_hud_toggles(&self) -> crate::hud_runtime::HudToggles {
+        crate::hud_runtime::HudToggles {
+            show_fps: self.show_fps,
+            show_speed: self.show_speed,
+            show_pickup: self.show_pickup,
+            show_item_timers: self.show_item_timers,
+            show_strafe: self.show_strafe,
+            show_pressed_keys: self.show_pressed_keys,
+            show_minimap: self.show_minimap,
+            show_teammates: self.show_teammates,
+            ..crate::hud_runtime::HudToggles::default()
+        }
     }
 
     pub fn to_toml(&self) -> String {
@@ -165,6 +200,16 @@ impl Default for HudLayout {
                 .map(|name| (name.to_owned(), Self::default_for(name)))
                 .collect(),
             crosshair: CrosshairShape::default(),
+            hud: "adem".to_owned(),
+            spec_hud: "spec".to_owned(),
+            show_fps: false,
+            show_speed: 1,
+            show_pickup: true,
+            show_item_timers: true,
+            show_strafe: false,
+            show_pressed_keys: false,
+            show_minimap: 1,
+            show_teammates: 2,
         }
     }
 }

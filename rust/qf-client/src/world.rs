@@ -7,16 +7,17 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use qf_content::assets::AssetManager;
 use qf_content::bsp::{Bsp, WorldMesh};
-use qf_content::image::{Rgba8Image, load_mip_chain};
+use qf_content::image::Rgba8Image;
 use qf_content::map::flags;
 use qf_content::shader::{
-    AlphaFunc, AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, ShaderLib, Stage, TcGen,
-    TcMod,
+    AlphaFunc, AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, Stage, TcGen, TcMod,
 };
-use qf_content::vfs::Vfs;
 use qf_math::{Affine2D, Mat4, Vec3};
 use qf_sim::entities::MoverPose;
+
+use crate::upload;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -73,17 +74,39 @@ const SKY_FACES: [(&str, [[f32; 3]; 4]); 6] = [
 ];
 const SKY_UVS: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 
+fn waveform_varies_with_time(wave: &qf_content::shader::Waveform) -> bool {
+    wave.func != qf_content::shader::WaveFunc::DistanceRamp
+        && wave.func != qf_content::shader::WaveFunc::Noise
+        && wave.amp != 0.0
+        && wave.freq != 0.0
+}
+
+fn stage_is_animated(def: &Stage) -> bool {
+    let rgb_animated = match &def.rgb_gen {
+        RgbGen::Wave(wave) | RgbGen::ColorWave(_, wave) => waveform_varies_with_time(wave),
+        _ => false,
+    };
+    let alpha_animated = matches!(
+        &def.alpha_gen,
+        AlphaGen::Wave(wave) if waveform_varies_with_time(wave)
+    );
+    let tc_animated = def.tc_mods.iter().any(|modifier| match modifier {
+        TcMod::Scroll(x, y) => *x != 0.0 || *y != 0.0,
+        TcMod::Rotate(degrees) => *degrees != 0.0,
+        TcMod::Stretch(wave) => waveform_varies_with_time(wave),
+        TcMod::Turb { freq, .. } => *freq != 0.0,
+        TcMod::Scale(..) | TcMod::Transform(..) => false,
+    });
+    rgb_animated || alpha_animated || tc_animated
+}
+
 struct Sky {
     shaders: [Option<usize>; 6],
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
 }
 
-/// Game content shared by the world renderer: file system and parsed shader scripts.
-pub struct Content {
-    pub vfs: Vfs,
-    pub shaders: ShaderLib,
-}
+pub type Content = AssetManager;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -141,7 +164,7 @@ fn check_mesh(mesh: &WorldMesh) -> Result<(), String> {
     Ok(())
 }
 
-fn tc_affine(mods: &[TcMod], time: f32) -> Affine2D {
+pub(crate) fn tc_affine(mods: &[TcMod], time: f32) -> Affine2D {
     let mut m = Affine2D::IDENTITY;
     for tc in mods {
         let step = match tc {
@@ -191,7 +214,7 @@ fn stage_uniform(stage: &Stage, time: f32) -> StageUniform {
         AlphaGen::Vertex => u.modes[2] = 1,
         AlphaGen::Const(a) => u.color[3] = *a,
         AlphaGen::Wave(w) => u.color[3] = w.eval(time).clamp(0.0, 1.0),
-        AlphaGen::Identity => {}
+        AlphaGen::Identity | AlphaGen::Entity => {}
     }
     match &stage.tc_gen {
         TcGen::Base => {}
@@ -265,6 +288,30 @@ struct Batch {
     count: u32,
 }
 
+fn sort_opaque_batches(batches: &mut [Batch], shaders: &[PreparedShader]) {
+    batches.sort_by_key(|batch| {
+        if shaders[batch.shader].translucent {
+            (1, 0, 0, 0)
+        } else {
+            (
+                0,
+                shaders[batch.shader].stages[0].pipeline,
+                batch.shader,
+                batch.first as usize,
+            )
+        }
+    });
+}
+
+fn builder_slot_count(shaders: &[PreparedShader]) -> usize {
+    shaders
+        .iter()
+        .flat_map(|shader| &shader.stages)
+        .map(|stage| stage.slot as usize + 1)
+        .max()
+        .unwrap_or(0)
+}
+
 struct MoverModel {
     model: usize,
     vertices: Vec<Vertex>,
@@ -287,6 +334,11 @@ pub struct WorldRenderer {
     mover_capacity: usize,
     mover_vertices: Vec<Vertex>,
     mover_draws: Vec<(usize, u32)>,
+    last_mover_poses: Option<Vec<MoverPose>>,
+    stage_bytes: Vec<u8>,
+    animated_stage_slots: Vec<usize>,
+    sky_vertices: Vec<Vertex>,
+    last_sky_eye: Option<[f32; 3]>,
     time: f32,
     sky: Option<Sky>,
 }
@@ -318,29 +370,7 @@ pub(crate) fn upload_texture(
     label: &str,
     mips: &[Rgba8Image],
 ) -> wgpu::TextureView {
-    let image = &mips[0];
-    let data: Vec<u8> = mips.iter().flat_map(|m| m.pixels.iter().copied()).collect();
-    device
-        .create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: image.width,
-                    height: image.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: mips.len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &data,
-        )
-        .create_view(&Default::default())
+    crate::upload::upload_texture(device, queue, label, mips)
 }
 
 impl Builder<'_> {
@@ -349,11 +379,11 @@ impl Builder<'_> {
         if let Some(v) = self.textures.get(&key) {
             return v.clone();
         }
-        let mips = match load_mip_chain(&self.content.vfs, name) {
+        let mips = match self.content.mip_chain(name) {
             Ok(mips) => mips,
             Err(e) => {
-                eprintln!("texture: '{name}' missing or unreadable ({e:?}); using checker");
-                Rgba8Image::checker(64, 8).mip_chain()
+                tracing::warn!(texture = %name, error = ?e, "texture unavailable; using checker");
+                std::sync::Arc::<[Rgba8Image]>::from(Rgba8Image::checker(64, 8).mip_chain())
             }
         };
         let view = upload_texture(self.device, self.queue, name, &mips);
@@ -460,11 +490,11 @@ impl Builder<'_> {
         let (name, flags) = match self.bsp.shaders.get(r as usize) {
             Some(s) => (s.name.clone(), s.surface_flags),
             None => {
-                eprintln!("shader: surface references missing shader #{r}");
+                tracing::warn!(shader_ref = r, "surface references missing shader");
                 (format!("*missing-shader-{r}"), 0)
             }
         };
-        let shader: Shader = self.content.shaders.resolve(&name);
+        let shader: Shader = self.content.resolve_shader(&name);
         if flags & (SURF_NODRAW | SURF_SKIP) != 0 || shader.is_hidden() {
             return None;
         }
@@ -477,7 +507,12 @@ impl Builder<'_> {
     /// Uploads textures and bind groups for `defs`; `None` when there is nothing to draw.
     fn build_shader(&mut self, defs: &[Stage], translucent: bool, name: &str) -> Option<usize> {
         if defs.len() > MAX_STAGES {
-            eprintln!("shader: '{name}' has more than {MAX_STAGES} stages; extra stages ignored");
+            tracing::warn!(
+                shader = %name,
+                stages = defs.len(),
+                max_stages = MAX_STAGES,
+                "shader exceeds stage limit; extra stages ignored"
+            );
         }
         let mut stages = Vec::new();
         for def in defs.iter().take(MAX_STAGES) {
@@ -549,7 +584,7 @@ impl Builder<'_> {
     fn skybox(&mut self) -> Option<[Option<usize>; 6]> {
         let far_box = (0..self.bsp.shaders.len()).find_map(|r| {
             let s = &self.bsp.shaders[r];
-            let shader = self.content.shaders.resolve(&s.name);
+            let shader = self.content.resolve_shader(&s.name);
             if s.surface_flags & SURF_SKY == 0 && !shader.is_sky() {
                 return None;
             }
@@ -575,10 +610,13 @@ impl Builder<'_> {
             let Some(shader) = self.shader_for_ref(r) else {
                 continue;
             };
-            if std::env::var_os("QF_DEBUG_SHADERS").is_some() {
-                let name = self.bsp.shaders.get(r as usize).map_or("?", |s| &s.name);
-                eprintln!("batch {name}: {} triangles", tris.len() / 3);
-            }
+            let name = self.bsp.shaders.get(r as usize).map_or("?", |s| &s.name);
+            tracing::debug!(
+                target: "qf_client::world",
+                shader = %name,
+                triangles = tris.len() / 3,
+                "world shader batch"
+            );
             batches.push(Batch {
                 shader,
                 first: indices.len() as u32,
@@ -600,6 +638,7 @@ impl WorldRenderer {
         world: &WorldMesh,
         submodels: &[(usize, WorldMesh)],
     ) -> Result<Self, String> {
+        profiling::scope!("render::world_new");
         check_mesh(world)?;
         for (_, m) in submodels {
             check_mesh(m)?;
@@ -713,6 +752,27 @@ impl WorldRenderer {
         let Builder {
             pipelines, shaders, ..
         } = builder;
+        let mut batches = batches;
+        sort_opaque_batches(&mut batches, &shaders);
+        let mut movers = movers;
+        for mover in &mut movers {
+            sort_opaque_batches(&mut mover.batches, &shaders);
+        }
+        let mut stage_bytes = vec![0; stage_stride as usize * builder_slot_count(&shaders)];
+        let animated_stage_slots = shaders
+            .iter()
+            .flat_map(|shader| &shader.stages)
+            .filter(|stage| stage_is_animated(&stage.def))
+            .map(|stage| stage.slot as usize)
+            .collect();
+        for stage in shaders.iter().flat_map(|shader| &shader.stages) {
+            let at = stage.slot as usize * stage_stride as usize;
+            stage_bytes[at..at + std::mem::size_of::<StageUniform>()]
+                .copy_from_slice(bytemuck::bytes_of(&stage_uniform(&stage.def, 0.0)));
+        }
+        if !stage_bytes.is_empty() {
+            queue.write_buffer(&stage_buf, 0, &stage_bytes);
+        }
         let sky = sky_shaders.map(|shaders| Sky {
             shaders,
             vertex_buf: device.create_buffer(&wgpu::BufferDescriptor {
@@ -808,6 +868,11 @@ impl WorldRenderer {
             mover_capacity,
             mover_vertices: Vec::new(),
             mover_draws: Vec::new(),
+            last_mover_poses: None,
+            stage_bytes,
+            animated_stage_slots,
+            sky_vertices: Vec::with_capacity(24),
+            last_sky_eye: None,
             time: 0.0,
             sky,
         })
@@ -816,14 +881,18 @@ impl WorldRenderer {
     /// Uploads per-frame data: view, shader-stage parameters at `time` and posed movers.
     pub fn prepare(
         &mut self,
-        queue: &wgpu::Queue,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
         mvp: Mat4,
         eye: [f32; 3],
         time: f32,
         movers: &[MoverPose],
     ) {
+        profiling::scope!("render::world_prepare");
         self.time = time;
-        queue.write_buffer(
+        upload::write_buffer(
+            belt,
+            encoder,
             &self.view_buf,
             0,
             bytemuck::bytes_of(&ViewUniform {
@@ -833,71 +902,99 @@ impl WorldRenderer {
             }),
         );
 
-        let slots = self
-            .shaders
-            .iter()
-            .flat_map(|s| &s.stages)
-            .map(|s| s.slot as usize + 1)
-            .max()
-            .unwrap_or(0);
         let stride = self.stage_stride as usize;
-        let mut bytes = vec![0u8; slots * stride];
-        for stage in self.shaders.iter().flat_map(|s| &s.stages) {
-            let u = stage_uniform(&stage.def, time);
-            let at = stage.slot as usize * stride;
-            bytes[at..at + std::mem::size_of::<StageUniform>()]
-                .copy_from_slice(bytemuck::bytes_of(&u));
-        }
-        if !bytes.is_empty() {
-            queue.write_buffer(&self.stage_buf, 0, &bytes);
+        if let (Some(&first_slot), Some(&last_slot)) = (
+            self.animated_stage_slots.first(),
+            self.animated_stage_slots.last(),
+        ) {
+            for stage in self.shaders.iter().flat_map(|shader| &shader.stages) {
+                if self
+                    .animated_stage_slots
+                    .binary_search(&(stage.slot as usize))
+                    .is_ok()
+                {
+                    let at = stage.slot as usize * stride;
+                    self.stage_bytes[at..at + std::mem::size_of::<StageUniform>()]
+                        .copy_from_slice(bytemuck::bytes_of(&stage_uniform(&stage.def, time)));
+                }
+            }
+            let start = first_slot * stride;
+            let end = (last_slot + 1) * stride;
+            upload::write_buffer(
+                belt,
+                encoder,
+                &self.stage_buf,
+                start as u64,
+                &self.stage_bytes[start..end],
+            );
         }
 
-        self.mover_vertices.clear();
-        self.mover_draws.clear();
-        if let Some(sky) = &self.sky {
-            let verts: Vec<Vertex> = SKY_FACES
-                .iter()
-                .flat_map(|(_, corners)| {
-                    corners.iter().zip(SKY_UVS).map(|(c, uv)| Vertex {
-                        position: std::array::from_fn(|i| eye[i] + c[i] * SKY_SIZE),
-                        normal: [0.0; 3],
-                        uv,
-                        lm_uv: [-1.0, -1.0],
-                        color: [255; 4],
-                    })
-                })
-                .collect();
-            queue.write_buffer(&sky.vertex_buf, 0, bytemuck::cast_slice(&verts));
-        }
-        for pose in movers {
-            let Some(idx) = self.movers.iter().position(|m| m.model == pose.model) else {
-                continue;
-            };
-            let model = &self.movers[idx];
-            if self.mover_vertices.len() + model.vertices.len() > self.mover_capacity {
-                continue;
+        if self.last_sky_eye != Some(eye) {
+            if let Some(sky) = &self.sky {
+                self.sky_vertices.clear();
+                self.sky_vertices
+                    .extend(SKY_FACES.iter().flat_map(|(_, corners)| {
+                        corners.iter().zip(SKY_UVS).map(|(c, uv)| Vertex {
+                            position: std::array::from_fn(|i| eye[i] + c[i] * SKY_SIZE),
+                            normal: [0.0; 3],
+                            uv,
+                            lm_uv: [-1.0, -1.0],
+                            color: [255; 4],
+                        })
+                    }));
+                upload::write_buffer(
+                    belt,
+                    encoder,
+                    &sky.vertex_buf,
+                    0,
+                    bytemuck::cast_slice(&self.sky_vertices),
+                );
             }
-            self.mover_draws
-                .push((idx, self.mover_vertices.len() as u32));
-            for v in &model.vertices {
-                let rotated = pose.local_to_world(Vec3::from_array(v.normal));
-                self.mover_vertices.push(Vertex {
-                    position: pose.local_to_world(Vec3::from_array(v.position)).to_array(),
-                    normal: (rotated - pose.origin).to_array(),
-                    ..*v
-                });
-            }
+            self.last_sky_eye = Some(eye);
         }
-        if !self.mover_vertices.is_empty() {
-            queue.write_buffer(
-                &self.mover_vertex_buf,
-                0,
-                bytemuck::cast_slice(&self.mover_vertices),
-            );
+
+        if self.last_mover_poses.as_deref() != Some(movers) {
+            self.mover_vertices.clear();
+            self.mover_draws.clear();
+            for pose in movers {
+                let Some(idx) = self.movers.iter().position(|m| m.model == pose.model) else {
+                    continue;
+                };
+                let model = &self.movers[idx];
+                if self.mover_vertices.len() + model.vertices.len() > self.mover_capacity {
+                    continue;
+                }
+                self.mover_draws
+                    .push((idx, self.mover_vertices.len() as u32));
+                for v in &model.vertices {
+                    let rotated = pose.local_to_world(Vec3::from_array(v.normal));
+                    self.mover_vertices.push(Vertex {
+                        position: pose.local_to_world(Vec3::from_array(v.position)).to_array(),
+                        normal: (rotated - pose.origin).to_array(),
+                        ..*v
+                    });
+                }
+            }
+            if !self.mover_vertices.is_empty() {
+                upload::write_buffer(
+                    belt,
+                    encoder,
+                    &self.mover_vertex_buf,
+                    0,
+                    bytemuck::cast_slice(&self.mover_vertices),
+                );
+            }
+            self.last_mover_poses = Some(movers.to_vec());
         }
     }
 
-    fn draw_batch(&self, pass: &mut wgpu::RenderPass<'_>, batch: &Batch, base_vertex: i32) {
+    fn draw_batch(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        base_vertex: i32,
+        last_pipeline: &mut Option<usize>,
+    ) {
         let shader = &self.shaders[batch.shader];
         for stage in &shader.stages {
             let frame = if stage.frames.len() > 1 {
@@ -905,7 +1002,10 @@ impl WorldRenderer {
             } else {
                 0
             };
-            pass.set_pipeline(&self.pipelines[stage.pipeline]);
+            if *last_pipeline != Some(stage.pipeline) {
+                pass.set_pipeline(&self.pipelines[stage.pipeline]);
+                *last_pipeline = Some(stage.pipeline);
+            }
             pass.set_bind_group(
                 1,
                 &stage.frames[frame],
@@ -915,9 +1015,11 @@ impl WorldRenderer {
         }
     }
 
-    /// Draws opaque world, opaque movers, then translucent world and movers.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Draws sky, opaque world surfaces, and opaque movers.
+    pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        profiling::scope!("render::world_draw_opaque");
         pass.set_bind_group(0, &self.view_bg, &[]);
+        let mut last_pipeline = None;
         if let Some(sky) = &self.sky {
             pass.set_vertex_buffer(0, sky.vertex_buf.slice(..));
             pass.set_index_buffer(sky.index_buf.slice(..), wgpu::IndexFormat::Uint32);
@@ -928,33 +1030,47 @@ impl WorldRenderer {
                         first: face as u32 * 6,
                         count: 6,
                     };
-                    self.draw_batch(pass, &batch, 0);
+                    self.draw_batch(pass, &batch, 0, &mut last_pipeline);
                 }
             }
         }
-        for translucent in [false, true] {
-            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-            for b in self
+        self.draw_layer(pass, false, &mut last_pipeline);
+    }
+
+    /// Draws translucent world surfaces and translucent movers.
+    pub fn draw_translucent(&self, pass: &mut wgpu::RenderPass<'_>) {
+        profiling::scope!("render::world_draw_translucent");
+        pass.set_bind_group(0, &self.view_bg, &[]);
+        self.draw_layer(pass, true, &mut None);
+    }
+
+    fn draw_layer(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        translucent: bool,
+        last_pipeline: &mut Option<usize>,
+    ) {
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        for b in self
+            .batches
+            .iter()
+            .filter(|b| self.shaders[b.shader].translucent == translucent)
+        {
+            self.draw_batch(pass, b, 0, last_pipeline);
+        }
+        if self.mover_draws.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.mover_vertex_buf.slice(..));
+        pass.set_index_buffer(self.mover_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        for &(idx, base) in &self.mover_draws {
+            for b in self.movers[idx]
                 .batches
                 .iter()
                 .filter(|b| self.shaders[b.shader].translucent == translucent)
             {
-                self.draw_batch(pass, b, 0);
-            }
-            if self.mover_draws.is_empty() {
-                continue;
-            }
-            pass.set_vertex_buffer(0, self.mover_vertex_buf.slice(..));
-            pass.set_index_buffer(self.mover_index_buf.slice(..), wgpu::IndexFormat::Uint32);
-            for &(idx, base) in &self.mover_draws {
-                for b in self.movers[idx]
-                    .batches
-                    .iter()
-                    .filter(|b| self.shaders[b.shader].translucent == translucent)
-                {
-                    self.draw_batch(pass, b, base as i32);
-                }
+                self.draw_batch(pass, b, base as i32, last_pipeline);
             }
         }
     }
@@ -968,7 +1084,7 @@ fn lightmap_view(
 ) -> wgpu::TextureView {
     let atlas = &bsp.lightmaps;
     if atlas.rgba.is_empty() || atlas.width == 0 || atlas.height == 0 {
-        eprintln!("lightmap: map has no usable lightmaps; surfaces use vertex colours");
+        tracing::warn!("map has no usable lightmaps; surfaces use vertex colours");
         return white.clone();
     }
     device
@@ -997,6 +1113,49 @@ fn lightmap_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qf_content::shader::{WaveFunc, Waveform};
+
+    #[test]
+    fn stage_animation_matches_uniform_time_dependencies() {
+        let mut stage = Stage::new(MapSource::Image("base".into()));
+        assert!(!stage_is_animated(&stage));
+
+        stage.tc_mods.push(TcMod::Scroll(0.0, 0.0));
+        assert!(!stage_is_animated(&stage));
+        stage.tc_mods.push(TcMod::Scroll(0.5, 0.0));
+        assert!(stage_is_animated(&stage));
+
+        stage.tc_mods.clear();
+        stage.rgb_gen = RgbGen::Wave(Waveform {
+            func: WaveFunc::Sin,
+            base: 0.5,
+            amp: 0.25,
+            phase: 0.0,
+            freq: 0.0,
+        });
+        assert!(!stage_is_animated(&stage));
+        if let RgbGen::Wave(wave) = &mut stage.rgb_gen {
+            wave.freq = 2.0;
+        }
+        assert!(stage_is_animated(&stage));
+
+        stage.rgb_gen = RgbGen::Identity;
+        stage.alpha_gen = AlphaGen::Wave(Waveform {
+            func: WaveFunc::Noise,
+            base: 0.5,
+            amp: 0.5,
+            phase: 0.0,
+            freq: 1.0,
+        });
+        assert!(!stage_is_animated(&stage));
+        stage.tc_mods.push(TcMod::Turb {
+            base: 0.0,
+            amp: 0.1,
+            phase: 0.0,
+            freq: 0.25,
+        });
+        assert!(stage_is_animated(&stage));
+    }
 
     #[test]
     fn scroll_and_scale_compose_in_order() {

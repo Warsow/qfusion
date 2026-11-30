@@ -5,8 +5,10 @@
 //! consumes: trigger events, weapon events, movement events and the per-tick log the
 //! `.qfrec` recorder needs. The local player is slot 0, as before.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use qf_content::assets::{AssetManager, AssetReference};
 use qf_sim::combat::{PlayerInput, WeaponEvent, WeaponId};
 use qf_sim::entities::{BrushModels, MapEntities, TriggerEvent};
 use qf_sim::movement::player::{NoclipPlayer, StepError, TICK_DURATION};
@@ -28,6 +30,10 @@ pub struct FrameEvents {
     pub triggers: Vec<TriggerEvent>,
     pub weapons: Vec<WeaponEvent>,
     pub movement: Vec<PredictedEvent>,
+    pub visibility: Vec<(usize, bool)>,
+    pub pickup_events: Vec<qf_sim::combat::pickups::PickupEvent>,
+    pub pickup_sounds: Vec<qf_sim::sound::SoundEvent>,
+    pub sounds: Vec<qf_sim::sound::SoundEvent>,
 }
 
 pub struct LocalSim {
@@ -58,6 +64,51 @@ impl LocalSim {
         }
     }
 
+    pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
+        self.sim.set_asset_manager(assets);
+    }
+
+    pub fn asset_manager(&self) -> Arc<AssetManager> {
+        self.sim
+            .asset_manager()
+            .expect("client asset manager is registered during startup")
+    }
+
+    pub fn static_asset_references(&self) -> Arc<[AssetReference]> {
+        self.sim
+            .static_asset_references()
+            .expect("static asset references are registered during startup")
+    }
+
+    pub fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
+        self.sim.entity_asset_requirements()
+    }
+
+    pub fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
+        self.sim.dynamic_models()
+    }
+
+    pub fn speaker_sounds(&self) -> Vec<String> {
+        self.sim.speaker_sounds()
+    }
+
+    pub fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
+        self.sim.initial_speaker_events()
+    }
+
+    pub fn speaker_warnings(&self) -> &[qf_sim::sound::SpeakerWarning] {
+        self.sim.speaker_warnings()
+    }
+
+    pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
+        self.sim.mover_sound_specs()
+    }
+    pub fn health_armor(&mut self) -> (i32, i32) {
+        let Some((health, armor)) = self.sim.player_health_armor(LOCAL_SLOT) else {
+            return (0, 0);
+        };
+        (health.round() as i32, armor.round() as i32)
+    }
     pub fn is_walking(&mut self) -> bool {
         !self.sim.noclip(LOCAL_SLOT)
     }
@@ -98,6 +149,14 @@ impl LocalSim {
         }
     }
 
+    pub fn zoom_time(&mut self) -> i32 {
+        if self.is_walking() {
+            self.walk.state.stats.zoom_time
+        } else {
+            0
+        }
+    }
+
     pub fn inventory(&mut self) -> Option<&qf_sim::combat::Inventory> {
         self.sim.inventory(LOCAL_SLOT)
     }
@@ -133,6 +192,7 @@ impl LocalSim {
         command: WalkCommand,
         weapons: &mut WeaponInput,
     ) -> Result<FrameEvents, StepError> {
+        profiling::scope!("client::local_sim_advance");
         let accumulated = self
             .remainder
             .checked_add(elapsed)
@@ -144,6 +204,7 @@ impl LocalSim {
             ticks,
             ..FrameEvents::default()
         };
+        let mut teleported = false;
         // One-shot select/cycle stay pending until a frame actually runs a tick.
         let weapons = if ticks > 0 {
             weapons.take()
@@ -164,7 +225,6 @@ impl LocalSim {
             self.sim.push_weapon_input(LOCAL_SLOT, input);
             self.sim.tick(world, models)?;
             let mut fired = 0;
-            let mut teleported = false;
             for event in self.sim.drain_events() {
                 match event {
                     SimEvent::Pmove { slot, event } if slot == LOCAL_SLOT => {
@@ -177,15 +237,30 @@ impl LocalSim {
                         frame.triggers.push(trigger);
                     }
                     SimEvent::Weapon(event) => frame.weapons.push(event),
+                    SimEvent::Pickup { event, origin } => {
+                        frame.pickup_events.push(event);
+                        let (pickup, visible) = match event {
+                            qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => {
+                                (pickup, false)
+                            }
+                            qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
+                                (pickup, true)
+                            }
+                        };
+                        frame.visibility.push((pickup, visible));
+                        frame
+                            .pickup_sounds
+                            .push(qf_sim::sound::sound_for_pickup_event(
+                                &event,
+                                origin,
+                                LOCAL_SLOT as usize,
+                            ));
+                    }
+                    SimEvent::Sound(sound) => frame.sounds.push(sound),
                 }
             }
             if let Some(walk) = self.sim.map_mut().player(LOCAL_SLOT) {
                 self.walk = walk.clone();
-            }
-            if teleported {
-                let angles = self.walk.state.view_angles;
-                self.walk.view_angles = qf_math::Angles::from_array(angles.to_array()).to_view();
-                self.sim.add_player(LOCAL_SLOT, self.walk.clone());
             }
             if self.tick_log.is_some() && self.is_walking() {
                 let outcome = self.sim.map_mut().last_outcome(LOCAL_SLOT).cloned();
@@ -198,6 +273,12 @@ impl LocalSim {
                 }
             }
         }
+        if teleported {
+            let angles =
+                qf_math::Angles::from_array(self.walk.state.view_angles.to_array()).to_view();
+            self.walk.adopt_view_angles(angles);
+            self.sim.add_player(LOCAL_SLOT, self.walk.clone());
+        }
         self.remainder =
             Duration::from_nanos((accumulated.as_nanos() % TICK_DURATION.as_nanos()) as u64);
         Ok(frame)
@@ -207,6 +288,7 @@ impl LocalSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qf_content::bsp::entities::Entity;
     use qf_math::Vec3;
     use qf_sim::movement::pmove::PmTrace;
 
@@ -234,6 +316,27 @@ mod tests {
         }
     }
 
+    struct TeleporterModels;
+
+    impl BrushModels for TeleporterModels {
+        fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
+            match index {
+                0 => Some((Vec3::ZERO, Vec3::ZERO)),
+                1 => Some((Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0))),
+                _ => None,
+            }
+        }
+
+        fn box_touches_model(&self, index: usize, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
+            let Some((lo, hi)) = self.model_bounds(index) else {
+                return false;
+            };
+            (0..3).all(|axis| {
+                mins[axis] <= hi[axis] + origin[axis] && maxs[axis] >= lo[axis] + origin[axis]
+            })
+        }
+    }
+
     fn local() -> LocalSim {
         let player = NoclipPlayer {
             position: qf_math::Vec3::ZERO,
@@ -245,6 +348,7 @@ mod tests {
     #[test]
     fn starts_with_a_loadout_for_the_hud() {
         let mut sim = local();
+        assert_eq!(sim.health_armor(), (100, 0));
         let inventory = sim.inventory().expect("local inventory");
         assert_eq!(inventory.owned().count(), WeaponId::ALL.len());
         assert!(inventory.selected().is_some());
@@ -311,6 +415,34 @@ mod tests {
     }
 
     #[test]
+    fn zoom_input_updates_zoom_time() {
+        let mut sim = local();
+        let mut input = WeaponInput::default();
+        sim.advance(
+            &Void,
+            &NoModels,
+            TICK_DURATION,
+            WalkCommand {
+                zoom: true,
+                ..WalkCommand::default()
+            },
+            &mut input,
+        )
+        .unwrap();
+        assert_eq!(sim.zoom_time(), TICK_DURATION.as_millis() as i32);
+
+        sim.advance(
+            &Void,
+            &NoModels,
+            TICK_DURATION,
+            WalkCommand::default(),
+            &mut input,
+        )
+        .unwrap();
+        assert_eq!(sim.zoom_time(), 0);
+    }
+
+    #[test]
     fn same_inputs_give_the_same_state() {
         let run = || {
             let mut sim = local();
@@ -346,5 +478,63 @@ mod tests {
             .unwrap();
         assert_eq!(frame.ticks, 0);
         assert_eq!(input.take().select, Some(WeaponId::Riotgun));
+    }
+
+    #[test]
+    fn teleporter_turn_is_not_applied_twice_on_the_next_frame() {
+        fn entity(properties: &[(&str, &str)]) -> Entity {
+            Entity {
+                properties: properties
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            }
+        }
+
+        let entities = [
+            entity(&[
+                ("classname", "trigger_teleport"),
+                ("model", "*1"),
+                ("target", "dest"),
+            ]),
+            entity(&[
+                ("classname", "misc_teleporter_dest"),
+                ("targetname", "dest"),
+                ("origin", "1000 2000 3000"),
+                ("angle", "90"),
+            ]),
+        ];
+        let mut sim = LocalSim::new(
+            &NoclipPlayer {
+                position: Vec3::new(0.0, 0.0, 24.0),
+                view_angles: qf_math::ViewAngles::ZERO,
+            },
+            MapEntities::spawn(&entities, &TeleporterModels),
+        );
+        let mut input = WeaponInput::default();
+
+        sim.advance(
+            &Void,
+            &TeleporterModels,
+            TICK_DURATION * 3,
+            WalkCommand::default(),
+            &mut input,
+        )
+        .unwrap();
+        assert_eq!(sim.view().1[1], 90.0);
+        assert_eq!(sim.walk.state.delta_angles, [0, 0, 0]);
+
+        sim.advance(
+            &Void,
+            &TeleporterModels,
+            TICK_DURATION,
+            WalkCommand {
+                view_angles: qf_math::ViewAngles::new(0.0, 95.0, 0.0),
+                ..WalkCommand::default()
+            },
+            &mut input,
+        )
+        .unwrap();
+        assert_eq!(sim.view().1[1], 95.0);
     }
 }

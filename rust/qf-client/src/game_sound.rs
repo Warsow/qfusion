@@ -2,20 +2,24 @@
 //! device-independent sound events emitted by qf-sim.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use qf_audio::{AudioDevice, AudioSystem};
-use qf_content::bsp::Bsp;
-use qf_content::vfs::Vfs;
+use qf_content::assets::AssetManager;
+use qf_content::assets::paths::sounds;
+use qf_content::assets::{AssetKind, AssetReference};
+use qf_sim::combat::{Inventory, Projectile, WeaponEvent};
 use qf_sim::entities::{MoverPose, TriggerEvent};
 use qf_sim::movement::pmove::PredictedEvent;
 use qf_sim::sound::{
-    ATTN_NORM, MoverSounds, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT, SoundChannel, SoundEvent,
-    SoundName, SoundPosition, SpeakerSet, sound_for_pmove_event, sounds_for_trigger_event,
+    ATTN_NORM, MoverSounds, SOUND_ROCKET_EXPLOSION, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
+    SoundChannel, SoundEvent, SoundName, SoundPosition, WeaponSounds, sound_for_pmove_event,
+    sounds_for_trigger_event,
 };
 
-const EXPLOSION_SOUND: &str = "sounds/weapons/rocket_strong_explosion";
+const EXPLOSION_SOUND: &str = SOUND_ROCKET_EXPLOSION;
 
-const TEST_SOUND: &str = "sounds/menu/ok";
+const TEST_SOUND: &str = sounds::MENU_OK;
 
 /// Stock install locations of the Warsow base game, searched when no `--game-dir` is given.
 fn default_game_dirs() -> Vec<PathBuf> {
@@ -26,8 +30,8 @@ fn default_game_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn mount_content(game_dirs: &[PathBuf], map_pk3: Option<&Path>) -> Vfs {
-    let mut vfs = Vfs::new();
+pub fn mount_content(game_dirs: &[PathBuf], map_pk3: Option<&Path>) -> AssetManager {
+    let mut assets = AssetManager::new();
     let defaults;
     let dirs = if game_dirs.is_empty() {
         defaults = default_game_dirs();
@@ -36,51 +40,81 @@ pub fn mount_content(game_dirs: &[PathBuf], map_pk3: Option<&Path>) -> Vfs {
         game_dirs
     };
     for dir in dirs.iter().filter(|d| d.is_dir()) {
-        match vfs.mount_pk3_dir(dir) {
-            Ok(n) => println!("content: mounted {n} packs from {}", dir.display()),
-            Err(e) => eprintln!("content: cannot mount {}: {e}", dir.display()),
+        match assets.mount_pk3_dir(dir) {
+            Ok(packs) => tracing::info!(
+                packs,
+                directory = %dir.display(),
+                "content packs mounted"
+            ),
+            Err(error) => tracing::warn!(
+                directory = %dir.display(),
+                %error,
+                "cannot mount content directory"
+            ),
         }
     }
     if let Some(pk3) = map_pk3
-        && let Err(e) = vfs.mount_pk3(pk3)
+        && let Err(e) = assets.mount_pk3(pk3)
     {
-        eprintln!("content: cannot mount {}: {e}", pk3.display());
+        tracing::warn!(path = %pk3.display(), error = %e, "cannot mount map pack");
     }
-    vfs
+    assets
+}
+
+pub struct FrameAudio<'a> {
+    pub eye: [f32; 3],
+    pub yaw: f32,
+    pub local_player: usize,
+    pub inventory: Option<&'a Inventory>,
+    pub fire_held: bool,
+    pub movement: &'a [PredictedEvent],
+    pub triggers: &'a [TriggerEvent],
+    pub weapons: &'a [WeaponEvent],
+    pub projectiles: &'a [Projectile],
+    pub pickups: &'a [SoundEvent],
+    pub movers: &'a [MoverPose],
+    pub dt: f32,
 }
 
 pub struct GameSound {
     // Keeps the output stream alive; dropping it stops playback.
     _device: AudioDevice,
-    system: AudioSystem<Vfs>,
-    speakers: SpeakerSet,
+    system: AudioSystem<Arc<AssetManager>>,
     movers: MoverSounds,
+    weapons: WeaponSounds,
     last_eye: Option<[f32; 3]>,
 }
 
 impl GameSound {
-    /// Starts the device and loads the map's `target_speaker` entities.
-    pub fn new(vfs: Vfs, bsp: &Bsp) -> Result<Self, qf_audio::AudioError> {
+    /// Starts the device and loads audio derived from ECS sound components.
+    pub fn from_ecs(
+        assets: Arc<AssetManager>,
+        static_assets: Arc<[AssetReference]>,
+        speaker_sounds: &[String],
+        initial_speaker_events: &[SoundEvent],
+        speaker_warnings: &[qf_sim::sound::SpeakerWarning],
+        mover_specs: Vec<qf_sim::sound::MoverSound>,
+    ) -> Result<Self, qf_audio::AudioError> {
         let (device, handle) = AudioDevice::start_default()?;
-        let mut system = AudioSystem::new(handle, vfs);
+        let mut system = AudioSystem::new(handle, assets);
         // The stock packs ship no tele_out; reuse tele_in (reported once).
         system.add_fallback(SOUND_TELEPORT_OUT, SOUND_TELEPORT_IN);
-        system.preload_builtin();
+        system.preload(
+            static_assets
+                .iter()
+                .filter(|asset| asset.kind == AssetKind::Sound)
+                .map(|asset| asset.path.as_str()),
+        );
         system.preload([TEST_SOUND, EXPLOSION_SOUND]);
-        let speakers = SpeakerSet::from_entities(&bsp.parsed_entities);
-        for warning in &speakers.warnings {
-            eprintln!(
-                "target_speaker (entity {}): {}",
-                warning.entity, warning.message
+        system.preload(speaker_sounds.iter().map(String::as_str));
+        for warning in speaker_warnings {
+            tracing::warn!(
+                entity = warning.entity,
+                message = %warning.message,
+                "target_speaker warning"
             );
         }
-        system.preload(speakers.speakers.iter().map(|s| s.noise.as_str()));
-        for event in speakers.initial_events() {
-            system.handle_event(&event);
-        }
-        let bounds: Vec<_> = bsp.models.iter().map(|m| (m.mins, m.maxs)).collect();
-        let movers = MoverSounds::from_entities(&bsp.parsed_entities, &bounds);
-        for mover in movers.sounds() {
+        for mover in &mover_specs {
             system.preload(
                 [&mover.start, &mover.stop, &mover.moving]
                     .into_iter()
@@ -88,48 +122,74 @@ impl GameSound {
                     .map(String::as_str),
             );
         }
+        for event in initial_speaker_events {
+            system.handle_event(event);
+        }
         let mut sound = Self {
             _device: device,
             system,
-            speakers,
-            movers,
+            movers: MoverSounds::from_specs(mover_specs),
+            weapons: WeaponSounds::default(),
             last_eye: None,
         };
         sound.print_reports();
         Ok(sound)
     }
 
-    /// Call once per frame with the view origin and yaw (degrees) and the frame's trigger events.
-    pub fn update(
-        &mut self,
-        eye: [f32; 3],
-        yaw: f32,
-        movement: Vec<PredictedEvent>,
-        triggers: &[TriggerEvent],
-        movers: &[MoverPose],
-        dt: f32,
-    ) {
-        for event in self.movers.update(movers, dt) {
+    /// Call once per frame with the listener pose and the frame's movement, trigger, weapon,
+    /// projectile, pickup, and mover inputs.
+    pub fn update(&mut self, frame: FrameAudio<'_>) {
+        for event in self.movers.update(frame.movers, frame.dt) {
             self.system.handle_event(&event);
         }
-        let from = self.last_eye.replace(eye).unwrap_or(eye);
+        let from = self.last_eye.replace(frame.eye).unwrap_or(frame.eye);
         self.system
-            .set_listener(qf_math::Vec3::from_array(eye), yaw);
-        for event in movement {
+            .set_listener(qf_math::Vec3::from_array(frame.eye), frame.yaw);
+        for &event in frame.movement {
             self.system.handle_event(&sound_for_pmove_event(event));
         }
-        for trigger in triggers {
+        for trigger in frame.triggers {
             for event in sounds_for_trigger_event(
                 trigger,
                 qf_math::Vec3::from_array(from),
-                qf_math::Vec3::from_array(eye),
+                qf_math::Vec3::from_array(frame.eye),
             ) {
                 self.system.handle_event(&event);
             }
         }
+        for event in self.weapons.update(
+            frame.local_player,
+            frame.inventory,
+            frame.fire_held,
+            frame.weapons,
+            frame.projectiles,
+            frame.dt,
+        ) {
+            self.system.handle_event(&event);
+        }
+        for event in frame.pickups {
+            self.system.handle_event(event);
+        }
         self.print_reports();
+        let stats = self.system.stats();
+        tracing::debug!(
+            target: "qf_client::audio",
+            active_voices = stats.active_voices,
+            dropped_voices = stats.dropped_voices,
+            dropped_commands = stats.dropped_commands,
+            callback_count = stats.callback_count,
+            peak_callback_micros = stats.peak_callback_duration.as_micros(),
+            "audio runtime stats"
+        );
     }
 
+    /// Forwards ECS-emitted simulation sound events to the audio system.
+    pub fn handle_sim_sounds(&mut self, events: &[SoundEvent]) {
+        for event in events {
+            self.system.handle_event(event);
+        }
+        self.print_reports();
+    }
     /// Plays the strong rocket explosion at each origin (`EV_EXPLOSION2` in the legacy client).
     pub fn play_explosions(&mut self, origins: &[qf_math::Vec3]) {
         for &origin in origins {
@@ -156,20 +216,9 @@ impl GameSound {
         self.print_reports();
     }
 
-    /// Fires `target_speaker` entities with this targetname (for a future trigger system).
-    #[allow(dead_code)]
-    pub fn trigger(&mut self, targetname: &str, activator_origin: [f32; 3]) {
-        for event in self
-            .speakers
-            .trigger(targetname, qf_math::Vec3::from_array(activator_origin))
-        {
-            self.system.handle_event(&event);
-        }
-    }
-
     fn print_reports(&mut self) {
         for report in self.system.take_reports() {
-            eprintln!("content: {report}");
+            tracing::warn!(%report, "content diagnostic");
         }
     }
 }

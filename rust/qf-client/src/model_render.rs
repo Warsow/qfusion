@@ -5,69 +5,124 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use qf_content::bsp::entities::Entity;
+use qf_content::assets::{AssetKind, AssetReference};
 use qf_content::bsp::lightgrid::{GridLight, LightGrid};
-use qf_content::image::{Rgba8Image, load_mip_chain};
-use qf_content::md3::{self, Md3Surface};
-use qf_content::shader::{Blend, MapSource, Shader};
+use qf_content::image::Rgba8Image;
+use qf_content::md3::{Md3Surface, Md3Tag};
+use qf_content::shader::{AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, TcGen};
 
 use qf_math::{Mat4, Vec3, Vec4};
 
-use crate::item_models::model_for_classname;
+use crate::upload;
 use crate::world::{Content, DEPTH_FORMAT, blend_factor, upload_texture};
+#[cfg(test)]
+use qf_content::assets::entity_models::models_for_classname;
 
 const SPIN_DEG_PER_SEC: f32 = 90.0;
 const BOB_AMPLITUDE: f32 = 3.0;
 const BOB_HZ: f32 = 0.5;
 /// Items rest on the floor; sampling slightly above avoids the cell below the floor.
 const LIGHT_SAMPLE_HEIGHT: f32 = 16.0;
+/// Legacy `RF_MINLIGHT`: item models retain at least 0.1 ambient so dark/void cells stay visible.
+const MIN_ITEM_AMBIENT: f32 = 0.1;
+#[derive(Clone, Debug)]
+pub struct DynamicProp {
+    pub model: String,
+    pub attach_to_tag: Option<(String, &'static str)>,
+    pub origin: Vec3,
+    pub yaw_degrees: f32,
+    pub animated: bool,
+    pub light: GridLight,
+}
+
+impl DynamicProp {
+    fn as_prop(&self) -> Prop {
+        Prop {
+            model: self.model.clone(),
+            attach_to_tag: self.attach_to_tag.clone(),
+            entity: usize::MAX,
+            origin: self.origin,
+            yaw_degrees: self.yaw_degrees,
+            animated: self.animated,
+            visible: true,
+            light: self.light,
+        }
+    }
+}
 
 /// A prop to draw: an md3 at a position.
 #[derive(Clone, Debug)]
 pub struct Prop {
     pub model: String,
+    /// Optional `(parent_model, tag_name)` attachment in parent model space.
+    pub attach_to_tag: Option<(String, &'static str)>,
     /// Position of the entity in the map's entity lump (usize::MAX when not from a lump).
     pub entity: usize,
     pub origin: Vec3,
     pub yaw_degrees: f32,
     /// Items spin and bob; flags and indicators stand still.
     pub animated: bool,
+    pub visible: bool,
     /// Baked light at the prop, from the map's light grid.
     pub light: GridLight,
 }
 
+#[cfg(test)]
 impl Prop {
     pub fn for_classname(classname: &str, origin: [f32; 3], yaw_degrees: f32) -> Option<Self> {
-        let model = model_for_classname(classname)?;
-        let lower = classname.to_ascii_lowercase();
-        let animated = ['w', 'a', 'i'].iter().any(|&p| lower.starts_with(p));
+        let wm = models_for_classname(classname).into_iter().next()?;
         Some(Self {
-            model,
+            model: wm.model,
+            attach_to_tag: wm.attach_to_tag,
             entity: usize::MAX,
             origin: Vec3::from_array(origin),
             yaw_degrees,
-            animated,
+            animated: wm.animated,
+            visible: true,
             light: GridLight::default(),
         })
     }
 }
 
-/// Props for every entity of a map lump that has a world model.
-pub fn props_from_entities(lump: &[Entity], grid: &LightGrid) -> Vec<Prop> {
-    lump.iter()
-        .enumerate()
-        .filter_map(|(entity, e)| {
-            let origin = Vec3::parse(e.get("origin")?)?;
-            let yaw = e
-                .get("angle")
-                .and_then(|a| a.trim().parse::<f32>().ok())
-                .unwrap_or(0.0);
-            let mut prop = Prop::for_classname(e.get("classname")?, origin.to_array(), yaw)?;
-            prop.entity = entity;
-            prop.light = grid.sample(origin + Vec3::Z * LIGHT_SAMPLE_HEIGHT);
-            Some(prop)
-        })
-        .collect()
+fn with_minlight(mut light: GridLight) -> GridLight {
+    light.ambient = Vec3::new(
+        light.ambient.x.max(MIN_ITEM_AMBIENT),
+        light.ambient.y.max(MIN_ITEM_AMBIENT),
+        light.ambient.z.max(MIN_ITEM_AMBIENT),
+    );
+    light
+}
+
+/// Samples baked light for a prop at `origin`, applying the legacy `RF_MINLIGHT` floor.
+pub fn sample_prop_light(grid: &LightGrid, origin: Vec3) -> GridLight {
+    with_minlight(grid.sample(origin + Vec3::Z * LIGHT_SAMPLE_HEIGHT))
+}
+
+/// Props from map-entity asset requirements registered in the simulation ECS.
+pub fn props_from_asset_requirements(
+    requirements: &[qf_sim::entities::EntityAssetRequirements],
+    grid: &LightGrid,
+) -> Vec<Prop> {
+    let mut out = Vec::new();
+    for requirement in requirements {
+        let Some(origin) = requirement.origin else {
+            continue;
+        };
+        let light = sample_prop_light(grid, origin);
+        for model in &requirement.models {
+            out.push(Prop {
+                model: model.model.clone(),
+                attach_to_tag: model.attach_to_tag.clone(),
+                entity: requirement.lump_index,
+                origin,
+                yaw_degrees: requirement.angles.y,
+                animated: model.animated,
+                visible: requirement.visible,
+                light,
+            });
+        }
+    }
+    out
 }
 
 fn point4(v: Vec3) -> Vec4 {
@@ -80,6 +135,7 @@ struct ModelVertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -104,6 +160,7 @@ struct PipelineKey {
     blend: Option<Blend>,
     alpha_test: bool,
     depth_write: bool,
+    lit: bool,
 }
 
 struct Surface {
@@ -119,7 +176,21 @@ struct Model {
     surfaces: Vec<Surface>,
 }
 
+struct PlacedProp {
+    model: Option<usize>,
+    prop: Prop,
+    local: Mat4,
+}
+
 pub struct ModelRenderer {
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    texture_bgl: wgpu::BindGroupLayout,
+    instance_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    format: wgpu::TextureFormat,
+    textures: HashMap<String, wgpu::TextureView>,
+    model_ids: HashMap<String, Option<usize>>,
     pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
     view_buf: wgpu::Buffer,
     view_bg: wgpu::BindGroup,
@@ -127,34 +198,101 @@ pub struct ModelRenderer {
     instance_bg: wgpu::BindGroup,
     instance_stride: u64,
     models: Vec<Model>,
-    /// Per prop: index into `models`, if its model loaded.
-    props: Vec<(Option<usize>, Prop)>,
+    props: Vec<PlacedProp>,
+    dynamic_props: Vec<PlacedProp>,
     visible: Vec<bool>,
+    instance_capacity: usize,
+    instance_bytes: Vec<u8>,
+    animated_indices: Vec<usize>,
+    dynamic_dirty: bool,
+    last_view_mvp: Option<Mat4>,
 }
 
-fn strip_extension(name: &str) -> &str {
+pub(crate) fn strip_extension(name: &str) -> &str {
     match name.rfind('.') {
-        Some(dot) if !name[dot..].contains('/') => &name[..dot],
+        Some(dot) if !name[dot..].contains(['/', '\\']) => &name[..dot],
         _ => name,
     }
 }
 
-/// Diffuse image and blending of the first image stage of a surface shader.
-fn surface_look(shader: &Shader, fallback: &str) -> (String, Option<Blend>, bool) {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SurfaceLook {
+    pub(crate) image: String,
+    pub(crate) blend: Option<Blend>,
+    pub(crate) alpha_test: bool,
+    pub(crate) depth_write: bool,
+    pub(crate) lit: bool,
+    pub(crate) color: [f32; 4],
+}
+
+/// Image stages, blending, lighting mode, and constant colour of a surface shader.
+pub(crate) fn surface_looks(shader: &Shader, fallback: &str) -> Vec<SurfaceLook> {
+    let mut looks = Vec::new();
     for stage in &shader.stages {
         let image = match &stage.map {
             MapSource::Image(name) => name.clone(),
             MapSource::Anim { frames, .. } if !frames.is_empty() => frames[0].clone(),
             _ => continue,
         };
-        // Lightmap-modulate blends (`dst_color zero`) are plain opaque on a model.
-        let blend = stage.blend.filter(|b| {
-            !(b.src == qf_content::shader::BlendFactor::DstColor
-                && b.dst == qf_content::shader::BlendFactor::Zero)
+        let is_filter = stage.blend
+            == Some(Blend {
+                src: BlendFactor::DstColor,
+                dst: BlendFactor::Zero,
+            });
+        // Skip spherical celshade filter passes (`tcGen environment` is not evaluated on models).
+        if is_filter && stage.tc_gen == TcGen::Environment {
+            continue;
+        }
+        // Lightmap-modulate blends (`dst_color zero`) on the base pass are plain opaque on a model.
+        let blend = if looks.is_empty() && is_filter {
+            None
+        } else {
+            stage.blend
+        };
+        // Blended effect stages (`health/*/ball`, `*_fx`, `flag_holo`, `warshell_sphere`)
+        // without `material` or `rgbGen lightingDiffuse`/`entity` are self-illuminated.
+        let lit = blend.is_none()
+            || stage.material
+            || matches!(stage.rgb_gen, RgbGen::LightingDiffuse | RgbGen::Entity);
+        let mut color = [1.0f32; 4];
+        if let RgbGen::Const(rgb) = stage.rgb_gen {
+            color[..3].copy_from_slice(&rgb);
+        }
+        if let AlphaGen::Const(a) = stage.alpha_gen {
+            color[3] = a;
+        }
+        let depth_write = blend.is_none() || stage.depth_write;
+        looks.push(SurfaceLook {
+            image,
+            blend,
+            alpha_test: stage.alpha_func.is_some(),
+            depth_write,
+            lit,
+            color,
         });
-        return (image, blend, stage.alpha_func.is_some());
     }
-    (fallback.to_string(), None, false)
+    if looks.is_empty() {
+        looks.push(SurfaceLook {
+            image: fallback.to_string(),
+            blend: None,
+            alpha_test: false,
+            depth_write: true,
+            lit: true,
+            color: [1.0; 4],
+        });
+    }
+    looks
+}
+
+pub(crate) fn tag_matrix(tag: &Md3Tag) -> Mat4 {
+    let [x, y, z] = tag.axis.rows;
+    let t = tag.origin;
+    Mat4::from_cols([
+        [x.x, x.y, x.z, 0.0],
+        [y.x, y.y, y.z, 0.0],
+        [z.x, z.y, z.z, 0.0],
+        [t.x, t.y, t.z, 1.0],
+    ])
 }
 
 impl ModelRenderer {
@@ -165,6 +303,7 @@ impl ModelRenderer {
         content: &Content,
         props: Vec<Prop>,
     ) -> Self {
+        profiling::scope!("render::models_new");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("md3 props"),
             source: wgpu::ShaderSource::Wgsl(include_str!("model.wgsl").into()),
@@ -221,7 +360,6 @@ impl ModelRenderer {
             anisotropy_clamp: 8,
             ..Default::default()
         });
-
         let view_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("md3 view"),
             size: std::mem::size_of::<ViewUniform>() as u64,
@@ -238,9 +376,10 @@ impl ModelRenderer {
         });
         let instance_stride = u64::from(device.limits().min_uniform_buffer_offset_alignment)
             .max(std::mem::size_of::<InstanceUniform>() as u64);
+        let instance_capacity = props.len().max(1);
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("md3 instances"),
-            size: instance_stride * props.len().max(1) as u64,
+            size: instance_stride * instance_capacity as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -257,124 +396,355 @@ impl ModelRenderer {
             }],
         });
 
-        let mut pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)> = Vec::new();
-        let mut textures: HashMap<String, wgpu::TextureView> = HashMap::new();
-        let mut model_ids: HashMap<String, Option<usize>> = HashMap::new();
-        let mut models: Vec<Model> = Vec::new();
-        let mut placed = Vec::with_capacity(props.len());
-
-        for prop in props {
-            let key = prop.model.to_ascii_lowercase();
-            let id = *model_ids.entry(key).or_insert_with(|| {
-                let data = match content.vfs.read(&prop.model) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        eprintln!("model: '{}' unreadable ({e:?})", prop.model);
-                        return None;
-                    }
-                };
-                let parsed = match md3::parse(&data) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        eprintln!("model: '{}': {e}", prop.model);
-                        return None;
-                    }
-                };
-                let mut surfaces = Vec::new();
-                for s in &parsed.surfaces {
-                    surfaces.push(build_surface(
-                        device,
-                        queue,
-                        format,
-                        &module,
-                        &layout,
-                        &texture_bgl,
-                        &sampler,
-                        content,
-                        &mut textures,
-                        &mut pipelines,
-                        s,
-                    ));
-                }
-                models.push(Model { surfaces });
-                Some(models.len() - 1)
-            });
-            placed.push((id, prop));
-        }
-
-        let visible = vec![true; placed.len()];
-        Self {
-            pipelines,
+        let mut renderer = Self {
+            module,
+            layout,
+            texture_bgl,
+            instance_bgl,
+            sampler,
+            format,
+            textures: HashMap::new(),
+            model_ids: HashMap::new(),
+            pipelines: Vec::new(),
             view_buf,
             view_bg,
             instance_buf,
             instance_bg,
             instance_stride,
-            models,
-            props: placed,
-            visible,
+            models: Vec::new(),
+            props: Vec::with_capacity(props.len()),
+            dynamic_props: Vec::new(),
+            visible: props.iter().map(|prop| prop.visible).collect(),
+            instance_capacity,
+            instance_bytes: vec![0; instance_capacity * instance_stride as usize],
+            animated_indices: Vec::new(),
+            dynamic_dirty: false,
+            last_view_mvp: None,
+        };
+        for prop in props {
+            let placed = renderer.place_prop(device, queue, content, prop);
+            if placed.prop.animated {
+                renderer.animated_indices.push(renderer.props.len());
+            }
+            renderer.props.push(placed);
+        }
+        for (index, placed) in renderer.props.iter().enumerate() {
+            write_instance_uniform(
+                &mut renderer.instance_bytes,
+                renderer.instance_stride as usize,
+                index,
+                placed,
+                0.0,
+            );
+        }
+        queue.write_buffer(&renderer.instance_buf, 0, &renderer.instance_bytes);
+        renderer
+    }
+
+    pub fn preload_models(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        content: &Content,
+        assets: &[AssetReference],
+    ) {
+        for asset in assets {
+            if asset.kind == AssetKind::Model {
+                self.ensure_model(device, queue, content, &asset.path);
+            }
         }
     }
 
-    /// Hides or shows the prop of a map entity (e.g. a taken pickup).
+    fn ensure_model(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        content: &Content,
+        path: &str,
+    ) -> Option<usize> {
+        let key = path.to_ascii_lowercase();
+        if let Some(&cached) = self.model_ids.get(&key) {
+            return cached;
+        }
+        let built = match content.model(path) {
+            Ok(parsed) => {
+                let mut surfaces = Vec::new();
+                for surface in &parsed.surfaces {
+                    build_surfaces(
+                        device,
+                        queue,
+                        self.format,
+                        &self.module,
+                        &self.layout,
+                        &self.texture_bgl,
+                        &self.sampler,
+                        content,
+                        &mut self.textures,
+                        &mut self.pipelines,
+                        surface,
+                        &mut surfaces,
+                    );
+                }
+                self.models.push(Model { surfaces });
+                Some(self.models.len() - 1)
+            }
+            Err(error) => {
+                eprintln!("model: '{path}' unreadable ({error})");
+                None
+            }
+        };
+        self.model_ids.insert(key, built);
+        built
+    }
+
+    fn place_prop(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        content: &Content,
+        prop: Prop,
+    ) -> PlacedProp {
+        let model = self.ensure_model(device, queue, content, &prop.model);
+        let local = prop
+            .attach_to_tag
+            .as_ref()
+            .and_then(|(parent, tag_name)| {
+                content
+                    .model(parent)
+                    .ok()
+                    .and_then(|model| model.tag(0, tag_name).map(tag_matrix))
+            })
+            .unwrap_or(Mat4::IDENTITY);
+        PlacedProp { model, prop, local }
+    }
+
+    pub fn set_dynamic_props(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        content: &Content,
+        dynamic: &[DynamicProp],
+    ) {
+        let placed = dynamic
+            .iter()
+            .map(|dynamic| self.place_prop(device, queue, content, dynamic.as_prop()))
+            .collect();
+        self.replace_dynamic_props(device, queue, placed);
+    }
+
+    fn replace_dynamic_props(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        placed: Vec<PlacedProp>,
+    ) {
+        let required = self.props.len() + placed.len();
+        self.ensure_instance_capacity(device, queue, required);
+        self.dynamic_props = placed;
+        self.dynamic_dirty = true;
+    }
+
+    fn ensure_instance_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        required: usize,
+    ) {
+        if required <= self.instance_capacity {
+            return;
+        }
+        let capacity = required.max(1).next_power_of_two();
+        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("md3 instances"),
+            size: self.instance_stride * capacity as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instance_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("md3 instance"),
+            layout: &self.instance_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &instance_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<InstanceUniform>() as u64),
+                }),
+            }],
+        });
+        self.instance_bytes
+            .resize(capacity * self.instance_stride as usize, 0);
+        queue.write_buffer(&instance_buf, 0, &self.instance_bytes);
+        self.instance_buf = instance_buf;
+        self.instance_bg = instance_bg;
+        self.instance_capacity = capacity;
+    }
+
     pub fn set_entity_visible(&mut self, entity: usize, visible: bool) {
-        for (i, (_, prop)) in self.props.iter().enumerate() {
-            if prop.entity == entity {
-                self.visible[i] = visible;
-            }
+        update_entity_visibility(&self.props, &mut self.visible, &[(entity, visible)]);
+    }
+
+    pub fn set_entities_visible(&mut self, changes: &[(usize, bool)]) {
+        for &(entity, visible) in changes {
+            self.set_entity_visible(entity, visible);
         }
     }
 
-    pub fn prepare(&self, queue: &wgpu::Queue, mvp: Mat4, eye: [f32; 3], time: f32) {
-        queue.write_buffer(
-            &self.view_buf,
-            0,
-            bytemuck::bytes_of(&ViewUniform {
-                mvp,
-                eye: [eye[0], eye[1], eye[2], time],
-            }),
-        );
+    pub fn prepare(
+        &mut self,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        mvp: Mat4,
+        eye: [f32; 3],
+        time: f32,
+    ) {
+        profiling::scope!("render::models_prepare");
+        if self.last_view_mvp != Some(mvp) {
+            upload::write_buffer(
+                belt,
+                encoder,
+                &self.view_buf,
+                0,
+                bytemuck::bytes_of(&ViewUniform {
+                    mvp,
+                    eye: [eye[0], eye[1], eye[2], 0.0],
+                }),
+            );
+            self.last_view_mvp = Some(mvp);
+        }
+
         let stride = self.instance_stride as usize;
-        let mut bytes = vec![0u8; self.props.len() * stride];
-        for (i, (_, prop)) in self.props.iter().enumerate() {
-            let u = InstanceUniform {
-                model: prop_matrix(prop, time),
-                tint: [1.0; 4],
-                light_dir: point4(prop.light.direction),
-                ambient: point4(prop.light.ambient),
-                diffuse: point4(prop.light.diffuse),
-            };
-            let at = i * stride;
-            bytes[at..at + std::mem::size_of::<InstanceUniform>()]
-                .copy_from_slice(bytemuck::bytes_of(&u));
+        let mut first = None;
+        let mut last = None;
+        for &index in &self.animated_indices {
+            write_instance_uniform(
+                &mut self.instance_bytes,
+                stride,
+                index,
+                &self.props[index],
+                time,
+            );
+            include_upload_range(&mut first, &mut last, index);
         }
-        if !bytes.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, &bytes);
+        let update_dynamic =
+            self.dynamic_dirty || self.dynamic_props.iter().any(|placed| placed.prop.animated);
+        if update_dynamic {
+            let static_count = self.props.len();
+            for (dynamic_index, placed) in self.dynamic_props.iter().enumerate() {
+                let index = static_count + dynamic_index;
+                write_instance_uniform(&mut self.instance_bytes, stride, index, placed, time);
+                include_upload_range(&mut first, &mut last, index);
+            }
+        }
+        if let (Some(first), Some(last)) = (first, last) {
+            let start = first * stride;
+            let end = last * stride + std::mem::size_of::<InstanceUniform>();
+            upload::write_buffer(
+                belt,
+                encoder,
+                &self.instance_buf,
+                start as u64,
+                &self.instance_bytes[start..end],
+            );
+        }
+        self.dynamic_dirty = false;
+    }
+
+    pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        profiling::scope!("render::models_draw_opaque");
+        self.draw_layer(pass, false);
+    }
+
+    pub fn draw_blended(&self, pass: &mut wgpu::RenderPass<'_>) {
+        profiling::scope!("render::models_draw_blended");
+        self.draw_layer(pass, true);
+    }
+
+    fn draw_layer(&self, pass: &mut wgpu::RenderPass<'_>, blended: bool) {
+        pass.set_bind_group(0, &self.view_bg, &[]);
+        let mut last_pipeline = None;
+        for (index, placed) in self.props.iter().enumerate() {
+            if self.visible[index] {
+                self.draw_prop(pass, index, placed, blended, &mut last_pipeline);
+            }
+        }
+        let static_count = self.props.len();
+        for (dynamic_index, placed) in self.dynamic_props.iter().enumerate() {
+            self.draw_prop(
+                pass,
+                static_count + dynamic_index,
+                placed,
+                blended,
+                &mut last_pipeline,
+            );
         }
     }
 
-    /// Opaque surfaces first, then blended ones.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_bind_group(0, &self.view_bg, &[]);
-        for blended in [false, true] {
-            for (i, (model, _)) in self.props.iter().enumerate() {
-                let Some(model) = model.map(|m| &self.models[m]) else {
-                    continue;
-                };
-                if !self.visible[i] {
-                    continue;
-                }
-                let offset = (i as u64 * self.instance_stride) as u32;
-                pass.set_bind_group(1, &self.instance_bg, &[offset]);
-                for s in model.surfaces.iter().filter(|s| s.blended == blended) {
-                    pass.set_pipeline(&self.pipelines[s.pipeline].1);
-                    pass.set_bind_group(2, &s.texture_bg, &[]);
-                    pass.set_vertex_buffer(0, s.vertex_buf.slice(..));
-                    pass.set_index_buffer(s.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..s.index_count, 0, 0..1);
-                }
+    fn draw_prop(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        index: usize,
+        placed: &PlacedProp,
+        blended: bool,
+        last_pipeline: &mut Option<usize>,
+    ) {
+        let Some(model) = placed.model.map(|model| &self.models[model]) else {
+            return;
+        };
+        let offset = (index as u64 * self.instance_stride) as u32;
+        pass.set_bind_group(1, &self.instance_bg, &[offset]);
+        for surface in model
+            .surfaces
+            .iter()
+            .filter(|surface| surface.blended == blended)
+        {
+            if *last_pipeline != Some(surface.pipeline) {
+                pass.set_pipeline(&self.pipelines[surface.pipeline].1);
+                *last_pipeline = Some(surface.pipeline);
+            }
+            pass.set_bind_group(2, &surface.texture_bg, &[]);
+            pass.set_vertex_buffer(0, surface.vertex_buf.slice(..));
+            pass.set_index_buffer(surface.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..surface.index_count, 0, 0..1);
+        }
+    }
+}
+
+fn update_entity_visibility(props: &[PlacedProp], visible: &mut [bool], changes: &[(usize, bool)]) {
+    for (entity, show) in changes {
+        for (index, placed) in props.iter().enumerate() {
+            if placed.prop.entity == *entity {
+                visible[index] = *show;
             }
         }
+    }
+}
+
+fn include_upload_range(first: &mut Option<usize>, last: &mut Option<usize>, index: usize) {
+    *first = Some(first.map_or(index, |first| first.min(index)));
+    *last = Some(last.map_or(index, |last| last.max(index)));
+}
+
+fn write_instance_uniform(
+    bytes: &mut [u8],
+    stride: usize,
+    index: usize,
+    placed: &PlacedProp,
+    time: f32,
+) {
+    let uniform = prop_instance_uniform(placed, time);
+    let start = index * stride;
+    bytes[start..start + std::mem::size_of::<InstanceUniform>()]
+        .copy_from_slice(bytemuck::bytes_of(&uniform));
+}
+fn prop_instance_uniform(placed: &PlacedProp, time: f32) -> InstanceUniform {
+    let prop = &placed.prop;
+    InstanceUniform {
+        model: prop_matrix(prop, time) * placed.local,
+        tint: [1.0; 4],
+        light_dir: point4(prop.light.direction),
+        ambient: point4(prop.light.ambient),
+        diffuse: point4(prop.light.diffuse),
     }
 }
 
@@ -391,7 +761,7 @@ fn prop_matrix(prop: &Prop, time: f32) -> Mat4 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_surface(
+fn build_surfaces(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     format: wgpu::TextureFormat,
@@ -403,77 +773,88 @@ fn build_surface(
     textures: &mut HashMap<String, wgpu::TextureView>,
     pipelines: &mut Vec<(PipelineKey, wgpu::RenderPipeline)>,
     surface: &Md3Surface,
-) -> Surface {
-    let shader_name = surface.shaders.first().map_or("", |s| strip_extension(s));
-    let (image, blend, alpha_test) =
-        surface_look(&content.shaders.resolve(shader_name), shader_name);
-    let view = textures
-        .entry(image.to_ascii_lowercase())
-        .or_insert_with(|| {
-            let mips = load_mip_chain(&content.vfs, &image).unwrap_or_else(|e| {
-                eprintln!("texture: '{image}' missing or unreadable ({e:?}); using checker");
-                Rgba8Image::checker(64, 8).mip_chain()
-            });
-            upload_texture(device, queue, &image, &mips)
-        })
-        .clone();
-    let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("md3 texture"),
-        layout: texture_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    });
-
-    let verts: Vec<ModelVertex> = surface
-        .frame_positions(0)
-        .iter()
-        .zip(surface.frame_normals(0))
-        .zip(&surface.uvs)
-        .map(|((&position, &normal), &uv)| ModelVertex {
-            position: position.to_array(),
-            normal: normal.to_array(),
-            uv,
-        })
-        .collect();
+    out: &mut Vec<Surface>,
+) {
+    let raw_shader = surface
+        .shaders
+        .first()
+        .map_or("", String::as_str)
+        .trim_start_matches(['/', '\\']);
+    let shader_name = strip_extension(raw_shader);
+    let looks = surface_looks(&content.resolve_shader(shader_name), shader_name);
     let indices: Vec<u32> = surface.triangles.iter().flatten().copied().collect();
-    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("md3 vertices"),
-        contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
     let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("md3 indices"),
         contents: bytemuck::cast_slice(&indices),
         usage: wgpu::BufferUsages::INDEX,
     });
 
-    let key = PipelineKey {
-        blend,
-        alpha_test,
-        depth_write: blend.is_none(),
-    };
-    let pipeline = match pipelines.iter().position(|(k, _)| *k == key) {
-        Some(i) => i,
-        None => {
-            pipelines.push((key, make_pipeline(device, format, module, layout, key)));
-            pipelines.len() - 1
-        }
-    };
-    Surface {
-        vertex_buf,
-        index_buf,
-        index_count: indices.len() as u32,
-        texture_bg,
-        pipeline,
-        blended: blend.is_some(),
+    for look in looks {
+        let view = textures
+            .entry(look.image.replace('\\', "/").to_ascii_lowercase())
+            .or_insert_with(|| {
+                let mips = content.mip_chain(&look.image).unwrap_or_else(|e| {
+                    eprintln!(
+                        "texture: '{}' missing or unreadable ({e:?}); using checker",
+                        look.image
+                    );
+                    std::sync::Arc::<[Rgba8Image]>::from(Rgba8Image::checker(64, 8).mip_chain())
+                });
+                upload_texture(device, queue, &look.image, &mips)
+            })
+            .clone();
+        let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("md3 texture"),
+            layout: texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        let verts: Vec<ModelVertex> = surface
+            .frame_positions(0)
+            .iter()
+            .zip(surface.frame_normals(0))
+            .zip(&surface.uvs)
+            .map(|((&position, &normal), &uv)| ModelVertex {
+                position: position.to_array(),
+                normal: normal.to_array(),
+                uv,
+                color: look.color,
+            })
+            .collect();
+        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("md3 vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let key = PipelineKey {
+            blend: look.blend,
+            alpha_test: look.alpha_test,
+            depth_write: look.depth_write,
+            lit: look.lit,
+        };
+        let pipeline = match pipelines.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                pipelines.push((key, make_pipeline(device, format, module, layout, key)));
+                pipelines.len() - 1
+            }
+        };
+        out.push(Surface {
+            vertex_buf,
+            index_buf: index_buf.clone(),
+            index_count: indices.len() as u32,
+            texture_bg,
+            pipeline,
+            blended: look.blend.is_some(),
+        });
     }
 }
 
@@ -489,12 +870,13 @@ fn make_pipeline(
         dst_factor: blend_factor(b.dst),
         operation: wgpu::BlendOperation::Add,
     };
-    let entry = if key.blend.is_some() {
-        "fs_blend"
-    } else if key.alpha_test {
-        "fs_test"
-    } else {
-        "fs_opaque"
+    let entry = match (key.blend.is_some(), key.alpha_test, key.lit) {
+        (true, _, true) => "fs_blend",
+        (true, _, false) => "fs_blend_unlit",
+        (false, true, true) => "fs_test",
+        (false, true, false) => "fs_test_unlit",
+        (false, false, true) => "fs_opaque",
+        (false, false, false) => "fs_opaque_unlit",
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("md3 props"),
@@ -506,7 +888,12 @@ fn make_pipeline(
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<ModelVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                    2 => Float32x2,
+                    3 => Float32x4
+                ],
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -515,11 +902,17 @@ fn make_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: key.blend.map(|b| wgpu::BlendState { color: component(b), alpha: component(b) }),
+                blend: key.blend.map(|b| wgpu::BlendState {
+                    color: component(b),
+                    alpha: component(b),
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(key.depth_write),
@@ -536,6 +929,8 @@ fn make_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qf_content::shader::ShaderLib;
+    use qf_math::Mat3;
 
     #[test]
     fn static_props_do_not_move() {
@@ -548,8 +943,154 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_prop_matrix_and_attachment_placement() {
+        let dynamic = DynamicProp {
+            model: "models/dynamic.md3".into(),
+            attach_to_tag: Some(("models/parent.md3".into(), "tag_item")),
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            yaw_degrees: 90.0,
+            animated: false,
+            light: GridLight::default(),
+        };
+        let prop = dynamic.as_prop();
+        let local = Mat4::from_translation(Vec3::new(2.0, 3.0, 4.0));
+        let placed = PlacedProp {
+            model: None,
+            prop,
+            local,
+        };
+
+        assert_eq!(placed.prop.entity, usize::MAX);
+        assert_eq!(placed.prop.attach_to_tag, dynamic.attach_to_tag);
+        assert_eq!(placed.prop.origin, dynamic.origin);
+        assert_eq!(
+            prop_instance_uniform(&placed, 5.0).model,
+            prop_matrix(&placed.prop, 0.0) * local
+        );
+    }
+
+    #[test]
+    fn entity_visibility_changes_update_all_matching_props() {
+        let prop = |entity| PlacedProp {
+            model: None,
+            prop: Prop {
+                model: "models/test.md3".into(),
+                attach_to_tag: None,
+                entity,
+                origin: Vec3::ZERO,
+                yaw_degrees: 0.0,
+                animated: false,
+                visible: true,
+                light: GridLight::default(),
+            },
+            local: Mat4::IDENTITY,
+        };
+        let props = [prop(2), prop(7), prop(2)];
+        let mut visible = vec![true; props.len()];
+
+        update_entity_visibility(&props, &mut visible, &[(2, false), (7, false)]);
+        assert_eq!(visible, vec![false, false, false]);
+        update_entity_visibility(&props, &mut visible, &[(2, true)]);
+        assert_eq!(visible, vec![true, false, true]);
+    }
+
+    #[test]
     fn extension_stripping() {
         assert_eq!(strip_extension("models/a/b.tga"), "models/a/b");
         assert_eq!(strip_extension("models/a.b/c"), "models/a.b/c");
+        assert_eq!(strip_extension("models\\a.b\\c"), "models\\a.b\\c");
+    }
+
+    #[test]
+    fn surface_look_distinguishes_lit_items_from_self_lit_glows() {
+        let mut lib = ShaderLib::new();
+        lib.parse_script(
+            r#"
+            models/items/health/mega/ball
+            {
+                {
+                    map models/items/health/mega/ball3
+                    blendfunc GL_ONE GL_ONE
+                }
+            }
+            models/weapons/rlauncher/rlauncher
+            {
+                {
+                    material models/weapons/rlauncher/rlauncher.tga
+                    rgbgen entity
+                }
+            }
+            models/objects/flag/flag_holo
+            {
+                {
+                    map models/objects/flag/flag_holo.tga
+                    blendFunc blend
+                    alphaGen const 0.6
+                    depthWrite
+                }
+            }
+            "#,
+            "test",
+        );
+
+        let health = surface_looks(
+            &lib.resolve("models/items/health/mega/ball"),
+            "models/items/health/mega/ball",
+        );
+        assert_eq!(health.len(), 1);
+        assert!(!health[0].lit);
+        assert!(health[0].blend.is_some());
+        assert!(!health[0].depth_write);
+
+        let weapon = surface_looks(
+            &lib.resolve("models/weapons/rlauncher/rlauncher"),
+            "models/weapons/rlauncher/rlauncher",
+        );
+        assert_eq!(weapon.len(), 1);
+        assert!(weapon[0].lit);
+        assert!(weapon[0].blend.is_none());
+
+        let holo = surface_looks(
+            &lib.resolve("models/objects/flag/flag_holo"),
+            "models/objects/flag/flag_holo",
+        );
+        assert_eq!(holo.len(), 1);
+        assert!(!holo[0].lit);
+        assert!((holo[0].color[3] - 0.6).abs() < 1e-5);
+        assert!(holo[0].depth_write);
+    }
+
+    #[test]
+    fn props_apply_minlight_and_expand_multipart_entities() {
+        let requirements = [qf_sim::entities::EntityAssetRequirements {
+            lump_index: 0,
+            origin: Some(Vec3::new(10.0, 20.0, 30.0)),
+            angles: Vec3::new(0.0, 45.0, 0.0),
+            models: models_for_classname("item_quad"),
+            visible: false,
+        }];
+        let dark_grid = LightGrid::parse(&[0u8; 8], [0.0; 3], [64.0; 3], None);
+        let props = props_from_asset_requirements(&requirements, &dark_grid);
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].entity, 0);
+        assert_eq!(props[1].entity, 0);
+        assert_eq!(props[0].yaw_degrees, 45.0);
+        assert!(props.iter().all(|prop| !prop.visible));
+        assert!(props[0].light.ambient.x >= MIN_ITEM_AMBIENT);
+    }
+
+    #[test]
+    fn tag_transform_rotates_flag_pole_upright() {
+        let tag = Md3Tag {
+            name: "tag_flag1".into(),
+            origin: Vec3::new(0.0, 0.0, 24.0),
+            axis: Mat3::from_rows(
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ),
+        };
+        let p = tag_matrix(&tag).transform_point(Vec3::new(40.0, 0.0, 0.0));
+        assert!((p.x).abs() < 1e-5 && (p.y).abs() < 1e-5 && (p.z - 64.0).abs() < 1e-5);
     }
 }

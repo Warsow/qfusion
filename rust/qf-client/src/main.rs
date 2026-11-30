@@ -3,13 +3,21 @@
 
 mod bomb;
 mod crosshair;
+mod font;
 mod fx;
+mod fx_render;
 mod game_sound;
+#[cfg(feature = "profile")]
+mod gpu_profile;
 mod headless;
 mod hud;
 mod hud_editor;
 mod hud_layout;
-mod item_models;
+mod hud_material;
+mod hud_model_pass;
+#[allow(unused_imports)]
+mod hud_runtime;
+mod hud_world_overlays;
 mod keybinds;
 mod loadout;
 mod local_sim;
@@ -17,6 +25,8 @@ mod menu;
 mod model_render;
 mod pickup_view;
 mod render;
+mod telemetry;
+mod upload;
 mod weapon_hud;
 mod weapon_input;
 mod world;
@@ -27,12 +37,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hud::HudElement;
-use qf_content::bsp::{Bsp, WorldMesh, read_pk3_entry};
-use qf_content::shader::ShaderLib;
+use qf_content::assets::AssetManager;
+use qf_content::assets::paths;
+use qf_content::bsp::{Bsp, WorldMesh, read_pk3_bsp};
 use qf_sim::combat::Team;
 use qf_sim::entities::{MapEntities, TriggerEvent};
 use qf_sim::movement::bsp_world::BspWorld;
 use qf_sim::movement::player::NoclipPlayer;
+use qf_sim::movement::pmove::ZOOM_TIME;
 use qf_sim::movement::walk::WalkCommand;
 use qf_sim::recording::{MapIdentity, Recorder};
 use winit::application::ApplicationHandler;
@@ -43,7 +55,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/wbomb1.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta] [--freeplay] [--fullscreen] [--fov 110] [--record FILE] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH]]\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH]]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
 
 /// Legacy defaults (`source/client/cgame/cg_input.cpp`): view delta is
 /// counts * sensitivity * m_yaw/m_pitch with m_yaw = m_pitch = 0.022; acceleration
@@ -54,18 +66,248 @@ const MIN_SENSITIVITY: f32 = 0.5;
 const DEFAULT_SENSITIVITY: f32 = 3.0;
 const MAX_PITCH: f32 = 89.0;
 
+enum ClientSim {
+    Bomb(Box<bomb::BombSession>),
+    Freeplay(Box<local_sim::LocalSim>),
+}
+
+impl ClientSim {
+    fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
+        match self {
+            Self::Bomb(bomb) => bomb.set_asset_manager(assets),
+            Self::Freeplay(sim) => sim.set_asset_manager(assets),
+        }
+    }
+
+    fn asset_manager(&self) -> Arc<AssetManager> {
+        match self {
+            Self::Bomb(bomb) => bomb
+                .asset_manager()
+                .expect("client asset manager is registered during startup"),
+            Self::Freeplay(sim) => sim.asset_manager(),
+        }
+    }
+
+    fn static_asset_references(&self) -> Arc<[qf_content::assets::AssetReference]> {
+        match self {
+            Self::Bomb(bomb) => bomb
+                .static_asset_references()
+                .expect("static asset references are registered during startup"),
+            Self::Freeplay(sim) => sim.static_asset_references(),
+        }
+    }
+
+    fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
+        match self {
+            Self::Bomb(bomb) => bomb.entity_asset_requirements(),
+            Self::Freeplay(sim) => sim.entity_asset_requirements(),
+        }
+    }
+
+    fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
+        match self {
+            Self::Bomb(bomb) => bomb.dynamic_models(),
+            Self::Freeplay(sim) => sim.dynamic_models(),
+        }
+    }
+
+    fn speaker_sounds(&self) -> Vec<String> {
+        match self {
+            Self::Bomb(bomb) => bomb.speaker_sounds(),
+            Self::Freeplay(sim) => sim.speaker_sounds(),
+        }
+    }
+
+    fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
+        match self {
+            Self::Bomb(bomb) => bomb.initial_speaker_events(),
+            Self::Freeplay(sim) => sim.initial_speaker_events(),
+        }
+    }
+
+    fn speaker_warnings(&self) -> Vec<qf_sim::sound::SpeakerWarning> {
+        match self {
+            Self::Bomb(bomb) => bomb.speaker_warnings(),
+            Self::Freeplay(sim) => sim.speaker_warnings().to_vec(),
+        }
+    }
+
+    fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
+        match self {
+            Self::Bomb(bomb) => bomb.mover_sound_specs(),
+            Self::Freeplay(sim) => sim.mover_sound_specs(),
+        }
+    }
+
+    fn bomb(&self) -> Option<&bomb::BombSession> {
+        match self {
+            Self::Bomb(bomb) => Some(bomb),
+            Self::Freeplay(_) => None,
+        }
+    }
+
+    fn bomb_mut(&mut self) -> Option<&mut bomb::BombSession> {
+        match self {
+            Self::Bomb(bomb) => Some(bomb),
+            Self::Freeplay(_) => None,
+        }
+    }
+
+    fn walk(&mut self) -> Option<&qf_sim::movement::walk::WalkPlayer> {
+        match self {
+            Self::Bomb(bomb) => bomb.walk(),
+            Self::Freeplay(sim) => sim.walk(),
+        }
+    }
+
+    fn is_walking(&mut self) -> bool {
+        match self {
+            Self::Bomb(bomb) => bomb.is_walking(),
+            Self::Freeplay(sim) => sim.is_walking(),
+        }
+    }
+
+    fn view(&mut self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            Self::Bomb(bomb) => bomb.view(),
+            Self::Freeplay(sim) => sim.view(),
+        }
+    }
+
+    fn velocity(&mut self) -> qf_math::Vec3 {
+        match self {
+            Self::Bomb(bomb) => bomb.velocity(),
+            Self::Freeplay(sim) => sim.velocity(),
+        }
+    }
+
+    fn zoom_time(&mut self) -> i32 {
+        match self {
+            Self::Bomb(bomb) => bomb.zoom_time(),
+            Self::Freeplay(sim) => sim.zoom_time(),
+        }
+    }
+
+    fn health_armor(&mut self) -> (i32, i32) {
+        match self {
+            Self::Bomb(bomb) => (bomb.hud.health as i32, bomb.hud.armor as i32),
+            Self::Freeplay(sim) => sim.health_armor(),
+        }
+    }
+    fn inventory(&mut self) -> Option<qf_sim::combat::Inventory> {
+        match self {
+            Self::Bomb(bomb) => bomb.inventory(),
+            Self::Freeplay(sim) => sim.inventory().cloned(),
+        }
+    }
+
+    fn projectiles(&mut self) -> Vec<qf_sim::combat::Projectile> {
+        match self {
+            Self::Bomb(bomb) => bomb.projectiles(),
+            Self::Freeplay(sim) => sim.projectiles(),
+        }
+    }
+
+    fn movers(&self) -> Vec<qf_sim::entities::MoverPose> {
+        match self {
+            Self::Bomb(bomb) => bomb.movers(),
+            Self::Freeplay(sim) => sim.movers(),
+        }
+    }
+
+    fn local_player(&self) -> usize {
+        self.bomb()
+            .map_or(local_sim::LOCAL_SLOT as usize, bomb::BombSession::player_id)
+    }
+
+    fn can_shoot(&self) -> bool {
+        self.bomb().is_none_or(bomb::BombSession::can_shoot)
+    }
+}
+fn load_hud_program(assets: &AssetManager, name: &str) -> Option<qf_content::hud::HudProgram> {
+    match assets.load_hud(name) {
+        Ok(program) => {
+            tracing::info!(hud = %program.name, statements = program.statements.len(), "loaded Warsow HUD");
+            for image in &program.precached_images {
+                let _ = assets.image(image);
+            }
+            Some(program)
+        }
+        Err(error) => {
+            tracing::warn!(hud = name, %error, "Warsow HUD unavailable");
+            None
+        }
+    }
+}
+
+fn collect_minimap_sites(
+    entities: &[qf_content::bsp::entities::Entity],
+) -> Vec<hud_runtime::HudMiniMapIcon> {
+    let mut site_index = 0;
+    entities
+        .iter()
+        .filter_map(|entity| {
+            let class = entity.get("classname")?;
+            if !class.eq_ignore_ascii_case("misc_capture_area_indicator")
+                && !class.eq_ignore_ascii_case("capture_area_indicator")
+            {
+                return None;
+            }
+            let fallback_letter = match site_index {
+                0 => "a",
+                1 => "b",
+                2 => "c",
+                3 => "d",
+                _ => return None,
+            };
+            site_index += 1;
+            let explicit_letter = ["indicator", "letter", "targetname", "target"]
+                .iter()
+                .find_map(|key| entity.get(key))
+                .map(|value| value.trim().to_ascii_lowercase());
+            let shader = match explicit_letter.as_deref().unwrap_or(fallback_letter) {
+                "a" => "gfx/bomb/minimap_a",
+                "b" => "gfx/bomb/minimap_b",
+                "c" => "gfx/hud/capture_c",
+                "d" => "gfx/hud/capture_d",
+                _ => return None,
+            };
+            Some(hud_runtime::HudMiniMapIcon {
+                origin: entity
+                    .get("origin")
+                    .and_then(qf_math::Vec3::parse)
+                    .unwrap_or(qf_math::Vec3::ZERO),
+                shader: shader.to_owned(),
+                size: 18.0,
+                color: [1.0; 4],
+            })
+        })
+        .collect()
+}
+fn collect_minimap_items(
+    entities: &[qf_content::bsp::entities::Entity],
+    requirements: &[qf_sim::entities::EntityAssetRequirements],
+) -> Vec<hud_runtime::HudMiniMapItem> {
+    requirements
+        .iter()
+        .filter(|requirement| requirement.visible)
+        .filter_map(|requirement| {
+            let entity = entities.get(requirement.lump_index)?;
+            let item = qf_content::items::item_by_classname(entity.get("classname")?)?;
+            Some(hud_runtime::HudMiniMapItem {
+                origin: requirement.origin?,
+                item_tag: item.tag,
+            })
+        })
+        .collect()
+}
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<render::Renderer>,
     audio: Option<game_sound::GameSound>,
-    pickups: pickup_view::PickupView,
-    game_dirs: Vec<PathBuf>,
-    map_pk3: Option<PathBuf>,
     world_mesh: Option<WorldMesh>,
     bsp: Arc<Bsp>,
-    /// Local Bomb and Defuse match; absent with `--freeplay`.
-    bomb: Option<bomb::BombSession>,
-    simulation: local_sim::LocalSim,
+    simulation: ClientSim,
     /// Look direction owned by the client. The simulation only sees it on 125 Hz ticks, so
     /// re-reading it from there would drop input on frames that run no tick.
     view_angles: [f32; 3],
@@ -84,6 +326,13 @@ struct App {
     record_path: Option<PathBuf>,
     map: MapIdentity,
     hud_canvas: hud::Canvas,
+    available_huds: Vec<String>,
+    regular_hud: Option<qf_content::hud::HudProgram>,
+    spec_hud: Option<qf_content::hud::HudProgram>,
+    hud_env: hud_runtime::HudEnv,
+    start_instant: Instant,
+    last_selected_weapon: Option<qf_sim::combat::WeaponId>,
+    minimap_sites: Vec<hud_runtime::HudMiniMapIcon>,
     sensitivity: f32,
     mouse_grabbed: bool,
     menu: menu::Menu,
@@ -101,6 +350,8 @@ struct App {
     fullscreen: bool,
     /// Horizontal field of view in degrees (`--fov`).
     fov: f32,
+    trace_frames: Option<u64>,
+    traced_frames: u64,
 }
 
 impl App {
@@ -115,35 +366,64 @@ impl App {
         map_pk3: Option<PathBuf>,
         map: MapIdentity,
         record_path: Option<PathBuf>,
+        trace_frames: Option<u64>,
+        hud_override: Option<String>,
     ) -> Self {
-        let entities = MapEntities::spawn(&bsp.parsed_entities, &*bsp);
-        for warning in entities.warnings() {
-            eprintln!(
-                "entity {} ({}): {}",
-                warning.entity, warning.classname, warning.reason
-            );
-        }
-        println!(
-            "map entities: {} triggers simulated, {} classnames unsupported",
-            entities.trigger_count(),
-            entities.unsupported_classnames().len()
-        );
-        let mut simulation = local_sim::LocalSim::new(&player, entities);
-        let layout = match hud_layout::layout_path() {
+        let assets = Arc::new(load_content(&game_dirs, map_pk3.as_deref()));
+        let mut simulation = match bomb {
+            Some(bomb) => ClientSim::Bomb(Box::new(bomb)),
+            None => {
+                let entities = MapEntities::spawn(&bsp.parsed_entities, &*bsp);
+                for warning in entities.warnings() {
+                    tracing::warn!(
+                        entity = warning.entity,
+                        classname = %warning.classname,
+                        reason = %warning.reason,
+                        "entity spawn warning"
+                    );
+                }
+                tracing::info!(
+                    triggers = entities.trigger_count(),
+                    unsupported_classnames = entities.unsupported_classnames().len(),
+                    "map entities initialized"
+                );
+                ClientSim::Freeplay(Box::new(local_sim::LocalSim::new(&player, entities)))
+            }
+        };
+        simulation.set_asset_manager(assets);
+        let mut layout = match hud_layout::layout_path() {
             Some(path) => {
                 let (layout, error) = hud_layout::HudLayout::load(&path);
                 if let Some(error) = error {
-                    eprintln!("hud layout ignored: {error}");
+                    tracing::warn!(path = %path.display(), %error, "HUD layout ignored");
                 }
                 layout
             }
             None => hud_layout::HudLayout::default(),
         };
+        if let Some(name) = hud_override {
+            layout.hud = name.trim().to_owned();
+            if layout.hud.is_empty() {
+                layout.hud = "adem".to_owned();
+            }
+        }
+        let hud_assets = simulation.asset_manager();
+        let available_huds = hud_assets.list_huds();
+        let regular_hud = load_hud_program(&hud_assets, &layout.hud)
+            .or_else(|| load_hud_program(&hud_assets, "adem"))
+            .or_else(|| load_hud_program(&hud_assets, "default"));
+        let spec_hud = load_hud_program(&hud_assets, &layout.spec_hud);
+        let minimap_sites = collect_minimap_sites(&bsp.parsed_entities);
+        let mut hud_env = hud_runtime::HudEnv::new(1.0, 1.0);
+        hud_env.toggles = layout.to_hud_toggles();
+        hud_env.map_name = map.name.clone();
+        hud_env.minimap_icons = minimap_sites.clone();
+        hud_env.has_minimap_texture = hud_assets.has_image(&format!("minimaps/{}", map.name));
         let keybinds = match keybinds::keybinds_path() {
             Some(path) => {
                 let (binds, warnings) = keybinds::Keybinds::load(&path);
                 for warning in warnings {
-                    eprintln!("keybinds: {warning}");
+                    tracing::warn!(%warning, "keybind ignored");
                 }
                 binds
             }
@@ -163,12 +443,8 @@ impl App {
             window: None,
             renderer: None,
             audio: None,
-            pickups: pickup_view::PickupView::new(&bsp.parsed_entities),
-            game_dirs,
-            map_pk3,
             world_mesh: Some(world_mesh),
             bsp,
-            bomb,
             view_angles: simulation.view().1,
             simulation,
             pressed_keys: HashSet::new(),
@@ -184,6 +460,13 @@ impl App {
             record_path: None,
             map,
             hud_canvas: hud::Canvas::default(),
+            available_huds,
+            regular_hud,
+            spec_hud,
+            hud_env,
+            start_instant: Instant::now(),
+            last_selected_weapon: None,
+            minimap_sites,
             sensitivity,
             mouse_grabbed: false,
             menu: menu::Menu::pause(),
@@ -196,6 +479,8 @@ impl App {
             last_frame: None,
             fullscreen: false,
             fov: render::DEFAULT_FOV_X,
+            trace_frames,
+            traced_frames: 0,
         };
         app.start_audio();
         if let Some(path) = record_path {
@@ -207,17 +492,11 @@ impl App {
     /// Starts recording walking ticks. Recording only copies each tick's command and result,
     /// so it cannot change the simulation.
     fn start_recording(&mut self, path: Option<PathBuf>) {
-        let Some(walk) = (if let Some(bomb) = &self.bomb {
-            bomb.walk()
-        } else {
-            self.simulation.walk()
-        }) else {
+        let Some(initial) = self.simulation.walk().map(|walk| walk.state) else {
             self.hud_record.show_message("REC NEED WALK");
-            eprintln!("recording needs walk mode");
+            tracing::warn!("recording needs walk mode");
             return;
         };
-        let initial = walk.state;
-        // Entities are installed, so live ticks take the trigger-aware path.
         let generator = concat!("qf-client ", env!("CARGO_PKG_VERSION"));
         self.recorder = Some(Recorder::start(
             self.map.clone(),
@@ -227,29 +506,24 @@ impl App {
             &initial,
         ));
         self.record_path = Some(path.unwrap_or_else(default_recording_path));
-        if self.bomb.is_none() {
-            self.simulation.set_tick_logging(true);
+        if let ClientSim::Freeplay(sim) = &mut self.simulation {
+            sim.set_tick_logging(true);
         }
         self.hud_record.set_recording(0);
-        println!("recording started");
+        tracing::info!(path = %self.record_path.as_ref().expect("record path").display(), "recording started");
     }
 
-    /// Drains logged ticks into the recorder; stops and saves if the player left walk mode.
     fn collect_recorded_ticks(&mut self) {
         let Some(recorder) = &mut self.recorder else {
             return;
         };
-        if self.bomb.is_none() {
-            for entry in self.simulation.take_tick_log() {
+        if let ClientSim::Freeplay(sim) = &mut self.simulation {
+            for entry in sim.take_tick_log() {
                 recorder.push(&entry);
             }
         }
         let ticks = recorder.tick_count();
-        let is_walking = self
-            .bomb
-            .as_ref()
-            .map_or_else(|| self.simulation.is_walking(), |bomb| bomb.is_walking());
-        if is_walking {
+        if self.simulation.is_walking() {
             self.hud_record.set_recording(ticks);
         } else {
             self.stop_recording();
@@ -257,8 +531,8 @@ impl App {
     }
 
     fn stop_recording(&mut self) {
-        if self.bomb.is_none() {
-            self.simulation.set_tick_logging(false);
+        if let ClientSim::Freeplay(sim) = &mut self.simulation {
+            sim.set_tick_logging(false);
         }
         let (Some(recorder), Some(path)) = (self.recorder.take(), self.record_path.take()) else {
             return;
@@ -266,28 +540,35 @@ impl App {
         let recording = recorder.finish();
         match std::fs::write(&path, recording.to_text()) {
             Ok(()) => {
-                println!(
-                    "saved recording: {} ticks -> {}",
-                    recording.ticks.len(),
-                    path.display()
-                );
+                tracing::info!(ticks = recording.ticks.len(), path = %path.display(), "recording saved");
                 self.hud_record.show_message("REC SAVED");
             }
             Err(e) => {
-                eprintln!("failed to save recording {}: {e}", path.display());
+                tracing::error!(path = %path.display(), %e, "failed to save recording");
                 self.hud_record.show_message("REC FAILED");
             }
         }
     }
 
     fn start_audio(&mut self) {
-        let vfs = game_sound::mount_content(&self.game_dirs, self.map_pk3.as_deref());
-        match game_sound::GameSound::new(vfs, &self.bsp) {
+        let speaker_sounds = self.simulation.speaker_sounds();
+        let initial_speaker_events = self.simulation.initial_speaker_events();
+        let speaker_warnings = self.simulation.speaker_warnings();
+        match game_sound::GameSound::from_ecs(
+            self.simulation.asset_manager(),
+            self.simulation.static_asset_references(),
+            &speaker_sounds,
+            &initial_speaker_events,
+            &speaker_warnings,
+            self.simulation.mover_sound_specs(),
+        ) {
             Ok(a) => self.audio = Some(a),
-            Err(e) => eprintln!("audio unavailable: {e} (press B to retry)"),
+            Err(error) => tracing::warn!(
+                %error,
+                "audio unavailable (press B to retry)"
+            ),
         }
     }
-
     fn key_axis(&self, positive: KeyCode, negative: KeyCode) -> f32 {
         let positive = if self.pressed_keys.contains(&positive) {
             1.0
@@ -351,6 +632,55 @@ impl App {
         self.layout = layout.clone();
     }
 
+    fn reload_huds(&mut self) {
+        let assets = self.simulation.asset_manager();
+        self.regular_hud = load_hud_program(&assets, &self.layout.hud)
+            .or_else(|| load_hud_program(&assets, "adem"))
+            .or_else(|| load_hud_program(&assets, "default"));
+        self.spec_hud = load_hud_program(&assets, &self.layout.spec_hud);
+        self.hud_env.toggles = self.layout.to_hud_toggles();
+    }
+
+    fn save_hud_layout(&self) {
+        if let Some(path) = hud_layout::layout_path()
+            && let Err(error) = self.layout.save(&path)
+        {
+            tracing::error!(path = %path.display(), %error, "HUD settings not saved");
+        }
+    }
+
+    fn open_hud_settings(&mut self) {
+        self.menu = menu::Menu::hud_settings(&self.layout, &self.available_huds);
+        self.menu.open();
+        self.set_mouse_grab(false);
+    }
+
+    fn refresh_hud_settings(&mut self, selected: usize) {
+        self.apply_layout(&self.layout.clone());
+        self.menu = menu::Menu::hud_settings(&self.layout, &self.available_huds);
+        self.menu.set_selected(selected);
+        self.menu.open();
+        self.hud_env.toggles = self.layout.to_hud_toggles();
+        self.save_hud_layout();
+    }
+
+    fn cycle_hud_preset(&mut self) {
+        let mut names = self.available_huds.clone();
+        names.sort_by_key(|name| {
+            ["adem", "classic", "default", "default_touch", "spec"]
+                .iter()
+                .position(|preferred| preferred.eq_ignore_ascii_case(name))
+                .unwrap_or(usize::MAX)
+        });
+        if names.is_empty() {
+            return;
+        }
+        let index = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(&self.layout.hud));
+        self.layout.hud = names[(index.map_or(0, |i| i + 1)) % names.len()].clone();
+        self.reload_huds();
+    }
     fn start_hud_editor(&mut self) {
         self.menu.close();
         self.hud_editor = Some(hud_editor::HudEditor::new(&self.layout));
@@ -372,7 +702,7 @@ impl App {
                 if let Some(path) = hud_layout::layout_path()
                     && let Err(error) = layout.save(&path)
                 {
-                    eprintln!("hud layout not saved: {}: {error}", path.display());
+                    tracing::error!(path = %path.display(), %error, "HUD layout not saved");
                 }
                 self.hud_editor = None;
                 self.set_mouse_grab(true);
@@ -400,35 +730,101 @@ impl App {
             }
             menu::UiAction::Quit => event_loop.exit(),
             menu::UiAction::EditHud => self.start_hud_editor(),
+            menu::UiAction::OpenHudSettings => self.open_hud_settings(),
+            menu::UiAction::BackToPause => self.open_menu(),
+            menu::UiAction::CycleHudPreset => {
+                let selected = self.menu.selected();
+                self.cycle_hud_preset();
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::CycleSpeedMode => {
+                let selected = self.menu.selected();
+                self.layout.show_speed = (self.layout.show_speed + 1) % 4;
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::ToggleHudFps => {
+                let selected = self.menu.selected();
+                self.layout.show_fps = !self.layout.show_fps;
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::ToggleHudMinimap => {
+                let selected = self.menu.selected();
+                self.layout.show_minimap = if self.layout.show_minimap == 0 { 1 } else { 0 };
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::ToggleHudKeys => {
+                let selected = self.menu.selected();
+                self.layout.show_pressed_keys = !self.layout.show_pressed_keys;
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::ToggleHudStrafe => {
+                let selected = self.menu.selected();
+                self.layout.show_strafe = !self.layout.show_strafe;
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::ToggleHudTimers => {
+                let selected = self.menu.selected();
+                self.layout.show_item_timers = !self.layout.show_item_timers;
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::CycleCrosshairStyle => {
+                let selected = self.menu.selected();
+                self.layout.crosshair.style = self.layout.crosshair.style.next();
+                self.refresh_hud_settings(selected);
+            }
+            menu::UiAction::CycleCrosshairColor => {
+                let selected = self.menu.selected();
+                let palette = [
+                    [0.3, 1.0, 0.3, 1.0],
+                    [1.0; 4],
+                    [0.2, 1.0, 1.0, 1.0],
+                    [1.0, 1.0, 0.2, 1.0],
+                    [1.0, 0.2, 0.2, 1.0],
+                    [1.0, 0.2, 1.0, 1.0],
+                ];
+                let current = self
+                    .layout
+                    .get(hud_layout::CROSSHAIR)
+                    .color
+                    .unwrap_or(crate::crosshair::DEFAULT_COLOR);
+                let index = palette
+                    .iter()
+                    .position(|color| *color == current)
+                    .map_or(0, |i| i + 1);
+                let mut element = self.layout.get(hud_layout::CROSSHAIR);
+                element.color = Some(palette[index % palette.len()]);
+                self.layout.set(hud_layout::CROSSHAIR, element);
+                self.refresh_hud_settings(selected);
+            }
             menu::UiAction::OpenMenu(id) => {
-                if let Some(bomb) = &self.bomb {
+                if let Some(bomb) = self.simulation.bomb() {
                     self.menu = bomb.loadout.menu(id);
                     self.menu.open();
                 }
             }
             menu::UiAction::SetPrimary(pair) => {
-                if let Some(bomb) = &mut self.bomb {
+                if let Some(bomb) = self.simulation.bomb_mut() {
                     bomb.set_primary(pair);
                     self.menu = bomb.loadout.menu(loadout::MenuId::Loadout);
                     self.menu.open();
                 }
             }
             menu::UiAction::SetSecondary(weapon) => {
-                if let Some(bomb) = &mut self.bomb {
+                if let Some(bomb) = self.simulation.bomb_mut() {
                     bomb.set_secondary(weapon);
                     self.menu = bomb.loadout.menu(loadout::MenuId::Loadout);
                     self.menu.open();
                 }
             }
             menu::UiAction::SetTeam(choice) => {
-                if let Some(bomb) = &mut self.bomb {
+                if let Some(bomb) = self.simulation.bomb_mut() {
                     bomb.set_team(choice);
                 }
                 self.menu.close();
                 self.set_mouse_grab(true);
             }
             menu::UiAction::Command { name, args } => {
-                if let Some(bomb) = &mut self.bomb {
+                if let Some(bomb) = self.simulation.bomb_mut() {
                     bomb.command(&name, &args);
                 }
             }
@@ -472,23 +868,23 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse/Shift dash, V walk/noclip, R/F noclip up/down, arrows look, B test sound, +/- sensitivity, F11/Alt+Enter fullscreen, Esc release mouse, Shift+Esc quit")
+            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse dash, Shift zoom, V walk/noclip, R/F noclip up/down, arrows look, B test sound, +/- sensitivity, F11/Alt+Enter fullscreen, Esc release mouse, Shift+Esc quit")
             .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                eprintln!("failed to create window: {e}");
+                tracing::error!(error = %e, "failed to create window");
                 event_loop.exit();
                 return;
             }
         };
         let Some(world_mesh) = self.world_mesh.take() else {
-            eprintln!("failed to initialize renderer: parsed BSP mesh is unavailable");
+            tracing::error!("failed to initialize renderer: parsed BSP mesh is unavailable");
             event_loop.exit();
             return;
         };
         let mut submodels: Vec<(usize, WorldMesh)> = Vec::new();
-        let mover_poses = if let Some(bomb) = &self.bomb {
+        let mover_poses = if let Some(bomb) = self.simulation.bomb() {
             bomb.movers()
         } else {
             self.simulation.movers()
@@ -497,22 +893,30 @@ impl ApplicationHandler for App {
             if submodels.iter().all(|(m, _)| *m != pose.model) {
                 match self.bsp.model_mesh(pose.model) {
                     Ok(mesh) => submodels.push((pose.model, mesh)),
-                    Err(e) => eprintln!("mover model *{}: {e}", pose.model),
+                    Err(error) => tracing::warn!(
+                        model = pose.model,
+                        %error,
+                        "mover model failed to load"
+                    ),
                 }
             }
         }
-        let content = load_content(&self.game_dirs, self.map_pk3.as_deref());
+        let assets = self.simulation.asset_manager();
+        let entity_assets = self.simulation.entity_asset_requirements();
+        let static_assets = self.simulation.static_asset_references();
         match render::Renderer::new(
             self.fov,
             window.clone(),
-            &content,
+            &assets,
             &self.bsp,
             &world_mesh,
             submodels,
+            &entity_assets,
+            &static_assets,
         ) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
-                eprintln!("failed to initialize renderer: {e}");
+                tracing::error!(error = %e, "failed to initialize renderer");
                 event_loop.exit();
                 return;
             }
@@ -636,30 +1040,30 @@ impl ApplicationHandler for App {
                         Key::Character(ref typed) => match self.keybinds.action_for(typed) {
                             Some(keybinds::Action::SoundTest) => self.play_sound(),
                             Some(keybinds::Action::DropBomb) => {
-                                if let Some(bomb) = &mut self.bomb {
+                                if let Some(bomb) = self.simulation.bomb_mut() {
                                     bomb.command("drop", "");
                                 }
                             }
                             Some(keybinds::Action::Suicide) => {
-                                if let Some(bomb) = &mut self.bomb {
+                                if let Some(bomb) = self.simulation.bomb_mut() {
                                     bomb.command("suicide", "");
                                 }
                             }
                             Some(keybinds::Action::LoadoutMenu) => {
-                                if let Some(bomb) = &self.bomb {
+                                if let Some(bomb) = self.simulation.bomb() {
                                     self.menu = bomb.loadout.menu(loadout::MenuId::Loadout);
                                     self.menu.open();
                                     self.set_mouse_grab(false);
                                 }
                             }
                             Some(keybinds::Action::TeamMenu) => {
-                                if let Some(bomb) = &self.bomb {
+                                if let Some(bomb) = self.simulation.bomb() {
                                     self.menu = menu::Menu::team(bomb.team_choice());
                                     self.menu.open();
                                     self.set_mouse_grab(false);
                                 }
                             }
-                            Some(keybinds::Action::HudEditor) => self.start_hud_editor(),
+                            Some(keybinds::Action::HudEditor) => self.open_hud_settings(),
                             None => {}
                         },
                         _ => {}
@@ -751,6 +1155,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                profiling::scope!("client::redraw");
                 let now = Instant::now();
                 let elapsed = self
                     .last_frame
@@ -762,14 +1167,17 @@ impl ApplicationHandler for App {
                 view_angles[1] +=
                     self.key_axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * look_speed;
                 let [dx, dy] = std::mem::take(&mut self.mouse_delta);
-                let degrees = DEGREES_PER_COUNT * self.sensitivity;
+                let zoom_time = self.simulation.zoom_time();
+                let sensitivity_scale = if zoom_time > 0 {
+                    render::zoomed_fov(self.fov, ZOOM_TIME) / self.fov
+                } else {
+                    1.0
+                };
+                let degrees = DEGREES_PER_COUNT * self.sensitivity * sensitivity_scale;
                 view_angles[1] -= dx as f32 * degrees;
                 view_angles[0] =
                     (view_angles[0] - dy as f32 * degrees).clamp(-MAX_PITCH, MAX_PITCH);
-                let is_walking = self
-                    .bomb
-                    .as_ref()
-                    .map_or_else(|| self.simulation.is_walking(), |bomb| bomb.is_walking());
+                let is_walking = self.simulation.is_walking();
                 let up = if is_walking {
                     self.key_axis(KeyCode::Space, KeyCode::KeyC)
                 } else {
@@ -788,164 +1196,369 @@ impl ApplicationHandler for App {
                         0.0
                     },
                     up: if in_game { up } else { 0.0 },
-                    special: in_game
-                        && (self.right_mouse_down
-                            || self.pressed_keys.contains(&KeyCode::ShiftLeft)),
+                    special: in_game && self.right_mouse_down,
+                    zoom: in_game
+                        && (self.pressed_keys.contains(&KeyCode::ShiftLeft)
+                            || self.pressed_keys.contains(&KeyCode::ShiftRight)),
                     view_angles: qf_math::ViewAngles::from_array(view_angles),
                 };
                 self.view_angles = view_angles;
-                let world = BspWorld::new(&self.bsp);
-                let can_shoot = self.bomb.as_ref().is_none_or(|bomb| bomb.can_shoot());
-                let (frame, respawned) = if let Some(bomb) = &mut self.bomb {
-                    bomb.set_alive(can_shoot);
-                    bomb.apply_movement_lock();
-                    match bomb.advance_frame(elapsed, command, &mut self.weapon_input) {
-                        Ok((frame, respawned)) => (
-                            local_sim::FrameEvents {
-                                ticks: frame.ticks,
-                                triggers: frame.triggers,
-                                weapons: frame.weapons,
-                                movement: frame.movement,
-                            },
-                            respawned,
-                        ),
-                        Err(error) => {
-                            eprintln!("{error}");
-                            event_loop.exit();
-                            return;
+                let can_shoot = self.simulation.can_shoot();
+                let (mut frame, respawned) = {
+                    let world = BspWorld::new(&self.bsp);
+                    profiling::scope!("client::sim_catchup");
+                    match &mut self.simulation {
+                        ClientSim::Bomb(bomb) => {
+                            bomb.set_alive(can_shoot);
+                            bomb.apply_movement_lock();
+                            match bomb.advance_frame(elapsed, command, &mut self.weapon_input) {
+                                Ok((frame, respawned)) => (
+                                    local_sim::FrameEvents {
+                                        ticks: frame.ticks,
+                                        triggers: frame.triggers,
+                                        weapons: frame.weapons,
+                                        movement: frame.movement,
+                                        visibility: frame.visibility,
+                                        pickup_events: frame.pickup_events,
+                                        pickup_sounds: frame.pickup_sounds,
+                                        sounds: frame.sounds,
+                                    },
+                                    respawned,
+                                ),
+                                Err(error) => {
+                                    tracing::error!(%error, "Bomb simulation failed");
+                                    event_loop.exit();
+                                    return;
+                                }
+                            }
                         }
-                    }
-                } else {
-                    self.simulation.set_alive(can_shoot);
-                    match self.simulation.advance(
-                        &world,
-                        &*self.bsp,
-                        elapsed,
-                        command,
-                        &mut self.weapon_input,
-                    ) {
-                        Ok(frame) => (frame, false),
-                        Err(error) => {
-                            eprintln!("player simulation failed: {error}");
-                            event_loop.exit();
-                            return;
+                        ClientSim::Freeplay(sim) => {
+                            sim.set_alive(can_shoot);
+                            match sim.advance(
+                                &world,
+                                &*self.bsp,
+                                elapsed,
+                                command,
+                                &mut self.weapon_input,
+                            ) {
+                                Ok(frame) => (frame, false),
+                                Err(error) => {
+                                    tracing::error!(%error, "player simulation failed");
+                                    event_loop.exit();
+                                    return;
+                                }
+                            }
                         }
                     }
                 };
-                if let Some(bomb) = &mut self.bomb {
+                if let Some(bomb) = self.simulation.bomb_mut() {
                     let explosions = std::mem::take(&mut bomb.explosions);
+                    self.fx.add_explosions(&explosions);
                     if let Some(audio) = &mut self.audio {
+                        profiling::scope!("client::audio_explosions");
                         audio.play_explosions(&explosions);
                     }
                 }
                 self.collect_recorded_ticks();
-                let trigger_events = frame.triggers;
+                let trigger_events = std::mem::take(&mut frame.triggers);
                 let teleported = trigger_events
                     .iter()
                     .any(|event| matches!(event, TriggerEvent::Teleport { .. }));
-                let (eye, sim_angles) = if let Some(bomb) = &self.bomb {
-                    bomb.view()
-                } else {
-                    self.simulation.view()
-                };
+                let (eye, sim_angles) = self.simulation.view();
                 self.view_angles =
                     view_after_frame(self.view_angles, sim_angles, teleported || respawned);
                 for event in &trigger_events {
-                    println!("trigger: {event:?}");
+                    tracing::debug!(?event, "trigger event");
+                }
+                let inventory = self.simulation.inventory();
+                self.weapon_hud.snapshot = inventory
+                    .as_ref()
+                    .map(weapon_hud::WeaponSnapshot::from_inventory);
+                let projectiles = self.simulation.projectiles();
+                let movers = self.simulation.movers();
+                let now_secs = self.start_instant.elapsed().as_secs_f32();
+                let dt = elapsed.as_secs_f32();
+                self.hud_env.toggles = self.layout.to_hud_toggles();
+                self.hud_env.update_frame(now_secs, dt);
+                self.hud_env.tracker.keys = hud_runtime::HudKeyState {
+                    forward: self.pressed_keys.contains(&KeyCode::KeyW),
+                    backward: self.pressed_keys.contains(&KeyCode::KeyS),
+                    left: self.pressed_keys.contains(&KeyCode::KeyA),
+                    right: self.pressed_keys.contains(&KeyCode::KeyD),
+                    fire: self.weapon_input.is_firing(),
+                    jump: self.pressed_keys.contains(&KeyCode::Space),
+                    crouch: self.pressed_keys.contains(&KeyCode::KeyC),
+                    special: self.right_mouse_down,
+                };
+                for event in &frame.pickup_events {
+                    match event {
+                        qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, item, .. } => {
+                            if let Some(hud_item) =
+                                qf_content::items::item_by_classname(item.def().classname)
+                            {
+                                self.hud_env.tracker.record_pickup(hud_item.tag, now_secs);
+                                self.hud_env
+                                    .tracker
+                                    .item_timers
+                                    .push(hud_runtime::ItemTimer {
+                                        item_tag: hud_item.tag,
+                                        remaining_secs: item.def().respawn_ms as f32 / 1000.0,
+                                        location_id: *pickup as i32,
+                                        team: 0,
+                                    });
+                            }
+                        }
+                        qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
+                            self.hud_env
+                                .tracker
+                                .item_timers
+                                .retain(|timer| timer.location_id != *pickup as i32);
+                        }
+                    }
+                }
+                self.hud_env.velocity = self.simulation.velocity();
+                self.hud_env
+                    .tracker
+                    .update_strafe(self.hud_env.velocity, self.view_angles, dt);
+                self.hud_env.eye = qf_math::Vec3::from_array(eye);
+                self.hud_env.view_angles = self.view_angles;
+                self.hud_env.fps = self.hud_fps.shown() as f32;
+                self.hud_env.scoreboard = self.pressed_keys.contains(&KeyCode::Tab);
+                self.hud_env.hide_crosshair = self.ui_active();
+                self.hud_env.mouse = self.cursor;
+                self.hud_env.minimap_items = collect_minimap_items(
+                    &self.bsp.parsed_entities,
+                    &self.simulation.entity_asset_requirements(),
+                );
+                self.hud_env.minimap_icons = self.minimap_sites.clone();
+                if let Some(bomb) = self.simulation.bomb() {
+                    self.hud_env.players = bomb.hud_players();
+                    self.hud_env.teammate_markers =
+                        bomb.teammate_markers(&BspWorld::new(&self.bsp), self.hud_env.eye);
+                    let (alpha_alive, beta_alive) = bomb.team_alive_counts();
+                    self.hud_env.apply_bomb_state(&hud_runtime::BombState {
+                        match_state: bomb.hud.match_state.clone(),
+                        team: Some(match bomb.team_choice() {
+                            menu::TeamChoice::Alpha => Team::Alpha,
+                            menu::TeamChoice::Beta => Team::Beta,
+                            menu::TeamChoice::Spectator => Team::Alpha,
+                        }),
+                        score_alpha: bomb.hud.score[0] as i32,
+                        score_beta: bomb.hud.score[1] as i32,
+                        clock_ms: bomb.hud.clock_ms,
+                        alpha_alive,
+                        beta_alive,
+                        is_attacker: bomb.hud.attacker,
+                        alive: bomb.hud.alive,
+                        carrying: bomb.hud.carrying,
+                        bomb: bomb.hud.bomb.clone(),
+                        progress: bomb.hud.progress,
+                    });
+                    self.hud_env.set_vitals(
+                        bomb.hud.alive && !bomb.is_spectating(),
+                        bomb.hud.health as i32,
+                        bomb.hud.armor as i32,
+                    );
+                    if let Some(origin) = bomb.hud.bomb_origin {
+                        self.hud_env
+                            .minimap_icons
+                            .push(hud_runtime::HudMiniMapIcon {
+                                origin,
+                                shader: if bomb.hud.bomb == "carried" {
+                                    "gfx/hud/icons/vsay/gotoquad"
+                                } else {
+                                    "gfx/hud/icons/drop/bomb"
+                                }
+                                .to_owned(),
+                                size: 18.0,
+                                color: [1.0; 4],
+                            });
+                    }
+                } else {
+                    let (health, armor) = self.simulation.health_armor();
+                    self.hud_env.set_vitals(health > 0, health, armor);
+                    self.hud_env.players = vec![hud_runtime::HudPlayer {
+                        id: 1,
+                        name: "PLAYER 1".into(),
+                        team: qf_content::hud::constants::TEAM_ALPHA,
+                        origin: qf_math::Vec3::from_array(eye),
+                        alive: true,
+                        is_self: true,
+                    }];
+                    self.hud_env.teammate_markers.clear();
+                }
+                if let Some(model) = self.bsp.models.first() {
+                    self.hud_env.world_mins = qf_math::Vec3::from_array(model.mins);
+                    self.hud_env.world_maxs = qf_math::Vec3::from_array(model.maxs);
+                }
+                self.hud_env.teammate_mvp = render::view_projection(
+                    eye,
+                    self.view_angles,
+                    self.renderer.as_ref().map_or(1.0, |r| {
+                        let [w, h] = r.size();
+                        w / h
+                    }),
+                    self.fov,
+                );
+                if let Some(snapshot) = self.weapon_hud.snapshot.clone() {
+                    if snapshot.selected != self.last_selected_weapon && snapshot.selected.is_some()
+                    {
+                        self.hud_env.tracker.trigger_weapon_cross();
+                        self.last_selected_weapon = snapshot.selected;
+                    }
+                    self.hud_env.set_weapon_snapshot(snapshot);
+                }
+                self.hud_env.crosshair = hud_runtime::HudCrosshair {
+                    shape: self.layout.crosshair,
+                    color: self
+                        .layout
+                        .get(hud_layout::CROSSHAIR)
+                        .color
+                        .unwrap_or(crate::crosshair::DEFAULT_COLOR),
+                };
+                self.hud_env.help_text.clear();
+                if let Some(bomb) = self.simulation.bomb_mut() {
+                    for (attacker, victim, weapon) in std::mem::take(&mut bomb.hud_kills) {
+                        let players = bomb.hud_players();
+                        let attacker_player =
+                            attacker.and_then(|id| players.iter().find(|p| p.id == id as i32 + 1));
+                        let victim_player = players.iter().find(|p| p.id == victim as i32 + 1);
+                        self.hud_env.tracker.record_kill(
+                            attacker_player.map(|p| p.name.clone()),
+                            attacker_player.map_or(0, |p| p.team),
+                            victim_player.map_or_else(
+                                || format!("PLAYER {}", victim + 1),
+                                |p| p.name.clone(),
+                            ),
+                            victim_player.map_or(0, |p| p.team),
+                            hud_runtime::weapon_id_to_tag(weapon),
+                            now_secs,
+                        );
+                    }
+                    for text in std::mem::take(&mut bomb.hud_announcements) {
+                        self.hud_env.help_text = text.clone();
+                        self.hud_env.tracker.record_award(text, now_secs);
+                    }
                 }
                 if let Some(audio) = &mut self.audio {
-                    let mover_poses = if let Some(bomb) = &self.bomb {
-                        bomb.movers()
-                    } else {
-                        self.simulation.movers()
-                    };
-                    audio.update(
+                    profiling::scope!("client::audio_update");
+                    audio.update(game_sound::FrameAudio {
                         eye,
-                        self.view_angles[1],
-                        frame.movement,
-                        &trigger_events,
-                        &mover_poses,
-                        elapsed.as_secs_f32(),
-                    );
-                }
-                let pickup_changes = self.pickups.update(eye, elapsed);
-                self.weapon_hud.snapshot = if let Some(bomb) = &self.bomb {
-                    bomb.inventory()
-                        .map(|inventory| weapon_hud::WeaponSnapshot::from_inventory(&inventory))
-                } else {
-                    self.simulation
-                        .inventory()
-                        .map(weapon_hud::WeaponSnapshot::from_inventory)
-                };
-                let projectiles = if let Some(bomb) = &self.bomb {
-                    bomb.projectiles()
-                } else {
-                    self.simulation.projectiles()
-                };
-                if let Some(r) = &mut self.renderer {
-                    for (entity, visible) in pickup_changes {
-                        r.set_entity_visible(entity, visible);
-                    }
-                    let [width, height] = r.size();
-                    let scale = self
-                        .window
-                        .as_ref()
-                        .map_or(1.0, |w| w.scale_factor() as f32);
-                    let screen = hud::Screen {
-                        width,
-                        height,
-                        scale,
-                    };
-                    self.hud_ups.update(&hud::HudState {
-                        velocity: if let Some(bomb) = &self.bomb {
-                            bomb.velocity()
-                        } else {
-                            self.simulation.velocity()
-                        },
-                        frame_seconds: elapsed.as_secs_f32(),
+                        yaw: self.view_angles[1],
+                        local_player: self.simulation.local_player(),
+                        inventory: inventory.as_ref(),
+                        fire_held: can_shoot && self.weapon_input.is_firing(),
+                        movement: &frame.movement,
+                        triggers: &trigger_events,
+                        weapons: &frame.weapons,
+                        projectiles: &projectiles,
+                        pickups: &frame.pickup_sounds,
+                        movers: &movers,
+                        dt: elapsed.as_secs_f32(),
                     });
-                    self.hud_canvas.clear();
-                    self.fx.update(elapsed.as_secs_f32(), &frame.weapons);
-                    self.fx.draw(
-                        &mut self.hud_canvas,
-                        &projectiles,
+                    audio.handle_sim_sounds(&frame.sounds);
+                }
+                self.fx
+                    .update(elapsed.as_secs_f32(), &frame.weapons, &projectiles);
+                let mut dynamic_props = Vec::new();
+                for dynamic in self.simulation.dynamic_models() {
+                    let light =
+                        model_render::sample_prop_light(&self.bsp.lightgrid, dynamic.origin);
+                    for model in dynamic.models {
+                        dynamic_props.push(model_render::DynamicProp {
+                            model: model.model,
+                            attach_to_tag: model.attach_to_tag,
+                            origin: dynamic.origin,
+                            yaw_degrees: dynamic.yaw_degrees,
+                            animated: model.animated,
+                            light,
+                        });
+                    }
+                }
+                if let Some(r) = &mut self.renderer {
+                    r.set_entities_visible(&frame.visibility);
+                    r.set_dynamic_props(&self.simulation.asset_manager(), &dynamic_props);
+                    {
+                        profiling::scope!("client::hud_build");
+                        let [width, height] = r.size();
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map_or(1.0, |w| w.scale_factor() as f32);
+                        let screen = hud::Screen {
+                            width,
+                            height,
+                            scale,
+                        };
+                        self.hud_ups.update(&hud::HudState {
+                            velocity: self.simulation.velocity(),
+                            frame_seconds: elapsed.as_secs_f32(),
+                        });
+                        self.hud_canvas.clear();
+                        self.hud_record.update(&hud::HudState {
+                            velocity: qf_math::Vec3::ZERO,
+                            frame_seconds: elapsed.as_secs_f32(),
+                        });
+                        self.hud_fps.update(&hud::HudState {
+                            velocity: qf_math::Vec3::ZERO,
+                            frame_seconds: elapsed.as_secs_f32(),
+                        });
+                        self.hud_env.vid_width = screen.width;
+                        self.hud_env.vid_height = screen.height;
+                        let spectating = self
+                            .simulation
+                            .bomb()
+                            .is_some_and(bomb::BombSession::is_spectating);
+                        let program = if spectating && self.spec_hud.is_some() {
+                            self.spec_hud.as_ref()
+                        } else {
+                            self.regular_hud.as_ref()
+                        };
+                        if let Some(program) = program {
+                            hud_runtime::HudExecutor::execute_program(
+                                program,
+                                &self.hud_env,
+                                &mut self.hud_canvas,
+                            );
+                            self.hud_record.draw(&screen, &mut self.hud_canvas);
+                        } else {
+                            self.hud_ups.draw(&screen, &mut self.hud_canvas);
+                            self.hud_fps.draw(&screen, &mut self.hud_canvas);
+                            self.hud_record.draw(&screen, &mut self.hud_canvas);
+                            self.weapon_hud.draw(&screen, &mut self.hud_canvas);
+                            if !(self.menu.is_open() || self.hud_editor.is_some()) {
+                                self.crosshair.draw(&screen, &mut self.hud_canvas);
+                            }
+                            if let Some(bomb) = self.simulation.bomb() {
+                                bomb.hud.draw(&screen, &mut self.hud_canvas);
+                            }
+                        }
+                        self.menu
+                            .draw(&screen, Some(self.cursor), &mut self.hud_canvas);
+                        if let Some(editor) = &self.hud_editor {
+                            editor.draw(&screen, &mut self.hud_canvas);
+                        }
+                    }
+                    r.render(
                         eye,
                         self.view_angles,
-                        self.fov,
-                        [width, height],
+                        self.simulation.zoom_time(),
+                        &movers,
+                        &projectiles,
+                        &self.fx,
+                        &self.hud_canvas,
                     );
-                    self.hud_record.update(&hud::HudState {
-                        velocity: qf_math::Vec3::ZERO,
-                        frame_seconds: elapsed.as_secs_f32(),
-                    });
-                    self.hud_fps.update(&hud::HudState {
-                        velocity: qf_math::Vec3::ZERO,
-                        frame_seconds: elapsed.as_secs_f32(),
-                    });
-                    self.hud_ups.draw(&screen, &mut self.hud_canvas);
-                    self.hud_fps.draw(&screen, &mut self.hud_canvas);
-                    self.hud_record.draw(&screen, &mut self.hud_canvas);
-                    self.weapon_hud.draw(&screen, &mut self.hud_canvas);
-                    if !self.menu.is_open() {
-                        self.crosshair.draw(&screen, &mut self.hud_canvas);
-                    }
-                    if let Some(bomb) = &self.bomb {
-                        bomb.hud.draw(&screen, &mut self.hud_canvas);
-                    }
-                    self.menu
-                        .draw(&screen, Some(self.cursor), &mut self.hud_canvas);
-                    if let Some(editor) = &self.hud_editor {
-                        editor.draw(&screen, &mut self.hud_canvas);
-                    }
-                    let movers = if let Some(bomb) = &self.bomb {
-                        bomb.movers()
-                    } else {
-                        self.simulation.movers()
-                    };
-                    r.render(eye, self.view_angles, &movers, &self.hud_canvas);
                 }
                 if let Some(w) = &self.window {
                     w.request_redraw();
+                }
+                profiling::finish_frame!();
+                self.traced_frames += 1;
+                if self
+                    .trace_frames
+                    .is_some_and(|limit| self.traced_frames >= limit)
+                {
+                    event_loop.exit();
                 }
             }
             _ => {}
@@ -981,7 +1594,8 @@ struct Screenshot {
 
 struct Options {
     bsp: Arc<Bsp>,
-    bomb: Option<bomb::BombSession>,
+    team: Team,
+    freeplay: bool,
     mesh: WorldMesh,
     player: NoclipPlayer,
     sensitivity: f32,
@@ -990,6 +1604,7 @@ struct Options {
     map: MapIdentity,
     record_path: Option<PathBuf>,
     screenshot: Option<Screenshot>,
+    hud_override: Option<String>,
     fullscreen: bool,
     fov: f32,
 }
@@ -1006,20 +1621,20 @@ fn parse_triple(value: Option<String>, flag: &str) -> Result<[f32; 3], String> {
         .map_err(|_| format!("{flag} requires three comma-separated numbers"))
 }
 
-fn load_content(game_dirs: &[PathBuf], map_pk3: Option<&Path>) -> world::Content {
-    let mut shaders = ShaderLib::new();
-    let vfs = game_sound::mount_content(game_dirs, map_pk3);
-    let scripts = shaders.load_vfs(&vfs);
-    println!(
-        "content: {scripts} shaders parsed ({} script warnings)",
-        shaders.warnings.len()
+fn load_content(game_dirs: &[PathBuf], map_pk3: Option<&Path>) -> AssetManager {
+    let mut assets = game_sound::mount_content(game_dirs, map_pk3);
+    let scripts = assets.load_shaders();
+    tracing::info!(
+        scripts,
+        warnings = assets.shader_warnings().len(),
+        "shader scripts loaded"
     );
     if std::env::var_os("QF_SHADER_WARNINGS").is_some() {
-        for w in &shaders.warnings {
-            eprintln!("shader: {w}");
+        for warning in assets.shader_warnings() {
+            tracing::warn!(%warning, "shader script warning");
         }
     }
-    world::Content { vfs, shaders }
+    assets
 }
 
 fn load_world_mesh() -> Result<Option<Options>, String> {
@@ -1032,13 +1647,14 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
         return Ok(None);
     }
 
-    let mut entry = String::from("maps/wbomb1.bsp");
+    let mut entry = None;
     let mut sensitivity = DEFAULT_SENSITIVITY;
     let mut record_path = None;
     let mut game_dirs = Vec::new();
     let mut team = Team::Alpha;
     let mut freeplay = false;
     let mut screenshot: Option<Screenshot> = None;
+    let mut hud_override = None;
     let mut fullscreen = false;
     let mut fov = render::DEFAULT_FOV_X;
     while let Some(arg) = args.next() {
@@ -1072,6 +1688,7 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
                 }
             }
             "--freeplay" => freeplay = true,
+            "--hud" => hud_override = Some(args.next().ok_or("--hud requires a name")?),
             "--team" => {
                 team = match args.next().as_deref() {
                     Some("alpha") => Team::Alpha,
@@ -1079,7 +1696,9 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
                     _ => return Err("--team requires alpha or beta".into()),
                 }
             }
-            "--entry" => entry = args.next().ok_or("--entry requires a value")?,
+            "--entry" => {
+                entry = Some(args.next().ok_or("--entry requires a value")?);
+            }
             "--game-dir" => {
                 game_dirs.push(PathBuf::from(
                     args.next().ok_or("--game-dir requires a value")?,
@@ -1104,50 +1723,58 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
                     args.next().ok_or("--record requires a file")?,
                 ))
             }
+            "--trace" => {
+                let _ = args.next().ok_or("--trace requires a file")?;
+            }
+            "--trace-frames" => {
+                let value = args
+                    .next()
+                    .ok_or("--trace-frames requires a positive frame count")?;
+                telemetry::parse_frame_limit(&value)?;
+            }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
 
     let path = Path::new(&input);
-    let data = if input.to_lowercase().ends_with(".pk3") {
-        read_pk3_entry(path, &entry)?
-    } else {
-        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?
-    };
-    let bsp = Bsp::parse(&data).map_err(|e| e.to_string())?;
     let is_pk3 = input.to_lowercase().ends_with(".pk3");
-    let (map_entry, map_name) = if is_pk3 {
-        let stem = Path::new(&entry).file_stem().and_then(|s| s.to_str());
-        (entry.clone(), stem.unwrap_or("map").to_string())
+    let (map_entry, data) = if is_pk3 {
+        read_pk3_bsp(path, entry.as_deref())?
     } else {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("map");
-        (format!("maps/{stem}.bsp"), stem.to_string())
+        (
+            paths::map_bsp(stem),
+            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )
     };
+    let bsp = Bsp::parse(&data).map_err(|e| e.to_string())?;
+    let map_name = Path::new(&map_entry)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("map")
+        .to_string();
     let map = MapIdentity::of_bsp(&map_name, &map_entry, &data);
     let player = NoclipPlayer::spawn(&bsp.parsed_entities).map_err(|e| e.to_string())?;
     let mesh = bsp.model_mesh(0).map_err(|e| e.to_string())?;
 
-    println!(
-        "loaded {input}: {} vertices, {} triangles, {} faces skipped",
-        mesh.positions.len(),
-        mesh.indices.len() / 3,
-        mesh.skipped_faces
+    tracing::info!(
+        input = %input,
+        vertices = mesh.positions.len(),
+        triangles = mesh.indices.len() / 3,
+        skipped_faces = mesh.skipped_faces,
+        "map loaded"
     );
     if let Some((mins, maxs)) = mesh.bounds() {
-        println!("world bounds: {mins:?} .. {maxs:?}");
+        tracing::info!(?mins, ?maxs, "world bounds");
     }
     let bsp = Arc::new(bsp);
-    let bomb = if freeplay {
-        None
-    } else {
-        Some(bomb::BombSession::new(bsp.clone(), team, 1).map_err(|e| e.to_string())?)
-    };
     for diagnostic in &bsp.diagnostics {
-        eprintln!("BSP: {diagnostic}");
+        tracing::warn!(%diagnostic, "BSP diagnostic");
     }
     Ok(Some(Options {
         bsp,
-        bomb,
+        team,
+        freeplay,
         mesh,
         player,
         sensitivity,
@@ -1161,27 +1788,165 @@ fn load_world_mesh() -> Result<Option<Options>, String> {
         map,
         record_path,
         screenshot,
+        hud_override,
     }))
 }
 
 fn take_screenshot(options: &Options, shot: &Screenshot) -> Result<(), Box<dyn std::error::Error>> {
-    let content = load_content(&options.game_dirs, options.map_pk3.as_deref());
+    let content = std::sync::Arc::new(load_content(&options.game_dirs, options.map_pk3.as_deref()));
     let mut eye = options.player.position;
     eye[2] += 30.0;
     let angles = options.player.view_angles;
-    headless::screenshot(
+    if options.hud_override.is_none() {
+        return headless::screenshot(
+            &shot.path,
+            &content,
+            &options.bsp,
+            &options.mesh,
+            shot.eye.unwrap_or(eye.to_array()),
+            shot.angles.unwrap_or(angles.to_array()),
+            shot.size,
+            options.fov,
+            options.freeplay,
+        );
+    }
+
+    let (mut layout, _) = hud_layout::layout_path().map_or_else(
+        || (hud_layout::HudLayout::default(), None),
+        |path| hud_layout::HudLayout::load(&path),
+    );
+    if let Some(name) = &options.hud_override {
+        layout.hud = name.trim().to_owned();
+    }
+    let program = load_hud_program(&content, &layout.hud)
+        .or_else(|| load_hud_program(&content, "adem"))
+        .or_else(|| load_hud_program(&content, "default"))
+        .ok_or("no Warsow HUD script is available")?;
+    let mut view_eye = shot.eye.unwrap_or(eye.to_array());
+    let mut view_angles = shot.angles.unwrap_or(angles.to_array());
+    let mut env = hud_runtime::HudEnv::new(shot.size.0 as f32, shot.size.1 as f32);
+    env.toggles = layout.to_hud_toggles();
+    env.time_secs = 0.0;
+    env.fps = 60.0;
+    env.eye = qf_math::Vec3::from_array(view_eye);
+    env.view_angles = view_angles;
+    env.map_name = options.map.name.clone();
+    env.has_minimap_texture = content.has_image(&format!("minimaps/{}", options.map.name));
+    env.minimap_icons = collect_minimap_sites(&options.bsp.parsed_entities);
+    env.teammate_mvp = render::view_projection(
+        view_eye,
+        view_angles,
+        shot.size.0 as f32 / shot.size.1 as f32,
+        options.fov,
+    );
+    if let Some(model) = options.bsp.models.first() {
+        env.world_mins = qf_math::Vec3::from_array(model.mins);
+        env.world_maxs = qf_math::Vec3::from_array(model.maxs);
+    }
+    let mut simulation = if options.freeplay {
+        let entities = MapEntities::spawn_for_gametype(
+            &options.bsp.parsed_entities,
+            &*options.bsp,
+            &qf_sim::entities::Gametype::free_for_all(),
+        );
+        let mut sim = local_sim::LocalSim::new(&options.player, entities);
+        sim.set_asset_manager(content.clone());
+        ClientSim::Freeplay(Box::new(sim))
+    } else {
+        let mut bomb = bomb::BombSession::new(options.bsp.clone(), options.team, 1)?;
+        bomb.set_asset_manager(content.clone());
+        bomb.advance_frame(
+            Duration::from_millis(5016),
+            WalkCommand::default(),
+            &mut weapon_input::WeaponInput::default(),
+        )?;
+        if shot.eye.is_none() && shot.angles.is_none() {
+            (view_eye, view_angles) = bomb.view();
+        }
+        ClientSim::Bomb(Box::new(bomb))
+    };
+    env.eye = qf_math::Vec3::from_array(view_eye);
+    env.view_angles = view_angles;
+    env.teammate_mvp = render::view_projection(
+        view_eye,
+        view_angles,
+        shot.size.0 as f32 / shot.size.1 as f32,
+        options.fov,
+    );
+    let entity_assets = simulation.entity_asset_requirements();
+    env.minimap_items = collect_minimap_items(&options.bsp.parsed_entities, &entity_assets);
+    let inventory = simulation.inventory();
+    let world = headless::ScreenshotWorld {
+        mover_poses: simulation.movers(),
+        entity_assets,
+        static_assets: simulation.static_asset_references(),
+    };
+    if let Some(bomb) = simulation.bomb() {
+        let (alpha, beta) = bomb.team_alive_counts();
+        env.players = bomb.hud_players();
+        env.apply_bomb_state(&hud_runtime::BombState {
+            match_state: bomb.hud.match_state.clone(),
+            team: Some(options.team),
+            score_alpha: bomb.hud.score[0] as i32,
+            score_beta: bomb.hud.score[1] as i32,
+            clock_ms: bomb.hud.clock_ms,
+            alpha_alive: alpha,
+            beta_alive: beta,
+            is_attacker: bomb.hud.attacker,
+            alive: bomb.hud.alive,
+            carrying: bomb.hud.carrying,
+            bomb: bomb.hud.bomb.clone(),
+            progress: bomb.hud.progress,
+        });
+        env.set_vitals(
+            bomb.hud.alive && !bomb.is_spectating(),
+            bomb.hud.health as i32,
+            bomb.hud.armor as i32,
+        );
+    } else {
+        let (health, armor) = simulation.health_armor();
+        env.set_vitals(health > 0, health, armor);
+    }
+    if let Some(inventory) = inventory {
+        env.set_weapon_snapshot(weapon_hud::WeaponSnapshot::from_inventory(&inventory));
+    }
+    env.crosshair = hud_runtime::HudCrosshair {
+        shape: layout.crosshair,
+        color: layout
+            .get(hud_layout::CROSSHAIR)
+            .color
+            .unwrap_or(crate::crosshair::DEFAULT_COLOR),
+    };
+    headless::screenshot_with_hud(
         &shot.path,
-        &content,
+        content,
         &options.bsp,
         &options.mesh,
-        shot.eye.unwrap_or(eye.to_array()),
-        shot.angles.unwrap_or(angles.to_array()),
+        view_eye,
+        view_angles,
         shot.size,
         options.fov,
+        world,
+        program,
+        env,
     )
 }
 
 fn main() {
+    let trace_options = match telemetry::TraceOptions::from_args() {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}\n{USAGE}");
+            std::process::exit(1);
+        }
+    };
+    let _telemetry = match telemetry::Telemetry::init(&trace_options) {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    };
     let options = match load_world_mesh() {
         Ok(Some(map)) => map,
         Ok(None) => return,
@@ -1202,14 +1967,25 @@ fn main() {
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("failed to create event loop: {e}");
+            tracing::error!(error = %e, "failed to create event loop");
             std::process::exit(1);
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
+    let bomb = if options.freeplay {
+        None
+    } else {
+        match bomb::BombSession::new(options.bsp.clone(), options.team, 1) {
+            Ok(bomb) => Some(bomb),
+            Err(error) => {
+                tracing::error!(%error, "failed to create Bomb simulation");
+                std::process::exit(1);
+            }
+        }
+    };
     let mut app = App::new(
         options.bsp,
-        options.bomb,
+        bomb,
         options.mesh,
         options.player,
         options.sensitivity,
@@ -1217,11 +1993,13 @@ fn main() {
         options.map_pk3,
         options.map,
         options.record_path,
+        trace_options.frames,
+        options.hud_override,
     );
     app.fullscreen = options.fullscreen;
     app.fov = options.fov;
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("event loop error: {e}");
+        tracing::error!(error = %e, "event loop error");
         std::process::exit(1);
     }
 }

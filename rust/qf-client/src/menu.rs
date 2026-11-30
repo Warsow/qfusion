@@ -19,8 +19,20 @@ pub enum InputContext {
 pub enum UiAction {
     Resume,
     Quit,
-    /// Open the HUD layout editor.
+    /// Open the Warsow-script HUD settings screen.
+    OpenHudSettings,
+    /// Open the legacy HUD layout editor.
     EditHud,
+    CycleHudPreset,
+    CycleSpeedMode,
+    ToggleHudFps,
+    ToggleHudMinimap,
+    ToggleHudKeys,
+    ToggleHudStrafe,
+    ToggleHudTimers,
+    CycleCrosshairStyle,
+    CycleCrosshairColor,
+    BackToPause,
     /// Join a team or spectate.
     SetTeam(TeamChoice),
     OpenMenu(crate::loadout::MenuId),
@@ -113,7 +125,11 @@ impl Menu {
                     action: UiAction::Resume,
                 },
                 MenuItem {
-                    label: "HUD LAYOUT".into(),
+                    label: "HUD SETTINGS".into(),
+                    action: UiAction::OpenHudSettings,
+                },
+                MenuItem {
+                    label: "LEGACY LAYOUT".into(),
                     action: UiAction::EditHud,
                 },
                 MenuItem {
@@ -124,6 +140,87 @@ impl Menu {
         )
     }
 
+    pub fn hud_settings(layout: &crate::hud_layout::HudLayout, available_huds: &[String]) -> Self {
+        let speed = match layout.show_speed {
+            0 => "OFF",
+            1 => "BOTTOM",
+            2 => "CENTER",
+            _ => "SWAP CLOCK",
+        };
+        let hud = if available_huds
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&layout.hud))
+        {
+            &layout.hud
+        } else {
+            "adem"
+        };
+        Self::new(
+            "HUD SETTINGS",
+            vec![
+                MenuItem {
+                    label: format!("HUD: {}", hud.to_uppercase()),
+                    action: UiAction::CycleHudPreset,
+                },
+                MenuItem {
+                    label: format!("SPEED: {speed}"),
+                    action: UiAction::CycleSpeedMode,
+                },
+                MenuItem {
+                    label: format!("FPS: {}", if layout.show_fps { "ON" } else { "OFF" }),
+                    action: UiAction::ToggleHudFps,
+                },
+                MenuItem {
+                    label: format!(
+                        "MINIMAP: {}",
+                        if layout.show_minimap != 0 {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                    action: UiAction::ToggleHudMinimap,
+                },
+                MenuItem {
+                    label: format!(
+                        "KEYSTATE: {}",
+                        if layout.show_pressed_keys {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    ),
+                    action: UiAction::ToggleHudKeys,
+                },
+                MenuItem {
+                    label: format!(
+                        "STRAFE HUD: {}",
+                        if layout.show_strafe { "ON" } else { "OFF" }
+                    ),
+                    action: UiAction::ToggleHudStrafe,
+                },
+                MenuItem {
+                    label: format!(
+                        "ITEM TIMERS: {}",
+                        if layout.show_item_timers { "ON" } else { "OFF" }
+                    ),
+                    action: UiAction::ToggleHudTimers,
+                },
+                MenuItem {
+                    label: format!("CROSSHAIR: {}", layout.crosshair.style.name()),
+                    action: UiAction::CycleCrosshairStyle,
+                },
+                MenuItem {
+                    label: "CROSSHAIR COLOR".into(),
+                    action: UiAction::CycleCrosshairColor,
+                },
+                MenuItem {
+                    label: "BACK".into(),
+                    action: UiAction::BackToPause,
+                },
+            ],
+        )
+    }
     /// Team join screen; the current choice is marked with `>`.
     pub fn team(current: TeamChoice) -> Self {
         let item = |label: &str, choice: TeamChoice| MenuItem {
@@ -170,6 +267,12 @@ impl Menu {
             self.close();
         } else {
             self.open();
+        }
+    }
+
+    pub fn set_selected(&mut self, index: usize) {
+        if !self.items.is_empty() {
+            self.selected = index.min(self.items.len() - 1);
         }
     }
 
@@ -364,7 +467,7 @@ mod tests {
     fn keys_wrap_and_activate() {
         let mut menu = open_menu();
         assert_eq!(menu.key(MenuKey::Up), None);
-        assert_eq!(menu.selected(), 2);
+        assert_eq!(menu.selected(), 3);
         assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::Quit));
         menu.key(MenuKey::Down);
         assert_eq!(menu.selected(), 0);
@@ -378,7 +481,7 @@ mod tests {
         let (panel, items) = menu.layout(&SCREEN);
         assert!((panel.x + panel.w * 0.5 - 500.0).abs() < 0.01);
         assert!((panel.y + panel.h * 0.5 - 300.0).abs() < 0.01);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         for b in &items {
             assert!(panel.contains([b.x, b.y]));
             assert!(panel.contains([b.x + b.w - 1.0, b.y + b.h - 1.0]));

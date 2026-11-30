@@ -18,6 +18,10 @@ impl WeaponInput {
         self.fire = held;
     }
 
+    pub fn is_firing(&self) -> bool {
+        self.fire
+    }
+
     /// `1`..`9` select the weapons in `WeaponId::ALL` order and `0` the tenth.
     pub fn weapon_for_digit(digit: char) -> Option<WeaponId> {
         let index = match digit {
