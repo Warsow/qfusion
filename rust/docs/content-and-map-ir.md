@@ -8,20 +8,30 @@ All asset parsing and content resolution live in `rust/qf-engine/src/content/` a
 
 | Module | Responsibility |
 |---|---|
+| `content::assets` | Owns mounted `Vfs` state, canonical stock paths, typed asset references, shader loading, and cached CPU-side images, mip chains, and MD3 models. Stock entity models are resolved here so spawning systems and renderers share identical references. Client code shares one `Arc<AssetManager>` through the simulation ECS; GPU caches remain renderer-owned. |
 | `content::vfs` | Case-insensitive virtual filesystem over `.pk3` zip archives (mounted alphabetically; later mounts override earlier ones) and loose filesystem directories (preventing `..` traversal). Shared by world rendering and `qf-audio`. |
 | `content::bsp` | Bounded binary reader for `FBSP` v1 (Qfusion, 18 lumps) and `IBSP` v46/47 (Quake 3, 17 lumps). Validates lump bounds, alignments, cross-lump indices, plane finiteness, and node cycles; `RBSP` is detected and rejected cleanly. |
 | `content::bsp::entities` | Quake entity text parser supporting quoted escapes and line/block comments while preserving file order (`Vec<Entity>`). |
 | `content::bsp::patch` | Bezier curve tessellator shared by world rendering (`RENDER_SUBDIVISIONS = 5`, grouped by `lod_mins`/`lod_maxs` so adjacent patches share edge vertices) and collision (`COLLISION_SUBDIVISIONS = 16` facet generation). |
 | `content::bsp::lightmap` | Decodes baked lightmap blocks (`512x512` for `FBSP`, `128x128` for `IBSP`, light style 0), packs a single 2D `LightmapAtlas`, and remaps surface UVs. |
-| `content::bsp::lightgrid` | Decodes 8-byte `lightgrid` cells (diffuse/ambient RGB + lat/long direction) using `worldspawn` `gridsize` (default `64x64x128`) and performs trilinear `LightGrid::sample` (`R_LightForOrigin`) to light dynamic MD3 props. |
+| `content::bsp::lightgrid` | Decodes `IBSP` 8-byte `dgridlight_t` cells and `FBSP` 30-byte `rdgridlight_t` multi-style cells + `u16` `lightarray` indirection using `worldspawn` `gridsize` (default `64x64x128`), performing trilinear `LightGrid::sample` (`R_LightForOrigin`) to light dynamic MD3 props. |
 | `content::shader` | Parses `scripts/*.shader` across the VFS (first definition wins) and synthesizes implicit diffuse + lightmap shaders for unscripted material names. |
 | `content::image` | Probes `.tga`, `.jpg`, `.png`, and `.ktx` in legacy order; sniffs KTX1 magic bytes even when stored under `.tga`; includes a custom TGA fallback for 24-bit stock images carrying non-zero alpha descriptor bits; decodes KTX1 ETC1/ETC2/BC1–3 (`texture2ddecoder`) and uncompressed 8-bit formats (`ALPHA8`, `LUMINANCE8`, `LUMINANCE8_ALPHA8`, RGB/RGBA/BGR/BGRA); builds 2x2 box-filtered mip chains when KTX mips are incomplete; provides built-in `$whiteimage`, `*black`, `*grey`, and a magenta/dark checkerboard fallback for missing assets. |
 | `content::md3` | Headless `IDP3` v15 MD3 parser decoding frames, attachment tags (`Md3Tag` with `Mat3` orientation), multi-surface triangle meshes, UVs, and packed 16-bit lat/long normals. |
 | `content::map::flags` | Canonical `u32` `CONTENTS_*`, `MASK_*`, and `SURF_*` constants shared across `bsp`, `pmove`, and `qf-client`. |
 
+### ECS Asset Registration
+
+`qf-sim::MapEntities` registers the static stock model/shader/sound catalog as an ECS
+resource and attaches per-entity model requirements during map spawn. Public query
+methods expose `AssetReference` and `EntityAssetRequirements` values in stable
+entity-lump order; Bevy ids remain private. Renderer code consumes these declarations
+to build props and GPU resources, while audio consumes the registered sound paths for
+startup preload. The references are not part of deterministic simulation hashing.
+
 ### Supported Quake / Warsow Shader Subset
 
-`content::shader` supports `map`, `clampmap`, `animmap`, `animclampmap`, `material` (diffuse stage lit by lightmap), `blendfunc` (explicit factor pairs plus `add`, `filter`, `blend`, `decal`, `filterlighting`), `alphafunc` (`GT0`, `LT128`, `GE128`), `rgbgen` (`identity`, `lightingidentity`, `const`, `vertex`, `exactvertex`, `oneminusvertex`, `wave`, `colorwave`, `teamcolor`/`teamcolorwave`), `alphagen` (`identity`, `const`, `vertex`, `wave`, `distanceramp` far value), `tcgen` (`base`, `lightmap`, `environment`, `vector`), `tcmod` (`scroll`, `scale`, `rotate`, `stretch`, `transform`, `turb`), `depthwrite`, `depthfunc`, `polygonoffset`, `cull`, `sort`, `surfaceparm` (`sky`, `nodraw`, `skip`, `trans`, `nonsolid`, `nolightmap`, `fog`, `water`), `skyparms` (far box), and `if`/`endif` conditionals.
+`content::shader` supports `template` (`$1..$N` expansion), `map`, `clampmap`, `animmap`, `animclampmap`, `material` (diffuse stage lit by lightmap), `celshade` (diffuse base map), `blendfunc` (explicit factor pairs plus `add`, `filter`, `blend`, `decal`, `filterlighting`), `alphafunc` (`GT0`, `LT128`, `GE128`), `rgbgen` (`identity`, `lightingidentity`, `const`, `entity`, `vertex`, `exactvertex`, `oneminusvertex`, `wave`, `colorwave`, `teamcolor`/`teamcolorwave`), `alphagen` (`identity`, `entity`, `const`, `vertex`, `wave`, `distanceramp` far value), `tcgen` (`base`, `lightmap`, `environment`, `vector`), `tcmod` (`scroll`, `scale`, `rotate`, `stretch`, `transform`, `turb`), `depthwrite`, `depthfunc`, `polygonoffset`, `cull`, `sort`, `surfaceparm` (`sky`, `nodraw`, `skip`, `trans`, `nonsolid`, `nolightmap`, `fog`, `water`), `skyparms` (far box), and `if`/`endif` conditionals.
 
 Editor-only and deliberately unsupported directives (`qer_*`, `q3map_*`, etc.) are listed in explicit ignore tables so remaining parser warnings highlight genuine content typos.
 

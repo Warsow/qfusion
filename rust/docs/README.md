@@ -13,6 +13,7 @@ The existing C/C++ codebase under `source/` serves as the behavioral and physics
 - **[Client, Rendering, and UI](./client-rendering-and-ui.md)** — `winit` event loop and input routing, `wgpu` world/model/HUD passes, menus, loadout/team screens, HUD layout editor, and TOML configuration.
 - **[Audio](./audio.md)** — Device-free engine `SoundEvent`s, WAV/Ogg decoding, caching, OpenAL-equivalent spatialization, the lock-free 128-voice real-time mixer, and `cpal` output.
 - **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone `networking-poc` protocol spike.
+- **[Performance Profiling and Tracing](./profiling.md)** — Opt-in `profiling` + `tracing-chrome` capture, `wgpu` GPU timestamps, `RUST_LOG` filtering, and real-time audio/determinism constraints.
 
 ---
 
@@ -38,9 +39,9 @@ Outside the main Cargo workspace:
 
 The repository does not vendor Warsow game archives. Runtime tools and optional real-asset tests read an existing Warsow 2.1 installation read-only:
 
-1. **Map input**: `qf-client` accepts either a `.pk3` archive or a raw `.bsp` path. For `.pk3` inputs, `--entry <bsp-path>` selects the map inside the archive and defaults to `maps/wbomb1.bsp`.
+1. **Map input**: `qf-client` accepts either a `.pk3` archive or a raw `.bsp` path and natively loads mounted Warsow `huds/*.hud` scripts; `adem` is the default preset. For `.pk3` inputs, the client automatically selects the sole `maps/*.bsp` entry. Use `--entry <bsp-path>` to override detection or disambiguate an archive containing multiple maps.
 2. **Game archives (`basewsw`)**: Pass one or more `--game-dir <path>` flags to mount every `*.pk3` in each directory in alphabetical order (later archives override earlier ones), followed by the map `.pk3` itself.
-3. **Default search roots**: When `--game-dir` is omitted, the client mounts `C:\Program Files (x86)\Warsow 2.1\basewsw` and `%APPDATA%\Warsow 2.1\basewsw` if present.
+3. **Default search roots**: When `--game-dir` is omitted, the client mounts `C:\Program Files (x86)\Warsow 2.1\basewsw` and `%APPDATA%\Warsow 2.1\basewsw` if present. Maps downloaded through the Warsow client are stored separately under `%APPDATA%\Warsow 2.1\downloads\basewsw` and must be mounted explicitly with `--game-dir`.
 4. **Test environment variables**:
    - `WARSOW_BASEWSW` overrides the default `basewsw` path used by `qf-engine` real-map smoke tests, `entity-survey`, and `qf-movecmp`.
    - `QF_BASEWSW` overrides the `basewsw` path for `qf-audio` headless content tests (`offline_render`).
@@ -69,19 +70,54 @@ cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\m
   --freeplay --screenshot shot.png --shot-size 1920x1080
 ```
 
+### Launching Downloaded Bomb Maps on Windows
+
+The following PowerShell commands launch `cocaine_b2`, `wbomb4`, `emsummer`, and
+`factory_beta` in Bomb and Defuse mode. The stock base archives provide the
+shared textures, shaders, models, and sounds; the downloads directory provides
+community maps and their dependencies.
+
+```powershell
+$base = "C:\Program Files (x86)\Warsow 2.1\basewsw"
+$downloads = "$env:APPDATA\Warsow 2.1\downloads\basewsw"
+
+cargo run -p qf-client --release -- `
+  "$downloads\cocaine_b2.pk3" `
+  --game-dir $base --game-dir $downloads
+
+cargo run -p qf-client --release -- `
+  "$base\map_wbomb4.pk3" `
+  --game-dir $base --game-dir $downloads
+
+cargo run -p qf-client --release -- `
+  "$downloads\map_emsummer_009.pk3" `
+  --game-dir $base --game-dir $downloads
+
+cargo run -p qf-client --release -- `
+  "$downloads\map_factory_beta_003.pk3" `
+  --game-dir $base --game-dir $downloads
+```
+
+For a non-interactive smoke test, append
+`--screenshot map-name.png --shot-size 1280x720` to any command. Append
+`--freeplay` instead when the map should be explored without Bomb and Defuse
+match rules.
+
 ### CLI Options
 
 | Option | Description |
 |---|---|
 | `<map.bsp \| pack.pk3>` | Map file or `.pk3` archive to load. |
-| `--entry <path>` | BSP entry inside a `.pk3` archive (default: `maps/wbomb1.bsp`). |
+| `--entry <path>` | Override automatic BSP selection inside a `.pk3` archive. Required when the archive has multiple `maps/*.bsp` entries. |
 | `--game-dir <dir>` | Repeatable `basewsw` directory to mount for textures, shaders, models, and sounds. |
-| `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |
+| `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |`n| `--hud <name>` | Override `hud.toml` and load a Warsow `.hud` preset (for example `adem`, `default`, `classic`, `spec`, or `default_touch`). With `--screenshot`, renders the scripted HUD into the PNG. |
 | `--team <alpha\|beta>` | Initial team in Bomb and Defuse mode (default: `alpha`). |
 | `--fullscreen` | Start in borderless fullscreen on the active monitor. |
-| `--fov <degrees>` | Horizontal field of view in `(1, 179)` degrees (default: `110`). |
+| `--fov <degrees>` | Horizontal field of view in `(1, 179)` degrees (default: `100`). |
 | `--sensitivity <n>` | Mouse look sensitivity multiplier (default: `3.0`, `0.022` degrees per raw count). |
 | `--record <file.qfrec>` | Start recording walking movement ticks immediately on launch. |
+| `--trace <file.json>` | Write a Chrome/Perfetto trace when built with `--features profile`. |
+| `--trace-frames <N>` | Exit after N redraw frames to produce a bounded trace. Requires `--trace` or `QF_TRACE`. |
 | `--screenshot <out.png>` | Render one offscreen frame and exit. Supports `--shot-eye x,y,z`, `--shot-angles p,y,r`, and `--shot-size WxH` (default `1280x720`). |
 
 ### Controls
@@ -91,7 +127,8 @@ cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\m
 | `W` / `S`, `A` / `D` | Move forward/backward, strafe right/left |
 | `Space` / `C` | Jump / Crouch (walking mode) |
 | `R` / `F` | Fly up / down (spectator noclip mode) |
-| `Right Mouse` or `Left Shift` | Special movement (ground dash, air walljump) |
+| `Right Mouse` | Special movement (ground dash, air walljump) |
+| `Left Shift` or `Right Shift` | Zoom (interpolated 100° to 30° FOV with reduced mouse sensitivity) |
 | Mouse / `Arrow` keys | Look around |
 | `Left Mouse` | Fire current weapon (or re-grab cursor when ungrabbed) |
 | `1`–`9`, `0` / Mouse Wheel | Select weapon directly (`1` Gunblade … `0` Instagun) / cycle owned weapons |
@@ -99,7 +136,7 @@ cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\m
 | `M` *(configurable)* | Open Team Join menu (`Alpha`, `Beta`, `Spectate` noclip) in Bomb mode |
 | `L` *(configurable)* | Open Bomb Loadout menu (2 primaries of `RL`/`LG`/`EB`, 1 secondary of `PG`/`RG`/`MG`/`GL`/`GB`) |
 | `G` / `K` *(configurable)* | Drop bomb / Suicide in Bomb mode |
-| `H` *(configurable)* | Open interactive HUD Layout Editor |
+| `H` *(configurable)* | Open **HUD SETTINGS** (preset, speed mode, FPS, minimap, keystate, strafe, timers, and crosshair style/color) |
 | `B` *(configurable)* | Play UI test sound (`sounds/menu/ok`) / retry audio device init |
 | `F9` | Start / stop `.qfrec` movement recording (freeplay walking ticks) |
 | `F11` or `Alt+Enter` | Toggle borderless fullscreen |
@@ -109,13 +146,15 @@ cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\m
 
 Client-only UI preferences are stored under `%APPDATA%\qfusion` (Windows) or `$XDG_CONFIG_HOME/qfusion` / `~/.config/qfusion` (Linux/macOS):
 
-- `hud.toml` — Per-element visibility, 3x3 screen anchor, margins, scale, RGBA color overrides, and `[crosshair]` shape (`style`, `size`, `thickness`, `gap`).
+- `hud.toml` — Warsow HUD presets (`hud = "adem"`, `spec_hud = "spec"`), runtime toggles (`show_fps`, `show_speed` 0–3, `show_pickup`, `show_item_timers`, `show_strafe`, `show_pressed_keys`, `show_minimap` 0–2, `show_teammates` 0–2), plus legacy per-element placement/color and `[crosshair]` shape (`style`, `size`, `thickness`, `gap`).
 - `keybinds.toml` — `[keys]` overrides for `sound_test`, `drop_bomb`, `suicide`, `loadout_menu`, `team_menu`, and `hud_editor`.
 
 ### Diagnostic Environment Variables
 
 - `QF_SHADER_WARNINGS=1` — Print shader script parser warnings on startup.
 - `QF_DEBUG_SHADERS=1` — Print compiled world draw batches and stage counts.
+- `RUST_LOG=<filter>` — Configure structured diagnostic verbosity; for example `info,qf_client::gpu=debug`.
+- `QF_TRACE=<file.json>` — Enable trace output with a `qf-client` built using `--features profile`.
 
 ---
 

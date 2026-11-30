@@ -32,6 +32,7 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
   - `sounds_for_trigger_event`: Emits world jump-pad sound (`sounds/world/jumppad`) and teleporter exit/entry sounds (`tele_out` at pre-frame origin, `tele_in` at post-frame origin).
   - `SpeakerSet`: Parses `target_speaker` entities (`LOOPED_ON`, `LOOPED_OFF`, `GLOBAL`, `RELATIVE`, `ACTIVATOR`, `attenuation`, `volume`, `noise`), emitting initial ambient loops and `targetname`-triggered toggles/one-shots while reporting malformed speakers as warnings.
   - `MoverSounds`: Parses `func_door`, `func_door_rotating`, and `func_plat` entities (`G_AssignMoverSounds` defaults: `sounds/movers/door_start`, `door_stop`, looping `elevator_move`, plus `noise_start`/`noise_stop`/`noise` overrides and `silent`). Tracks per-frame `MoverPose` deltas (`0.1 s` idle threshold) to emit positioned start/move/stop `SoundEvent`s at brush-model centers (`ATTN_STATIC`) without adding audio state to `Sim`.
+  - `WeaponSounds` & `sound_for_pickup_event`: Translates `WeaponEvent`s, live `Projectile`s, and local `Inventory` transitions into weapon fire sounds, weapon switch (`weapon_switch`) and empty-ammo clicks (`weapon_noammo`), Lasergun fire/continuous hum/stop (`laser_strong_fire` / `laser_strong_hum` / `laser_strong_stop`), moving projectile flyby loops (`rocket_fly_strong`, `plasmagun_strong_fly`), grenade bounce sounds (`gren_strong_bounce*`), impact/ricochet/explosion sounds (with Riotgun pellet and damage hit-ding coalescing), and item pickup/respawn sounds.
 
 ---
 
@@ -54,6 +55,7 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 
 - Local player `pmove` sounds and `TriggerEvent` sounds.
 - `MoverSounds` transitions from live `MoverPose`s.
+- `WeaponSounds` fire, switch, no-ammo, Lasergun hum/stop, moving projectile flyby loops, grenade bounces, weapon impacts/explosions, hit confirmation dings, and freeplay item pickup/respawn sounds.
 - Bomb-site detonation blasts (`GameSound::play_explosions` -> `sounds/weapons/rocket_strong_explosion` at `ATTN_NORM`).
 - On-demand UI test sound (`B` -> `sounds/menu/ok`), retrying `AudioDevice::start_default()` if no audio device was available at startup.
 

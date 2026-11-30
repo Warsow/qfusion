@@ -14,15 +14,18 @@
    - `WeaponInput` (`weapon_input.rs`) treats fire (`Left Mouse`) as level-triggered and weapon selection (`1`–`9`/`0`) or scroll-wheel cycling as one-shot commands consumed on the first tick of the next frame that executes at least one 8 ms step.
    - When a menu or the HUD editor is active (`ui_active()`), cursor grab is released, held weapon fire is cleared, and neutral movement commands are fed to the simulation while ticks continue advancing.
 
-2. **Fixed-tick simulation runners**:
-   - **Bomb and Defuse (default — `bomb.rs`)**: `BombSession` owns a `GameHost` (`BOMB_SCRIPT` on `Sim`), converts frame `elapsed` time into whole 8 ms ticks via a `Duration` remainder accumulator, applies pre-round/dead movement locks (`LOCKED_SPEED = 100`, dash/jump/walljump masked), steps `GameHost::tick()`, drains `SimEvent`s and `GameEvent`s (spawns, explosions, match announcements), and reads published per-tick `BombHud` values.
-   - **Freeplay (`--freeplay` — `local_sim.rs`)**: `LocalSim` owns a `Sim` directly with `LOCAL_SLOT = 0` initialized with all 10 weapons at max ammo, steps 8 ms ticks from its `Duration` accumulator, syncs teleporter view-angle rewrites, and optionally logs `TickLogEntry` records for `.qfrec` movement recordings.
+2. **One fixed-tick simulation world**:
+   - `App` instantiates a **single active mode owner**: `BombSession` for Bomb and Defuse or `LocalSim` for `--freeplay`, never both simultaneously. The inactive world and its accumulator are not constructed.
+   - `BombSession` owns `GameHost` (`BOMB_SCRIPT` on `Sim`), converts frame `elapsed` into whole 8 ms ticks, applies pre-round/dead movement locks, drains `SimEvent` / `GameEvent`, and reads lazy published `BombHud` values. `LocalSim` owns a direct `Sim` with `LOCAL_SLOT = 0`, every weapon at max ammo, teleporter look synchronization, and optional `.qfrec` tick logging.
+   - Both modes expose the same authoritative ECS snapshot/event contract to rendering and audio. Startup mounts content once and stores the shared `Arc<AssetManager>` in `AssetRegistry`, so the active simulation, `ModelRenderer`, and `GameSound` use the same CPU-side asset manager rather than separate content interpretations.
 
 ---
 
 ## `wgpu` Rendering Pipeline
 
 `Renderer` (`render.rs`) renders each frame in two passes on a `wgpu` surface configured with `PresentMode::AutoVsync`:
+
+Per-frame world, model, effect, and HUD data is assembled into persistent scratch vectors where needed and uploaded through a reusable `StagingBelt`. Its mapped chunks are recycled after GPU completion, so dynamic uploads no longer allocate transient queue-write staging buffers on every frame.
 
 ### 1. 3D World & Model Pass (`begin_world_pass`)
 
@@ -33,24 +36,31 @@
   - Applies depth bias on shaders declaring `polygonoffset` so wall/floor decals do not shimmer against base geometry.
   - Draws 6-face far skyboxes (`SKY_SIZE = 4096`) when a map references `SURF_SKY` / `skyparms`.
   - Renders inline brush submodels (`*1..*N`) at their live `MoverPose` transforms each frame.
-- **`ModelRenderer` (`model_render.rs`, `item_models.rs`, `model.wgsl`)**:
-  - Maps entity classnames (`weapon_*`, `ammo_*`, `item_armor_*`, `item_health_*`, `item_quad`, `item_warshell`, `team_ctf_*flag`, `misc_capture_area_indicator`) to stock `.md3` paths.
+- **`ModelRenderer` (`model_render.rs`, `model.wgsl`)**:
+  - Consumes ECS-derived `EntityAssetRequirements` for map props instead of maintaining an independent item classifier. These requirements carry stock/explicit `.md3` references, linked attachments, placement, animation hints, and authoritative `visible` state; pickup items therefore disappear and respawn from simulation `EntityVisible` updates with no client-only timer shadow.
+  - Renders dynamic `DynamicModelId` ECS entities as on-demand `DynamicProp`s. This replaces the old hardcoded `DYNAMIC_WORLD_MODELS` table, including the dropped/planted/armed Bomb model, while preserving the normal placement, attachment, visibility, and light-sampling path.
   - Animates pickup items with legacy spin (`90°/s`) and vertical bob (`±3` units at `0.5 Hz`) while keeping flags and bomb-site indicators stationary.
-  - Samples directional + ambient lighting at `origin + (0, 0, 16)` from `bsp.lightgrid` (`LightGrid::sample`).
-  - Toggles per-entity visibility from `PickupView` (`pickup_view.rs`) as items are picked up and respawn.
+  - Builds multi-stage surface draws, samples directional + ambient lighting at `origin + (0, 0, 16)` from `bsp.lightgrid` (`LightGrid::sample`) with the `RF_MINLIGHT` ambient floor (`0.1`) on lit stages while keeping additive/glow stages fullbright, and interleaves opaque models before translucent world geometry and blended models after it.
+- **`FxRenderer` (`fx.rs`, `fx_render.rs`, `fx.wgsl`)**:
+  - Loads 3D projectile models from `SimView::projectile_views`, whose `ShotAssets` fields provide the model path, optional-model flag, and loop sound. Impact `.md3` models (`models/weapon_hits/...`), animated explosion/ring/smoke/flare billboard sprites, and view-aligned beam/tracer shaders are resolved through the same stock asset registry; unavailable optional projectile models use the existing corona fallback.
+  - Evaluates multi-stage shader `animmap` frames, `tcmod` transforms, and `rgbgen`/`alphagen` waveforms against per-effect age (`shaderTime`) and renders depth-tested against the reversed-Z world buffer.
 
 ### 2. 2D Overlay Pass (`HudPass`, `hud.wgsl`)
 
-Draws a single alpha-blended `Canvas` of pixel-space colored `Rect`s (`HudVertex`) over the swapchain view without depth testing. Every 2D element—5x7 bitmap text (`hud.rs`), HUD counters, weapon bar, crosshair, bomb status, menus, the HUD editor, and projected placeholder weapon FX (`fx.rs` world-projected tracers, projectile dots, and expanding impact flashes)—emits `Rect`s into this one pass.
+Draws a single alpha-blended `Canvas` of pixel-space colored `Rect`s (`HudVertex`) over the swapchain view without depth testing. Every 2D element—5x7 bitmap text (`hud.rs`), HUD counters, weapon bar, crosshair, bomb status, menus, and the HUD editor—emits `Rect`s into this one pass.
+
+### ECS-Driven Audio (`game_sound.rs`)
+
+`GameSound::from_ecs` initializes `qf-audio` from the active simulation's ECS queries: static sound references, `SpeakerComp` sounds/initial loop events, `speaker_warnings()`, and `MoverSoundComp` specs. It no longer reparses `&bsp.parsed_entities`; speaker activation, loop toggles, and one-shots arrive as simulation `SoundEvent`s. Pickup sounds are generated from `SimEvent::Pickup`, and projectile loop sounds use `ProjectileView::loop_sound`. The audio cache shares the simulation's `Arc<AssetManager>` from `AssetRegistry` with the renderer.
 
 ### Headless Offscreen Screenshot (`headless.rs`)
 
-Passing `--screenshot <out.png>` creates a windowless `wgpu` instance/device, renders `WorldRenderer` + `ModelRenderer` into an `Rgba8Unorm` render target with a `Depth32Float` attachment, maps a row-padded readback buffer, and writes a PNG—allowing visual regression checks in environments without a display server.
+Passing `--screenshot <out.png>` creates a windowless `wgpu` instance/device, renders `WorldRenderer` + `ModelRenderer` + `FxRenderer` into an `Rgba8Unorm` render target with a `Depth32Float` attachment, maps a row-padded readback buffer, and writes a PNG—allowing visual regression checks in environments without a display server. When `--hud <name>` is also supplied, the same offscreen frame executes the script and renders `HudModelPass` plus `HudPass`; plain screenshots remain world-only.
 
 ### Planned Rendering Evolution
 
 - **Visibility & batching**: Consume BSP PVS cluster tables and CPU frustum culling before draw submission, instrumented alongside GPU pass timings to hold **144 FPS typical combat / 120 FPS 1% lows** at 1080p on RTX 2080-class Vulkan 1.2 / DirectX 12 / Metal GPUs.
-- **Dynamic lighting & effects**: Add dynamic lights (evaluating simple forward lights before introducing forward+/clustered shading), replace `fx.rs` 2D-projected placeholders with 3D beams, projectiles, decals, and depth-tested transparent particles, and render first-person viewweapons and skeletal player models (`skm` / MD3).
+- **Dynamic lighting & effects**: Add dynamic lights (evaluating simple forward lights before introducing forward+/clustered shading), surface decals and soft particles, and render first-person viewweapons and skeletal player models (`skm` / MD3).
 - **Developer overlays**: Add feature-gated `egui` inspection panels in a separate debug pass (never replacing the native HUD/menus).
 
 ---
@@ -68,13 +78,17 @@ Passing `--screenshot <out.png>` creates a windowless `wgpu` instance/device, re
 
 Menus support both mouse hover/click and keyboard (`Up`/`Down`/`Enter`/`Esc`) and emit `UiAction` values:
 
-- **Pause Menu (`Esc`)**: `RESUME`, `HUD LAYOUT` (opens `HudEditor`), `QUIT`.
+- **Pause Menu (`Esc`)**: `RESUME`, `HUD SETTINGS`, `LEGACY LAYOUT` (opens `HudEditor`), `QUIT`.
 - **Team Join (`M` in Bomb mode)**: `ALPHA`, `BETA`, `SPECTATE` (enables `Noclip` free-flight and keeps the spectator out of active round elimination).
 - **Bomb Loadout (`L` in Bomb mode)**: Chooses a primary weapon pair (`RL + EB`, `RL + LG`, or `EB + LG`) and secondary weapon (`PG`, `RG`, `MG`, `GL`, `GB`), issuing `primary` and `secondary` commands to `GameHost` (applied immediately in pre-round or on the next round spawn).
 
-### Interactive HUD Layout Editor (`hud_editor.rs`)
+### HUD Settings Menu (`menu.rs`)
 
-Opened via **`H`** (or `Pause -> HUD LAYOUT`):
+**`H`** or **`Pause -> HUD SETTINGS`** opens a mouse/keyboard menu whose selection stays on the edited row. It cycles discovered presets, speed placement (`OFF`, `BOTTOM`, `CENTER`, `SWAP CLOCK`), FPS, minimap, keystate, strafe HUD, item timers, crosshair style, and a Green/White/Cyan/Yellow/Red/Magenta crosshair palette. Changes are immediately applied and persisted to `hud.toml`; changing the preset reloads and logs the active program and precaches its images.
+
+### Interactive Legacy HUD Layout Editor (`hud_editor.rs`)
+
+Opened from **`Pause -> LEGACY LAYOUT`**:
 
 - Click and drag movable elements (`UPS`, `FPS`, `RECORD`, `WEAPONS`, `AMMO`) anywhere on screen; elements automatically snap their `Anchor` (`Left`/`Center`/`Right` × `Top`/`Middle`/`Bottom`) and compute logical margins.
 - Keyboard shortcuts: `Tab` / `Shift+Tab` cycle elements, `E` toggles visibility, `+`/`-` adjusts scale (`0.5..=4.0`), `c`/`C` cycles color presets, `r` resets selected element, `R` resets all, `Enter` saves to `hud.toml`, `Esc` cancels and restores the prior layout.
@@ -84,5 +98,5 @@ Opened via **`H`** (or `Pause -> HUD LAYOUT`):
 
 Stored in `%APPDATA%\qfusion` (Windows) or `$XDG_CONFIG_HOME/qfusion` / `~/.config/qfusion` (Unix):
 
-- **`hud.toml`**: Serializes `HudLayout` (`[elements.<name>]` + `[crosshair]`). Missing files, partial tables, or out-of-range/non-finite numbers sanitize cleanly back to per-field defaults.
+- **`hud.toml`**: Serializes `HudLayout`, including `hud`, `spec_hud`, FPS/speed/pickup/timer/strafe/keystate/minimap/teammate toggles, `[elements.<name>]`, and `[crosshair]`. Missing files, partial tables, blank preset names, and invalid numeric modes sanitize to safe defaults; `show_speed` is `0..=3`, while minimap and teammate modes are `0..=2`.
 - **`keybinds.toml`**: Maps `[keys]` (`sound_test`, `drop_bomb`, `suicide`, `loadout_menu`, `team_menu`, `hud_editor`) to single graphic ASCII characters; duplicate bindings warn and revert the later action in `Action::ALL` order to its default key.

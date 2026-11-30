@@ -10,9 +10,9 @@ All gameplay simulation lives in `rust/qf-engine` (`simulation` and `game` modul
 
 `MapEntities` (`rust/qf-engine/src/simulation/entities/mod.rs`) owns a private `bevy_ecs::World`. `Sim` (`rust/qf-engine/src/simulation/sim.rs`) wraps `MapEntities` as the single simulation entry point used by `qf-client` (`LocalSim`), `GameHost` (`BombSession` and headless tests), and replay harnesses:
 
-- Players are addressed externally by dense **`u8` slot IDs** (`Slot(u8)` component).
-- Map entities are addressed externally by **BSP entity-lump index** (`usize`, stored in `LumpIndex` and indexed in `Registry::by_lump`), matching legacy edict numbering.
-- Projectiles carry deterministic monotonic `u32` IDs (`ShotIds` resource).
+- Players are addressed externally by dense **`u8` slot IDs** (`Slot(u8)` component). The slot entity is the single authority for `TeamC`, `Health`, `Armor`, `PlayerStats`, `Walker`, `Inventory`, `WeaponCmd`, `Alive`, and `Noclip`; `MovementLock` is a world resource. `GamePlayer(Player)` and the former `sync_gametype_to_physics` / `sync_physics_to_gametype` bridge no longer exist, while `Roster` reads and writes these components directly.
+- Map entities are addressed externally by **BSP entity-lump index** (`usize`, stored in `LumpIndex` and indexed in `Registry::by_lump`), matching legacy edict numbering. Script-created world props instead use stable `DynamicModelId` values.
+- Projectiles carry deterministic monotonic `u32` IDs (`ShotIds` resource) and stay as ECS `Shot` entities while alive. Each also carries immutable `ShotAssets` metadata used by `ProjectileView`.
 - `bevy_ecs::Entity` IDs never cross the public API and are never included in state hashes.
 
 ### The `MapTick` Schedule
@@ -24,8 +24,8 @@ Phase::Movement  ->  Phase::Weapons  ->  Phase::Touch  ->  Phase::Movers  ->  Ph
 ```
 
 1. **`Phase::Movement` (`players::movement`)**: Iterates players in ascending `Slot` order. If `Noclip(true)` is set on the slot, steps `NoclipPlayer`; otherwise constructs a `MoverWorld` over static collision + current `MoverPose`s and runs `WalkPlayer::step_with_outcome` with `TouchHook` (`PmoveTouch`). Records touched mover brush models (`movers::touched_by_player`) and stores `LastTick`.
-2. **`Phase::Weapons` (`weapons::step`)**: Collects slot-ordered `Combatant` snapshots (`Walker` pose/angles, `Alive`, `Inventory`, `WeaponCmd`), steps `game::firing::Weapons` against `MoverWorld` using `SimRng` + `Level.tick`, writes updated `Inventory`, consumed one-shot select/cycle inputs, and knockback velocity impulses back to player entities, synchronizes `Shot` projectile entities, and appends `WeaponEvent`s to `Outbox`.
-3. **`Phase::Touch` (`thinks` -> `touch_pass`)**: Executes due entity thinks (`trigger_always`, `target_delay`, scheduled actions) and volume touches when invoked outside `pmove` (for example `MapEntities::think`). During player walking ticks, thinks and trigger touches execute inside `TouchHook` at the legacy `PMoveTouchTriggers` point of `pmove`.
+2. **`Phase::Weapons` (`weapons::step`)**: Collects slot-ordered `Combatant` snapshots (`Walker` pose/angles, `Alive`, `Inventory`, `WeaponCmd`), steps firing against `MoverWorld` using `SimRng` + `Level.tick`, writes inventory/input/impulses back to the same player entities, and appends `WeaponEvent`s to `Outbox`. Surviving `Shot` projectile entities are stepped **in place in ascending `Shot.id` order**; expired/impacting entities are despawned and fresh shots receive `ShotAssets`. There is no per-tick projectile `Vec` reconstruction/diffing pass. `SimView::projectile_views` exposes the authoritative shot plus `model`, `optional_model`, and `loop_sound` metadata.
+3. **`Phase::Touch` (`thinks` -> `pickups::step` -> `touch_pass`)**: Runs due thinks/target actions, deterministically respawns due `PickupItem` entities, checks pickup/player bounds against authoritative ECS `Health`, `Armor`, `Inventory`, and `PlayerStats`, toggles `EntityVisible`, emits `SimEvent::Pickup`, and processes volume touches when invoked outside `pmove`. During player walking ticks, trigger thinks and volume touches also execute inside `TouchHook` at the legacy `PMoveTouchTriggers` point of `pmove`.
 4. **`Phase::Movers` (`movers_step`)**: Runs mover team thinks and linear/angular pushers (`movers::step`), carrying riders standing on movers, pushing overlapping players, and reversing or crushing on blocked moves (`TriggerEvent::Crush`).
 5. **`Phase::Finish` (`finish`)**: Clears transient per-run flags (`Run`) at the end of the schedule.
 
@@ -35,10 +35,10 @@ Because `PmoveWorld` and `BrushModels` are borrowed from the caller for a single
 
 Cross-platform bit-exactness across Windows, Linux, and macOS is enforced by design:
 
-- **Order independence**: `bevy_ecs` query iteration order is never trusted. Players sort by `Slot`; map entities iterate via `Registry::by_lump` or sort by `LumpIndex`; projectiles sort by `Projectile::id`; script-visible maps use `BTreeMap`/`BTreeSet` (or sorted Rhai `Map` keys).
+- **Order independence**: `bevy_ecs` query iteration order is never trusted. Players sort by `Slot`; map entities iterate via `Registry::by_lump` or sort by `LumpIndex`; pickups use lump order and projectiles are stepped and exposed by `Shot.id`; dynamic models sort by `DynamicModelId`; script-visible maps use `BTreeMap`/`BTreeSet` (or sorted Rhai `Map` keys).
 - **Substream RNG**: `Rng` (`game/rng.rs`) is an `xorshift64*` generator with `Rng::substream(seed, tick, purpose)` (`SimRng` resource), isolating weapon spread (`RNG_PURPOSE_FIRE`) and script randomness (`ScriptRng`) so adding or reordering systems cannot shift unrelated random draws.
 - **Canonical state hashing & logs**:
-  - `MapEntities::state_hash` (`entities/hash.rs`) computes a 64-bit FNV-1a digest over `Level` (`time_ms`, `tick`, `gravity.to_bits()`), `ScriptRng`, every lump slot's components, canonical `Mover` states, `Occupants`, `Outbox`, slot-ordered player components (`Cmd`, `Walker`, `Inventory`, `WeaponCmd`, `Alive`), and `Shot` projectiles.
+  - `MapEntities::state_hash` (`entities/hash.rs`) computes a 64-bit FNV-1a digest over `Level` (`time_ms`, `tick`, `gravity.to_bits()`), `ScriptRng`, every lump slot's components (including `PickupItem`, `EntityVisible`, speaker loop state), canonical `Mover` states, `Occupants`, `Outbox`, slot-ordered player components (`TeamC`, `Health`, `Armor`, `PlayerStats`, `Cmd`, `Walker`, `Inventory`, `WeaponCmd`, `Alive`, `Noclip`), `Shot` projectiles, and `DynamicModelId`/`Placement`/assets/visibility world models.
   - `Sim::start_log` / `SimLog::replay` records every input op and per-tick `state_hash`, failing on the exact tick index if a replay diverges.
   - `GameHost::state_hash` and `game::replay::GameLog` (`qfusion-game-recording 1`) extend this across match joins, team changes, commands, damage, Rhai `ScriptState`, and periodic hash checkpoints.
 
@@ -48,16 +48,22 @@ Cross-platform bit-exactness across Windows, Linux, and macOS is enforced by des
 
 ### Spawn Filtering
 
-`MapEntities::spawn_for_gametype` (`entities/spawn.rs`) mirrors legacy `G_CanSpawnEntity` filtering (`notfree`, `notduel`, `notteam`, `gametype`, `not_gametype`). `MapEntities::spawn` uses free-for-all rules (used by `qf-client --freeplay`), while `GameHost` spawns with `Gametype::bomb()` (team-based). `info_null` and `info_camp` are discarded at spawn.
+`MapEntities::spawn_for_gametype` (`entities/spawn.rs`) mirrors legacy `G_CanSpawnEntity` filtering (`notfree`, `notduel`, `notteam`, `gametype`, `not_gametype`). `MapEntities::spawn` uses `Gametype::free_for_all()` with `spawn_pickups = true`, so `weapon_*`, `ammo_*`, and `item_*` map entries become direct ECS pickup entities. `GameHost` uses `Gametype::bomb()` with `spawn_pickups = false`; those entries remain in `MapEntities` but their pickup components are disabled and `EntityVisible(false)` hides their models. `info_null` and `info_camp` are discarded at spawn.
 
 ### Supported Triggers, Targets, and Movers
 
 | Category | Supported Classnames | Behavior Summary |
 |---|---|---|
 | Touch & logic triggers | `trigger_push`, `trigger_teleport`, `trigger_hurt`, `trigger_multiple`, `trigger_once`, `trigger_counter`, `trigger_always`, `trigger_relay` | Jump pads (aimed at `target` or `angles`/`speed`, `PUSH_ONCE`, `wait`), teleporters (`SPECTATOR` flag, preserves horizontal speed, sets angles + `PMF_TIME_TELEPORT`, runs `KillBox` telefrag check), hurt volumes (`START_OFF`, `TOGGLE`, `SLOW`, `KILL`, `FALL`), counters, relays. |
-| Target actions | `target_relay`, `target_delay`, `target_kill`, `target_print`, `target_teleporter`, `func_killbox` | Trigger chains (`target` / `targetname` / `killtarget` / `message`), timed `Think` delays, forced kill/teleport, telefrag volume. |
+| Target actions | `target_relay`, `target_delay`, `target_kill`, `target_print`, `target_teleporter`, `target_speaker`, `func_killbox` | Trigger chains (`target` / `targetname` / `killtarget` / `message`), timed `Think` delays, forced kill/teleport, telefrag volume, and ECS speaker activation. `target_speaker` owns `SpeakerComp` plus `UseKind::Speaker`; `G_UseTargets` toggles loops or emits a one-shot `SimEvent::Sound(SoundEvent)`. |
 | Inert markers | `worldspawn`, `target_position`, `info_notnull`, `target_push`, `misc_teleporter_dest`, `info_teleport_destination`, `trigger_gravity` | Spatial aim/destination markers (spawned without warnings; `trigger_gravity` is inert because `pmove` does not read per-edict gravity). |
-| Brush movers | `func_door`, `func_door_rotating`, `func_plat`, `func_button`, `func_rotating` | Port of `g_func.cpp` + `SV_Physics_Pusher`: door speed/wait/lip/dmg/health (`damage_mover`)/team chains/`START_OPEN`/`CRUSHER`/`TOGGLE`/80-unit auto trigger field; plat height/lip/trigger field; touch-pressed buttons firing `target`; continuous/toggled rotating brushes with accel/decel. |
+| Brush movers | `func_door`, `func_door_rotating`, `func_plat`, `func_button`, `func_rotating`, `func_explosive`, `func_wall` | Port of `g_func.cpp`, `g_misc.cpp`, and `SV_Physics_Pusher`: door speed/wait/lip/dmg/health (`damage_mover`)/team chains/`START_OPEN`/`CRUSHER`/`TOGGLE`/80-unit auto trigger field; plat height/lip/trigger field; touch-pressed buttons firing `target`; continuous/toggled rotating brushes with accel/decel; solid/destructible `func_explosive` site props (`TRIGGER_SPAWN`, delayed detonation, round reset) and toggleable `func_wall` brushes. Supported movers may carry `MoverSoundComp` specifications. |
+
+Malformed audio-only `target_speaker` entries are not live behavior entities; their diagnostics are retained in `speaker_warnings()`. `GameSound::from_ecs` consumes the ECS speaker sounds, initial loop events, warnings, and mover sound specs without re-parsing the BSP entity array.
+
+### Dynamic World Models
+
+`MapEntities`/`Sim` support runtime world props as ECS entities with `DynamicModelId`, `Placement`, `EntityAssets`, and `EntityVisible`; they participate in `state_hash` and deterministic dynamic-model views. Rhai exposes `g.set_world_model(id, model, origin, yaw)` and `g.clear_world_model(id)`. `GameHost` automatically synchronizes the Bomb objective model (carried/dropped/planted/armed) after relevant hooks, including round and reload transitions, while the client renders the resulting models as on-demand `DynamicProp`s.
 
 ### Intentional Deviations & Current Limits
 
@@ -76,7 +82,7 @@ Cross-platform bit-exactness across Windows, Linux, and macOS is enforced by des
 `Gunblade` (infinite ammo, projectile blast), `Machinegun` (hitscan), `Riotgun` (multi-pellet spread hitscan), `GrenadeLauncher` (gravity + bouncing projectile), `RocketLauncher` (linear splash projectile), `Plasmagun` (rapid splash projectile), `Lasergun` (850-unit continuous beam), `Electrobolt` (high-damage rail hitscan), `Shockwave`, and `Instagun`.
 
 - **`Inventory`**: Tracks owned weapons, ammo counts capped at `ammo_max`, `WeaponState` (`Ready`, `SwitchingDown`, `SwitchingUp`, `Reloading` with `UP_MS = 50` / `DOWN_MS = 50` and `refire_ms`), pending weapon switch requests, and scroll-wheel cycling.
-- **`Weapons::step`**: Pure function of `(&mut [Combatant], &dyn PmoveWorld, seed, tick, dt_ms)`. Resolves hitscan rays against both world/mover geometry and live player AABBs (`±16 × ±16 × -24..40`), steps projectiles (`PROJECTILE_PRESTEP = 16`, grenade gravity `800` and bounce restitution `0.5`, 10 s max age), computes linear splash falloff and knockback (`1000 * knockback / 200`, capped at `200`), and emits `WeaponEvent::{Fired, Tracer, Projectile, Impact, Damage}`.
+- **`Weapons` firing and projectile stepping**: The firing pass is a pure function over slot-ordered `Combatant` snapshots plus `PmoveWorld`, seed, tick, and `dt_ms`. It resolves hitscan rays against world/mover geometry and live player AABBs (`±16 × ±16 × -24..40`), computes splash falloff and knockback (`1000 * knockback / 200`, capped at `200`), and emits `WeaponEvent::{Fired, Tracer, Projectile, Impact, Damage}`. The ECS weapon system then steps existing `Shot` entities and fresh launches in deterministic ID order with `PROJECTILE_PRESTEP = 16`, grenade gravity `800`, bounce restitution `0.5`, and 10 s max age; it mutates survivors and despawns only impacts/expiry rather than rebuilding and diffing projectile vectors. `ShotAssets` carries the model path, optional-model flag, and loop sound exposed through `ProjectileView`.
 
 ### Combat & Armor Math (`game::combat`)
 
@@ -86,7 +92,7 @@ Cross-platform bit-exactness across Windows, Linux, and macOS is enforced by des
 
 `ITEM_DEFS` defines 30 world placeable items across weapons (5 s respawn), ammo boxes (20 s), Green/Yellow/Red armor and shards (25 s, tier ceilings 100/125/150/200), small/medium/large/mega/ultra health (15/20/40 s, overheal up to 200 where `ignore_max` is set), and powerups (`Quad`, `Warshell`, `Regen`, 90 s).
 
-Currently `Pickups` is a pure standalone state machine (`from_entities`, `update`, `touch`) exercised by engine unit tests, `world-audit`, and `qf-client::pickup_view` (for hiding taken MD3 models in freeplay). Bomb and Defuse intentionally disables map item pickups (`spawnableItemsMask = 0`).
+Map pickups are authoritative ECS state, not client shadows. During spawn, each supported map item receives `PickupItem` and `EntityVisible(bool)` (`Gametype::free_for_all()` enables pickups; `Gametype::bomb()` leaves disabled item models hidden). In `Phase::Touch`, `pickups::step` performs deterministic respawn checks and player touches in lump/slot order, applies item definitions directly to the player's `Health`, `Armor`, `Inventory`, and `PlayerStats`, switches visibility, and queues `SimEvent::Pickup`. `ModelRenderer` consumes that visibility through `EntityAssetRequirements.visible`, and `GameSound` consumes pickup events. The client-only `PickupView` (`pickup_view.rs`) shadow is retired.
 
 ---
 
@@ -98,15 +104,15 @@ Currently `Pickups` is a pure standalone state machine (`from_entities`, `update
 
 - **Hooks**: `init(g)` and `tick(g)` (required); `start_match(g)`, `on_player_joined(g, id)`, `on_team_change(g, id, team)`, `on_command(g, id, name, args)`, `on_damage(g, victim, attacker, amount)`, `hud(g, id)`, and `on_reload(g, old_version)` (optional).
 - **Tick execution (`GameHost::tick`)**:
-  1. Steps `Sim::tick` (`sync_gametype_to_physics` -> `MapTick` schedule -> `sync_physics_to_gametype`).
+  1. Steps `Sim::tick` directly on the same ECS world; players already own their authoritative gameplay and physics components, so no pre/post-tick synchronization pass exists.
   2. Drains `SimEvent`s, converting weapon `Damage`, `TriggerEvent::Hurt`, `Crush`, `Kill`, and `Telefrag` into `DamageRequest`s and forwarding `TriggerEvent::Used` as `"use"` `GameEvent`s.
   3. Dispatches each `DamageRequest` synchronously to the script's `on_damage` hook.
   4. Runs the script's `tick(g)` hook.
-  5. Calls `publish_hud()`, caching each player's `BTreeMap<String, Value>` in `Roster` (`HudState`) so rendering never invokes Rhai at frame rate.
+  5. Invalidates `Roster`'s `HudState` cache with `clear_hud()`. `GameHost::hud` and `GameHost::with_hud` then lazily evaluate and cache `hud(g, id)` on demand, at most once per tick per queried player; unqueried players never run the HUD hook.
 - **Sandbox & Fault Policy**: `sandboxed_engine()` uses `Engine::new_raw()` with core/arithmetic/logic/string/math/array/map/iterator/fn packages only, disables `eval`, caps operations at `2_000_000` per hook, expression depths at `128/64`, call levels at `32`, strings at 64 KiB, arrays at 16K elements, and maps at 4K entries. Hook overruns or runtime errors increment `faults()`, emit a `script_fault` `GameEvent`, and disable the host if `set_fault_limit` is reached. `reload_script` recompiles and swaps the AST between ticks while preserving `this` (`ScriptState`).
 - **Script API (`g.*`)**:
   - Clock & RNG: `g.now()` (`tick * 8` ms), `g.rand(count)`.
-  - Map & spatial: `g.entities()`, `g.explosives(target)` (`target_explosion` / `func_explosive` blast descriptors), `g.trace(start, end, mins, maxs)`, `g.los(from, to)`, `g.in_world(point)`, `g.radius_damage(origin, radius, damage, falloff)` (all tracing through `MoverWorld`), `g.use_entity(index)`, `g.fire_targets(index)`.
+  - Map & spatial: `g.entities()`, `g.explosives(target)` (`target_explosion` / `func_explosive` blast descriptors), `g.trace(start, end, mins, maxs)`, `g.los(from, to)`, `g.in_world(point)`, `g.radius_damage(origin, radius, damage, falloff)` (all tracing through `MoverWorld`), `g.use_entity(index)`, `g.fire_targets(index)`, `g.set_world_model(id, model, origin, yaw)`, and `g.clear_world_model(id)`.
   - Players & inventory: `g.player_count()`, `g.team(id)`, `g.set_team(id, t)`, `g.alive(id)`, `g.health(id)`, `g.set_health(id, v)`, `g.armor(id)`, `g.set_armor(id, v)`, `g.origin(id)`, `g.velocity(id)`, `g.forward(id)`, `g.spawn_at(id, origin, yaw)`, `g.ghost(id)`, `g.apply_damage(id, amount)`, `g.stat(id, k)`, `g.set_stat(id, k, v)`, `g.clear_weapons(id)`, `g.give_weapon(id, name, ammo)`, `g.select_weapon(id, name)`, `g.weapon(id)`, `g.ammo(id, name)`, `g.set_movement_locked(locked)`, `g.emit(kind, map)`.
   - Vector/parse helpers: `to_num`, `vadd`, `vsub`, `vscale`, `vdot`, `vlen`, `vdist`.
 
@@ -116,7 +122,7 @@ Currently `Pickups` is a pure standalone state machine (`from_entities`, `update
 
 - **Match & round flow**: 5 s match countdown -> rounds (5 s pre-round with movement locked at speed 100 -> 60 s live round -> 1.5 s finished -> 3 s post-round) -> postmatch at score limit 16 (win by 2).
 - **Spawns & role swaps**: Defenders spawn at `team_CTF_alphaspawn`, attackers at `team_CTF_betaspawn`. Alpha attacks first; roles swap according to the legacy `swap_roles` rule.
-- **Carrier & drop/pickup**: One random alive attacker receives the bomb each round; `drop` command, death, or team switch tosses the bomb with 1 s dropper retake lockout; bomb falling out of world bounds awards the round to defenders.
+- **Carrier & drop/pickup**: One random alive attacker receives the bomb each round; `drop` command, death, or team switch tosses the bomb with 1 s dropper retake lockout; bomb falling out of world bounds awards the round to defenders. `GameHost` keeps a hashed ECS dynamic model synchronized with the objective's dropped/planted/armed visual state, so there is no renderer-specific bomb position/model special case.
 - **Plant, arm, defuse, and detonation**: Grounded carrier at speed `<= 400` inside a `trigger_capture_area` plants on the floor; arming takes 4 s (requires an alive attacker within 100 units with LOS, otherwise progress decays). Armed bombs explode after 30 s (`hurry` flag at 12 s remaining), dealing flat 9001 LOS blast damage at the site and triggering linked `target_explosion` / `func_explosive` blasts (emitting `"explosion"` events for client sound/FX). Defenders defuse in 7 s under the same proximity + LOS rule.
 - **Loadout & damage**: Players spawn with `100` health, `100` armor, Gunblade, 2 primaries (`RL`/`LG`/`EB`, default `RL`+`EB`), and 1 secondary (`PG`/`RG`/`MG`/`GL`/`GB`, default `PG`), configurable via `primary` and `secondary` commands. Friendly fire during the first 3 s of a round reflects onto the attacker. For single-player usability, a team only counts as eliminated if it had at least one player at round start.
 
@@ -124,18 +130,23 @@ Currently `Pickups` is a pure standalone state machine (`from_entities`, `update
 
 ## Planned Unification Architecture
 
-The engine has already merged `GameHost` and `Sim` onto a **single `bevy_ecs::World`** with one 125 Hz clock, shared `MoverWorld` collision, published per-tick `HudState`, and `Sim`-driven client execution. However, each player entity currently carries both physics components (`Walker`, `Inventory`, `Alive`) and `GamePlayer(Player)` accessed via `Roster`, bridged around every tick by `sync_gametype_to_physics` and `sync_physics_to_gametype`.
+`GameHost` and `Sim` now share a **single `bevy_ecs::World`** with one 125 Hz clock, shared `MoverWorld` collision, authoritative slot player components, ECS pickups/visibility, ECS speakers and mover sound specs, dynamic world models, published `HudState`, and a client that owns exactly one active simulation mode. `GamePlayer(Player)` and its synchronization passes are gone; `Shot` projectiles step in place with `ShotAssets`; and the client has no pickup visibility shadow.
 
-The remaining unification steps complete the single-authority ECS model:
+### Implemented Tier 1
 
-1. **Split `GamePlayer(Player)` into authoritative ECS components**:
-   - Promote `TeamC`, `Health`, `Armor`, `Stats`, and `MovementLock` to first-class ECS components/resources on the player entity, retiring `sync_gametype_to_physics` / `sync_physics_to_gametype` and `Roster` duplication (`Player` remains only as a read-only convenience view for tests).
-   - Replace the `Debug`-formatted player and `ScriptState` slices in `GameHost::state_hash` with explicit field-by-field canonical hashing (regenerating golden hashes once while proving identical Bomb event fingerprints).
-2. **Unified synchronous damage pipeline**:
-   - Route weapon damage, `g.radius_damage` blasts, `trigger_hurt`, mover `Crush`, and `Telefrag` through a single `SimEvent::Damage { victim, attacker: Option<Slot>, cause, amount }` event.
-   - Dispatch `on_damage` synchronously in slot order at raise time so round-ending kills inside `explode()` preserve exact event ordering while publishing typed damage/death events for HUD, audio, and replay.
-3. **ECS `Pickups` system**:
-   - Move `game::pickups::Pickups` into `Sim` as item entities and a `Touch`-phase pickup system operating directly on player `Health`, `Armor`, and `Inventory` components, replacing `qf-client::pickup_view`'s client-only shadow.
-4. **Typed Rhai handles & Bomb components**:
-   - Replace `g.entities()` per-call `Array` cloning and `Arc<Mutex<Core>>` locking with scoped exclusive-system world access, cached per-classname entity indices, and typed `Player` / `Ent` handle wrappers validated against an allow-list of writable fields.
-   - Promote network-relevant Bomb state (`Bomb` carrier/site/timers, `BombSite` progress, and scheduled `Timer`s) from opaque `ScriptState` maps into typed ECS components so server snapshots and delta compression can replicate objective state without serializing Rhai `Dynamic` maps.
+- **Single player authority**: `Slot(u8)` entities directly own `TeamC`, `Health`, `Armor`, `PlayerStats`, `Walker`, `Inventory`, `WeaponCmd`, `Alive`, and `Noclip`, with `MovementLock` as a world resource. `Roster` is a component-backed access layer, not duplicated gametype truth.
+- **Projectile authority and metadata**: surviving projectile `Shot` entities are stepped in ID order without reconstructing/diffing temporary vectors, and `ShotAssets` is surfaced through `ProjectileView` for rendering and loop audio.
+- **Pickup authority**: `PickupItem` and `EntityVisible` live in `MapEntities`; the deterministic `Phase::Touch` system handles respawns and direct component mutation, emits `SimEvent::Pickup`, and drives presentation.
+- **Audio/asset authority**: `target_speaker` and mover sound data live in ECS, while `GameSound::from_ecs` consumes queries and warning vectors instead of reparsing `parsed_entities`.
+- **Dynamic world authority**: `DynamicModelId` entities are hashed, exposed to Rhai, synchronized for the Bomb objective, and rendered as normal on-demand dynamic props. The client keeps one active simulation and one shared `Arc<AssetManager>` in `AssetRegistry`.
+
+### Remaining Work
+
+1. **Unified synchronous damage pipeline**:
+   - Route weapon damage, `g.radius_damage` blasts, `trigger_hurt`, mover `Crush`, and `Telefrag` through one `SimEvent::Damage { victim, attacker: Option<Slot>, cause, amount }` pipeline.
+   - Dispatch `on_damage` synchronously in deterministic order at raise time so round-ending kills preserve event ordering and publish typed damage/death events for HUD, audio, and replay.
+2. **Typed Rhai handles and cached lookups**:
+   - Replace cloned `g.entities()` arrays and integer player IDs with typed `Player` / `Ent` handles validated against an allow-list, and add cached classname indices where useful.
+3. **Move remaining ScriptState into components**:
+   - Promote network-relevant Bomb carrier/site/timers, `BombSite` progress, scheduled timers, and other remaining opaque `ScriptState` fields into typed ECS components for snapshot/delta replication.
+   - Replace remaining `Debug`-formatted script state hashing with explicit field-by-field canonical hashes once the component boundaries stabilize.

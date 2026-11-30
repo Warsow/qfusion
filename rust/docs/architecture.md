@@ -18,7 +18,8 @@ flowchart TB
     UI[HUD Canvas, Menus & HUD Editor]
     REN[wgpu Renderer: World, MD3 Props, 2D HUD/FX]
     GS[game_sound: Listener + Event Routing]
-    RUN[LocalSim / BombSession Accumulator]
+    RUN[One Active BombSession OR LocalSim Accumulator]
+    AR[AssetRegistry: Shared Arc<AssetManager>]
   end
 
   subgraph Audio["qf-audio"]
@@ -31,18 +32,21 @@ flowchart TB
     CON[content: Vfs, Bsp, ShaderLib, Image, Md3]
     SIM[simulation: Sim, MapEntities ECS, pmove, MoverWorld]
     GAME[game: GameHost, Rhai Sandbox, Roster, Weapons, Pickups]
-    SND[sound: SoundEvent, SpeakerSet, MoverSounds]
+    SND[sound: SoundEvent, ECS Speakers, MoverSounds]
   end
 
   MATH["qf-math (Vec, Mat, Angles, Bounds, Pose)"]
 
+  AR -->|shared CPU assets| RUN
+  AR -->|models / sounds| REN
+  AR -->|models / sounds| GS
   WIN -->|WalkCommand, WeaponInput, UiAction| RUN
   RUN -->|push_input / tick / command| GAME
   RUN -->|push_input / tick| SIM
   GAME -->|owns & steps| SIM
   SIM -->|SimView, SimEvent| RUN
   GAME -->|GameEvent, published HudState| RUN
-  RUN -->|poses, projectiles, HUD snapshot| REN
+  RUN -->|poses, projectile views, visibility, dynamic models, HUD snapshot| REN
   UI <-->|Canvas / UiAction| WIN
   UI --> REN
   RUN -->|pmove / trigger / mover / blast events| SND
@@ -94,23 +98,23 @@ Physics, weapons, triggers, and Rhai scripts never traverse raw BSP nodes direct
 
 - **Inputs in**: `add_player` / `remove_player`, `push_input(slot, WalkCommand)`, `push_weapon_input(slot, PlayerInput)`, `set_alive`, `set_noclip`, and `tick(&dyn PmoveWorld, &dyn BrushModels)`.
 - **Schedule**: `MapTick` executes on `SingleThreadedExecutor` in strict phase order: `Movement -> Weapons -> Touch -> Movers -> Finish`. External `&dyn PmoveWorld` and `&dyn BrushModels` references are lent for the duration of a single `run_schedule` call through an RAII lifetime-erasing resource guard (`Lend` / `Borrowed` in `schedule.rs`).
-- **Outputs out**: `drain_events() -> Vec<SimEvent>` (`Pmove`, `Trigger`, `Weapon`), `view() -> SimView` (`tick`, `PlayerView`s, `MoverPose`s, `Projectile`s), and `state_hash() -> u64` (canonical FNV-1a over resources, lump-ordered map entities, movers, slot-ordered players, and projectiles), backed by `SimLog` record/replay verification.
+- **Outputs out**: `drain_events() -> Vec<SimEvent>` (`Pmove`, `Trigger`, `Weapon`, `Pickup`, `Sound`), `view() -> SimView` (`tick`, `PlayerView`s, `MoverPose`s, projectile state plus `ProjectileView` asset metadata), entity asset/visibility requirements, and dynamic-model views. `state_hash() -> u64` canonically hashes resources, lump-ordered map entities, pickups/visibility, speakers, movers, slot-ordered player components, projectiles, and dynamic world models, backed by `SimLog` record/replay verification.
 
 ### 6. Rules & Scripting Seam (`GameHost` <-> Sandboxed Rhai `g.*`)
 
-- **Mechanics vs. rules**: Rust systems inside `Sim` own movement, triggers, movers, hitscan/projectile physics, and armor math. Embedded Rhai scripts (`scripts/gametypes/bomb.rhai`) own match/round state machines, role assignment, objective logic, scoring, and HUD fields.
+- **Mechanics vs. rules**: Rust systems inside `Sim` own player state, movement, triggers, pickups, movers, speakers, hitscan/projectile physics, and armor math. Embedded Rhai scripts (`scripts/gametypes/bomb.rhai`) own match/round state machines, role assignment, objective logic, scoring, and HUD fields, and can create or clear dynamic world models through `g.set_world_model` / `g.clear_world_model`.
 - **Sandbox**: `GameHost` builds Rhai with `Engine::new_raw()` and deterministic basic packages only—no wall clock (`timestamp`), no filesystem/network, `eval` disabled, `MAX_HOOK_OPERATIONS = 2_000_000` per hook, and strict call-level/expression/collection caps.
-- **Transitional player bridge -> target single authority**: `GameHost` owns a single `Sim`, and both gametype data (`GamePlayer(Player)` via `Roster`) and physics/weapon components live on the same `Slot(u8)` entity in `Sim`'s ECS world, synchronized around each tick by `sync_gametype_to_physics` and `sync_physics_to_gametype`. The planned completion splits `GamePlayer` into individual ECS components (`Health`, `Armor`, `TeamC`, `Stats`, `MovementLock`) and routes all damage sources through one synchronous `SimEvent::Damage` pipeline.
+- **Single-authority player state**: `GamePlayer(Player)` and the old sync bridge are retired. Each `Slot(u8)` entity directly owns `TeamC`, `Health`, `Armor`, `PlayerStats`, `Walker`, `Inventory`, `WeaponCmd`, `Alive`, and `Noclip`; `MovementLock` is a world resource. `Roster` is a narrow access layer over those authoritative components, with no per-tick copied player authority or sync passes. The remaining unification work is the common synchronous `SimEvent::Damage` pipeline.
 
 ### 7. Presentation & UI Seam (`qf-client`)
 
-- **Render-rate read path**: Each redraw frame, `qf-client` advances `LocalSim` or `BombSession` by `0..N` fixed 8 ms ticks using a wall-clock `Duration` accumulator, reads player pose, `MoverPose`s, `Projectile`s, `Inventory` (`WeaponSnapshot`), and the last tick's published `HudState` (`BombHud`), and renders the world (`WorldRenderer`), MD3 props (`ModelRenderer`), and 2D overlay (`HudPass`).
-- **Client-owned look & visual shadows**: View angles live on the client so sub-tick mouse deltas at >125 FPS are never dropped, overridden by the simulation only on teleports or round spawns (`view_after_frame`). `PickupView` runs a render-rate visual shadow of item pickup/respawn timers to toggle MD3 visibility in freeplay without touching `Sim`.
+- **One active simulation world**: `qf-client` instantiates exactly one mode owner at a time—`BombSession` or `LocalSim`, never both. Both operate the same ECS-backed simulation contract, and startup shares the mounted `Arc<AssetManager>` through `AssetRegistry` so rendering, simulation, and audio resolve one asset registry. Each redraw advances `0..N` fixed 8 ms ticks and reads player pose, `MoverPose`s, projectile asset views, entity visibility, dynamic models, `Inventory` (`WeaponSnapshot`), and published `HudState` (`BombHud`).
+- **Client-owned look, simulation-owned visibility**: View angles live on the client so sub-tick mouse deltas at >125 FPS are never dropped, overridden by the simulation only on teleports or round spawns (`view_after_frame`). Pickup respawn/visibility is authoritative in `Sim`; there is no client `PickupView` shadow. `ModelRenderer` consumes `EntityAssetRequirements.visible` and renders dynamic-model ECS entities as on-demand `DynamicProp`s instead of a hardcoded `DYNAMIC_WORLD_MODELS` table.
 - **UI action boundary**: Menus (`Menu`) and the HUD editor (`HudEditor`) switch input routing (`ui_active()`), release the mouse grab, feed neutral movement/fire inputs to the simulation, and emit `UiAction` values applied cleanly between ticks via `GameHost::command` / `change_team` or saved to `hud.toml`.
 
 ### 8. Audio Seam (`qf-engine::sound` -> `qf-audio` -> `cpal`)
 
-- `qf-engine::sound` translates `PredictedEvent`s, `TriggerEvent`s, `target_speaker` entities (`SpeakerSet`), and `MoverPose` transitions (`MoverSounds`) into pure value descriptors (`SoundEvent::Play`, `LoopStart`, `LoopStop`).
+- `qf-engine::sound` translates `PredictedEvent`s, `TriggerEvent`s, ECS `SpeakerComp` / `MoverSoundComp` data, pickups, projectiles, and mover pose transitions into pure value descriptors (`SoundEvent::Play`, `LoopStart`, `LoopStop`). `target_speaker` loops and one-shots are triggered through `G_UseTargets`; `GameSound::from_ecs` initializes speaker and mover audio from ECS queries plus `speaker_warnings()` rather than re-parsing `&bsp.parsed_entities`.
 - `qf-audio::AudioSystem` resolves paths/variants against `SoundCache<Vfs>` on the main thread and pushes non-blocking `Command`s over an `rtrb` SPSC ring buffer to `Mixer`, which performs allocation-free, lock-free resampling, spatial panning/attenuation, priority voice stealing, and mixing inside the `cpal` real-time callback.
 
 ### 9. Network & Authority Seam (Planned + `networking-poc`)
@@ -118,6 +122,13 @@ Physics, weapons, triggers, and Rhai scripts never traverse raw BSP nodes direct
 - `Sim` is already structured around compact per-slot inputs (`WalkCommand`, `PlayerInput`), deterministic 8 ms ticks, read-only state views, and full `state_hash()` verification.
 - The standalone `networking-poc` crate validates a bounded UDP datagram header (`QFNP` v1, 16 bytes, <= 1200-byte MTU budget), wrap-safe 32-bit sequence numbers, and independent simulation (`--sim-hz`) and snapshot (`--snapshot-hz`) loops behind a narrow `InputFrame` / `AuthoritativeState` / `step` boundary.
 - Production multiplayer will connect an authoritative headless server running `GameHost`/`Sim` to `qf-client` over UDP with delta-compressed snapshots, client-side `pmove` prediction/reconciliation, remote player interpolation, and adaptive server hitscan rewind capped at **75 ms**.
+
+### Cross-Cutting Observability
+
+- **Profiling backend**: Engine/client hot paths use `profiling::scope!`, which compiles out without a backend. `qf-client --features profile` enables its `tracing` backend plus `tracing-chrome`, so `qfusion`, `wgpu-core`, and `wgpu-hal` CPU spans share a single Perfetto-compatible Chrome trace.
+- **Structured diagnostics**: `qf-client` owns subscriber initialization (`fmt` + `EnvFilter`), while headless crates emit `tracing` events without initializing a subscriber. `RUST_LOG` controls console verbosity; legacy shader diagnostic environment variables map into equivalent filters.
+- **GPU and real-time audio timing**: GPU timestamp queries are feature-gated and ring-buffered; unsupported adapters fall back cleanly. The `cpal` callback never enters a subscriber or profiling macro and instead exposes relaxed-atomic audio runtime counters to the client control thread.
+- **Determinism boundary**: Instrumentation never modifies `Sim` state, hashes, seeded RNG, Rhai sandbox capabilities, or ECS iteration order. Collision-loop scopes are separately feature-gated to avoid changing hot-loop performance during ordinary frame profiling. See [Performance Profiling and Tracing](./profiling.md).
 
 ---
 
@@ -128,16 +139,16 @@ Physics, weapons, triggers, and Rhai scripts never traverse raw BSP nodes direct
 - **Workspace & math**: `qf-math`, `qf-engine`, `qf-audio`, `qf-client`, cross-platform determinism CI on Linux/Windows/macOS.
 - **Content**: Case-insensitive PK3/directory `Vfs`, `FBSP` v1 / `IBSP` v46/47 parser, Quake `.shader` parser, TGA/PNG/JPG/KTX1 loader with mip generation, lightmap packing, trilinear `LightGrid`, `IDP3` MD3 model parser, and headless `world-audit` / `bsp-inspect` / `entity-survey` tools.
 - **Movement & collision**: Reference-matched `pmove` (bunnyhopping, air control, dash, walljump, crouch slide, steps, water, ladders), brush + Bezier patch + transformed submodel collision, `.qfrec` recording, and `qf-movecmp` / C++ `pmove_trace` / `pmove_replay` verification.
-- **ECS simulation & gameplay**: Single-threaded 125 Hz `bevy_ecs` schedule (`Movement -> Weapons -> Touch -> Movers -> Finish`), triggers/targets, 5 brush mover types (`MoverWorld`), all 10 weapons (hitscan, projectiles, splash, knockback), sandboxed Rhai `GameHost` with hot reload and replay logs, and complete single-player Bomb and Defuse (`bomb.rhai`).
-- **Client & audio**: `wgpu` multi-stage BSP world + skybox + reversed-Z depth + `polygonOffset`, lightgrid-lit MD3 props with pickup visibility, 2D HUD (`UPS`, `FPS`, `REC`, weapon bar, ammo, pinned crosshair, bomb HUD, 2D-projected weapon FX), pause/team/loadout menus, drag-and-drop HUD editor (`hud.toml`, `keybinds.toml`), headless `--screenshot`, and 128-voice spatial `qf-audio`.
+- **ECS simulation & gameplay**: Single-threaded 125 Hz `bevy_ecs` schedule (`Movement -> Weapons -> Touch -> Movers -> Finish`), single-authority `Slot` player components, in-place ordered projectile stepping with `ShotAssets`, deterministic ECS pickups and visibility, `target_speaker` / mover sound components, hashed dynamic world models, 5 brush mover types (`MoverWorld`), all 10 weapons, sandboxed Rhai `GameHost` with hot reload and replay logs, and complete single-player Bomb and Defuse (`bomb.rhai`).
+- **Client & audio**: one active `BombSession` or `LocalSim` sharing `AssetRegistry`'s `Arc<AssetManager>`; `wgpu` world + model/effect rendering driven by ECS entity asset visibility and on-demand dynamic props; 3D projectiles, hits, beams, and explosion/trail sprites; 2D HUD/menus/editor; headless screenshots; and 128-voice spatial `qf-audio` initialized from ECS speaker, pickup, projectile, and mover state/events.
+- **Performance observability**: opt-in CPU Chrome/Perfetto traces spanning engine ticks, loaders, rendering and `wgpu` internals; collision scopes; supported-adapter GPU pass timestamps; structured `RUST_LOG` diagnostics; and lock-free audio callback statistics.
 
 ### Planned Phases
 
-1. **Phase 1 — Complete ECS & Gameplay Unification** ([details](./simulation-and-gameplay.md#planned-unification-architecture))
-   - Split `GamePlayer(Player)` into authoritative ECS components (`Health`, `Armor`, `TeamC`, `Stats`, `MovementLock`), removing `Roster` sync copies and Debug-string player hashing.
+1. **Phase 1 — Finish ECS & Gameplay Unification** ([details](./simulation-and-gameplay.md#planned-unification-architecture))
+   - **Implemented Tier 1**: authoritative slot player components with `Roster` as a direct ECS view, in-place `Shot` entities and `ShotAssets`, ECS pickups/visibility, ECS speakers/mover sound specs, dynamic world models, and a single-simulation client with shared assets are complete.
    - Route weapon hits, splash blasts (`g.radius_damage`), `trigger_hurt`, mover crush, and telefrags through one synchronous `SimEvent::Damage` + `on_damage` pipeline.
-   - Move `Pickups` from standalone client/test state into an ECS system inside `Sim`.
-   - Replace cloned entity `Array`s and integer player IDs in Rhai with typed handle wrappers and cached classname indices; promote `Bomb`, `BombSite`, and `Timer` state to ECS components for snapshot replication.
+   - Replace cloned entity `Array`s and integer player IDs in Rhai with typed handle wrappers and cached classname indices; move remaining network-relevant `ScriptState` fields (`Bomb`, `BombSite`, `Timer`, and related state) into typed ECS components. Replace remaining `Debug`-formatted `ScriptState` hashing with explicit canonical fields once the component boundaries stabilize.
 
 2. **Phase 2 — Map IR & Content Decoupling** ([details](./content-and-map-ir.md#planned-map-ir-architecture))
    - Introduce `CollisionWorld`, `MapEntity`, `SubmodelId`, and `MaterialId` so `qf-client`, `Sim`, `GameHost`, and `qf-audio` stop taking `&Bsp` directly.
@@ -152,5 +163,5 @@ Physics, weapons, triggers, and Rhai scripts never traverse raw BSP nodes direct
 
 4. **Phase 4 — Presentation, Audio, and Content Polish**
    - **Renderer**: BSP PVS cluster + frustum culling, dynamic lights (forward -> forward+/clustered if profiling requires), skeletal player models (`skm`/MD3) and viewweapons, 3D particle/beam weapon effects, and frame/GPU pass profiling against the 144 FPS typical / 120 FPS 1%-low target (1080p on RTX 2080-class Vulkan 1.2 / DX12 / Metal hardware).
-   - **Audio**: Weapon fire/impact/pickup audio driven from `SimEvent`, surface-dependent footsteps, pain/death/water sounds, player-model sound selection, moving entity sound attachment, and category volume controls.
+   - **Audio**: Extend the implemented event/ECS audio path with surface-dependent footsteps, pain/death/water sounds, player-model sound selection, moving player attachment, and category volume controls.
    - **Tooling & modes**: Feature-gated `egui` developer/inspector overlays (`MapEntities`, collision/PVS debug views, network graphs), additional official maps, and secondary gametypes.
