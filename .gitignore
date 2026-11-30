@@ -43,3 +43,5 @@ libsrcs/SDL2/VisualC/tests/*/Win32
 
 # ctags
 tags
+.vscode/settings.json
+build
