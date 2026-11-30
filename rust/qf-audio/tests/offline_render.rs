@@ -113,3 +113,74 @@ fn missing_content_is_reported() {
     assert_eq!(reports.len(), 1);
     assert!(reports[0].contains("not found"));
 }
+
+#[test]
+fn weapon_fire_flyby_and_impact_sounds_render_from_real_packs() {
+    use qf_math::Vec3;
+    use qf_sim::combat::{Projectile, WeaponEvent, WeaponId};
+    use qf_sim::sound::WeaponSounds;
+
+    let Some(vfs) = game_vfs() else { return };
+    let (handle, mut mixer) = mixer::create(RATE);
+    let mut audio = AudioSystem::new(handle, vfs);
+    audio.preload_builtin();
+    let _ = audio.take_reports();
+    audio.set_listener(Vec3::ZERO, 0.0);
+
+    let mut ws = WeaponSounds::default();
+    let mut rocket = Projectile {
+        id: 1,
+        owner: 0,
+        weapon: WeaponId::RocketLauncher,
+        origin: Vec3::new(100.0, 200.0, 0.0),
+        velocity: Vec3::new(1150.0, -400.0, 0.0),
+        age_ms: 16,
+    };
+    for event in ws.update(
+        0,
+        None,
+        true,
+        &[WeaponEvent::Fired {
+            player: 0,
+            weapon: WeaponId::RocketLauncher,
+            origin: Vec3::ZERO,
+            direction: Vec3::X,
+        }],
+        std::slice::from_ref(&rocket),
+        0.016,
+    ) {
+        audio.handle_event(&event);
+    }
+    assert!(audio.take_reports().is_empty());
+
+    let mut out = vec![0.0; RATE as usize / 10 * 2];
+    mixer.render(&mut out);
+    assert!(peak(&out) > 0.01, "rocket fire + fly loop are audible");
+
+    // Move the rocket across the listener and detonate it.
+    rocket.origin = Vec3::new(200.0, -200.0, 0.0);
+    for event in ws.update(0, None, false, &[], std::slice::from_ref(&rocket), 0.016) {
+        audio.handle_event(&event);
+    }
+    mixer.render(&mut out);
+    assert!(peak(&out) > 0.005);
+
+    for event in ws.update(
+        0,
+        None,
+        false,
+        &[WeaponEvent::Impact {
+            weapon: WeaponId::RocketLauncher,
+            origin: rocket.origin,
+            normal: -Vec3::X,
+            victim: None,
+        }],
+        &[],
+        0.016,
+    ) {
+        audio.handle_event(&event);
+    }
+    mixer.render(&mut out);
+    assert!(peak(&out) > 0.01, "rocket explosion is audible");
+    assert!(audio.take_reports().is_empty());
+}

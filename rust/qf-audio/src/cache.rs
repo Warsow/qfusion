@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use qf_content::assets::{AssetManager, paths};
 use qf_content::vfs::Vfs;
 
 use crate::decode::{self, DecodeError};
@@ -18,6 +19,12 @@ pub trait SoundSource {
 impl SoundSource for Vfs {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         Vfs::read(self, path).ok()
+    }
+}
+
+impl SoundSource for Arc<AssetManager> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        AssetManager::read(self, path).ok()
     }
 }
 
@@ -44,23 +51,7 @@ impl std::error::Error for SoundError {}
 /// the other supported container (maps reference `.wav` names that ship as `.ogg`); a name
 /// without extension tries `.ogg` before `.wav`.
 pub fn candidate_paths(name: &str) -> Vec<String> {
-    let name = name.trim().trim_start_matches('/');
-    let lower = name.to_ascii_lowercase();
-    let stem = lower
-        .strip_suffix(".ogg")
-        .or_else(|| lower.strip_suffix(".wav"));
-    match stem {
-        Some(stem) => {
-            let first = if lower.ends_with(".wav") {
-                "wav"
-            } else {
-                "ogg"
-            };
-            let second = if first == "wav" { "ogg" } else { "wav" };
-            vec![format!("{stem}.{first}"), format!("{stem}.{second}")]
-        }
-        None => vec![format!("{lower}.ogg"), format!("{lower}.wav")],
-    }
+    paths::sound_candidates(name)
 }
 
 pub struct SoundCache<S> {
@@ -83,6 +74,7 @@ impl<S: SoundSource> SoundCache<S> {
     /// Loads, decodes and caches `name`. The cache keeps the buffer alive for its own
     /// lifetime, so playing voices never hold the last reference.
     pub fn get(&mut self, name: &str) -> Result<Arc<Buffer>, SoundError> {
+        profiling::scope!("qf_audio::cache_get");
         let key = name.trim().to_ascii_lowercase();
         if let Some(entry) = self.loaded.get(&key) {
             return entry.clone();

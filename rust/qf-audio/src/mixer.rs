@@ -9,6 +9,8 @@
 //! last reference.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -17,6 +19,46 @@ use crate::spatial::{Listener, spatial_gains};
 /// Same voice limit as the legacy `MAX_SRC`.
 pub const MAX_VOICES: usize = 128;
 const COMMAND_CAPACITY: usize = 512;
+
+/// Lock-free audio runtime counters shared by the mixer and its control side.
+#[derive(Debug, Default)]
+pub struct AudioStats {
+    active_voices: AtomicU64,
+    dropped_voices: AtomicU64,
+    dropped_commands: AtomicU64,
+    callback_count: AtomicU64,
+    peak_callback_nanos: AtomicU64,
+}
+
+impl AudioStats {
+    pub fn snapshot(&self) -> AudioStatsSnapshot {
+        AudioStatsSnapshot {
+            active_voices: self.active_voices.load(Ordering::Relaxed),
+            dropped_voices: self.dropped_voices.load(Ordering::Relaxed),
+            dropped_commands: self.dropped_commands.load(Ordering::Relaxed),
+            callback_count: self.callback_count.load(Ordering::Relaxed),
+            peak_callback_duration: Duration::from_nanos(
+                self.peak_callback_nanos.load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    pub(crate) fn record_callback(&self, duration: Duration) {
+        self.callback_count.fetch_add(1, Ordering::Relaxed);
+        let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.peak_callback_nanos.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
+
+/// An audio runtime snapshot composed from lock-free relaxed atomic loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioStatsSnapshot {
+    pub active_voices: u64,
+    pub dropped_voices: u64,
+    pub dropped_commands: u64,
+    pub callback_count: u64,
+    pub peak_callback_duration: Duration,
+}
 
 /// Immutable decoded sound shared between the cache and playing voices.
 #[derive(Debug)]
@@ -78,6 +120,11 @@ pub enum Command {
         buffer: Arc<Buffer>,
         params: PlayParams,
     },
+    Update {
+        id: VoiceId,
+        placement: Placement,
+        volume: f32,
+    },
     Stop(VoiceId),
     StopAll,
     SetListener(Listener),
@@ -88,7 +135,7 @@ pub enum Command {
 pub struct MixerHandle {
     producer: Producer<Command>,
     next_id: u32,
-    dropped_commands: u64,
+    stats: Arc<AudioStats>,
 }
 
 impl MixerHandle {
@@ -101,13 +148,21 @@ impl MixerHandle {
     pub fn send(&mut self, command: Command) -> bool {
         let ok = self.producer.push(command).is_ok();
         if !ok {
-            self.dropped_commands += 1;
+            self.stats.dropped_commands.fetch_add(1, Ordering::Relaxed);
         }
         ok
     }
 
     pub fn dropped_commands(&self) -> u64 {
-        self.dropped_commands
+        self.stats.dropped_commands.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    pub(crate) fn stats_handle(&self) -> Arc<AudioStats> {
+        self.stats.clone()
     }
 }
 
@@ -130,19 +185,20 @@ pub struct Mixer {
     listener: Listener,
     master: f32,
     serial: u64,
-    dropped_voices: u64,
+    stats: Arc<AudioStats>,
 }
 
 /// Creates the control handle and the mixer that renders what the handle queues.
 pub fn create(sample_rate: u32) -> (MixerHandle, Mixer) {
     let (producer, consumer) = RingBuffer::new(COMMAND_CAPACITY);
+    let stats = Arc::new(AudioStats::default());
     let mut voices = Vec::with_capacity(MAX_VOICES);
     voices.resize_with(MAX_VOICES, || None);
     (
         MixerHandle {
             producer,
             next_id: 0,
-            dropped_commands: 0,
+            stats: stats.clone(),
         },
         Mixer {
             sample_rate,
@@ -151,7 +207,7 @@ pub fn create(sample_rate: u32) -> (MixerHandle, Mixer) {
             listener: Listener::default(),
             master: 1.0,
             serial: 0,
-            dropped_voices: 0,
+            stats,
         },
     )
 }
@@ -180,13 +236,33 @@ impl Mixer {
 
     /// Voices that could not be started because everything playing outranked them.
     pub fn dropped_voices(&self) -> u64 {
-        self.dropped_voices
+        self.stats.dropped_voices.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    pub(crate) fn record_callback(&self, duration: Duration) {
+        self.stats.record_callback(duration);
     }
 
     fn drain_commands(&mut self) {
         while let Ok(command) = self.consumer.pop() {
             match command {
                 Command::Play { buffer, params } => self.start(buffer, params),
+                Command::Update {
+                    id,
+                    placement,
+                    volume,
+                } => {
+                    for voice in self.voices.iter_mut().flatten() {
+                        if voice.params.id == id && !voice.stopping {
+                            voice.params.placement = placement;
+                            voice.params.volume = volume.clamp(0.0, 1.0);
+                        }
+                    }
+                }
                 Command::Stop(id) => {
                     for voice in self.voices.iter_mut().flatten() {
                         if voice.params.id == id {
@@ -239,7 +315,7 @@ impl Mixer {
             return;
         }
         let Some(slot) = self.pick_slot(&params) else {
-            self.dropped_voices += 1;
+            self.stats.dropped_voices.fetch_add(1, Ordering::Relaxed);
             return;
         };
         self.serial += 1;
@@ -266,6 +342,9 @@ impl Mixer {
         out.fill(0.0);
         let frames = out.len() / 2;
         if frames == 0 {
+            self.stats
+                .active_voices
+                .store(self.active_voices() as u64, Ordering::Relaxed);
             return;
         }
         let inv_frames = 1.0 / frames as f32;
@@ -328,6 +407,9 @@ impl Mixer {
         for sample in out.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
+        self.stats
+            .active_voices
+            .store(self.active_voices() as u64, Ordering::Relaxed);
     }
 }
 
@@ -559,6 +641,30 @@ mod tests {
         }
         assert_eq!(accepted, COMMAND_CAPACITY);
         assert_eq!(h.dropped_commands(), 10);
+        assert_eq!(h.stats().dropped_commands, 10);
+    }
+
+    #[test]
+    fn stats_are_shared_and_report_mixer_state() {
+        let (mut h, mut m) = create(RATE);
+        let b = buffer(RATE, 1, vec![0.5; 100]);
+        play(&mut h, &b, params(1, Priority::OneShot));
+        render(&mut m, 4);
+
+        assert_eq!(h.stats().active_voices, 1);
+        assert_eq!(h.stats(), m.stats());
+    }
+
+    #[test]
+    fn callback_stats_keep_count_and_high_water_mark() {
+        let stats = AudioStats::default();
+        stats.record_callback(Duration::from_micros(25));
+        stats.record_callback(Duration::from_micros(10));
+        stats.record_callback(Duration::from_micros(40));
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.callback_count, 3);
+        assert_eq!(snapshot.peak_callback_duration, Duration::from_micros(40));
     }
 
     #[test]

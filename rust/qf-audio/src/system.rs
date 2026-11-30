@@ -6,10 +6,13 @@ use std::sync::Arc;
 use qf_sim::sound::{
     PlayerSound, SOUND_JUMPPAD, SOUND_LAUNCHPAD, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
     SOUND_WALLJUMP_FAILED, SoundChannel, SoundEvent, SoundName, SoundPosition,
+    WEAPON_AND_ITEM_SOUNDS,
 };
 
 use crate::cache::{SoundCache, SoundError, SoundSource};
-use crate::mixer::{Buffer, Command, MixerHandle, Placement, PlayParams, Priority, VoiceId};
+use crate::mixer::{
+    AudioStatsSnapshot, Buffer, Command, MixerHandle, Placement, PlayParams, Priority, VoiceId,
+};
 use crate::spatial::Listener;
 
 /// Default of the legacy `s_volume` cvar.
@@ -47,7 +50,7 @@ pub fn player_sound_path(model: &str, sound: PlayerSound, variant: u32) -> Strin
         PlayerSound::WallJump => format!("wj_{n}"),
         PlayerSound::Fall(level) => format!("fall_{}", level.min(2)),
     };
-    format!("sounds/players/{model}/{file}")
+    qf_content::assets::paths::player_sound(model, &file)
 }
 
 /// Every asset the built-in events can request, for preloading and diagnostics.
@@ -67,6 +70,7 @@ pub fn builtin_sound_paths(model: &str) -> Vec<String> {
     for level in 0..3 {
         paths.push(player_sound_path(model, PlayerSound::Fall(level), 0));
     }
+    paths.extend(WEAPON_AND_ITEM_SOUNDS.iter().map(|s| (*s).to_string()));
     paths
 }
 
@@ -74,7 +78,7 @@ pub struct AudioSystem<S> {
     handle: MixerHandle,
     cache: SoundCache<S>,
     player_model: String,
-    loops: HashMap<u32, VoiceId>,
+    loops: HashMap<u32, (VoiceId, String)>,
     reported: HashSet<String>,
     reports: Vec<String>,
     fallbacks: HashMap<String, String>,
@@ -120,6 +124,10 @@ impl<S: SoundSource> AudioSystem<S> {
         self.handle.dropped_commands()
     }
 
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.handle.stats()
+    }
+
     /// Opt-in fallback: when `name` is missing from the content, `fallback` is played instead
     /// (the substitution is still reported once). Decode errors are never substituted.
     pub fn add_fallback(&mut self, name: &str, fallback: &str) {
@@ -157,6 +165,7 @@ impl<S: SoundSource> AudioSystem<S> {
         I: IntoIterator<Item = N>,
         N: AsRef<str>,
     {
+        profiling::scope!("qf_audio::preload");
         for name in names {
             let name = name.as_ref();
             if let Err(error) = self.load(name) {
@@ -199,7 +208,8 @@ impl<S: SoundSource> AudioSystem<S> {
             } => {
                 let id = self.handle.next_voice_id();
                 let channel = channel_number(*channel);
-                self.start(sound, *position, *volume, false, id, channel);
+                let path = self.resolve(sound);
+                self.start(&path, *position, *volume, false, id, channel);
             }
             SoundEvent::LoopStart {
                 key,
@@ -207,16 +217,28 @@ impl<S: SoundSource> AudioSystem<S> {
                 position,
                 volume,
             } => {
-                if let Some(old) = self.loops.remove(key) {
+                let path = self.resolve(sound);
+                if let Some(&(id, ref active_path)) = self.loops.get(key)
+                    && *active_path == path
+                {
+                    let (placement, _) = placement_and_priority(*position, true);
+                    self.handle.send(Command::Update {
+                        id,
+                        placement,
+                        volume: volume.clamp(0.0, 1.0),
+                    });
+                    return;
+                }
+                if let Some((old, _)) = self.loops.remove(key) {
                     self.handle.send(Command::Stop(old));
                 }
                 let id = self.handle.next_voice_id();
-                if self.start(sound, *position, *volume, true, id, 0) {
-                    self.loops.insert(*key, id);
+                if self.start(&path, *position, *volume, true, id, 0) {
+                    self.loops.insert(*key, (id, path));
                 }
             }
             SoundEvent::LoopStop { key } => {
-                if let Some(id) = self.loops.remove(key) {
+                if let Some((id, _)) = self.loops.remove(key) {
                     self.handle.send(Command::Stop(id));
                 }
             }
@@ -225,45 +247,21 @@ impl<S: SoundSource> AudioSystem<S> {
 
     fn start(
         &mut self,
-        sound: &SoundName,
+        path: &str,
         position: SoundPosition,
         volume: f32,
         looping: bool,
         id: VoiceId,
         channel: u8,
     ) -> bool {
-        let path = self.resolve(sound);
-        let buffer = match self.load(&path) {
+        let buffer = match self.load(path) {
             Ok(buffer) => buffer,
             Err(error) => {
-                self.report(&path, error.to_string());
+                self.report(path, error.to_string());
                 return false;
             }
         };
-        let (placement, priority) = match position {
-            SoundPosition::World {
-                origin,
-                attenuation,
-            } if attenuation > 0.0 => (
-                Placement::World {
-                    origin: origin.to_array(),
-                    rolloff: attenuation,
-                },
-                if looping {
-                    Priority::Loop
-                } else {
-                    Priority::OneShot
-                },
-            ),
-            _ => (
-                Placement::Local,
-                if looping {
-                    Priority::Loop
-                } else {
-                    Priority::Local
-                },
-            ),
-        };
+        let (placement, priority) = placement_and_priority(position, looping);
         let channel_key = (channel != 0 && matches!(placement, Placement::Local))
             .then_some((LOCAL_PLAYER_ENTITY, channel));
         self.handle.send(Command::Play {
@@ -279,6 +277,33 @@ impl<S: SoundSource> AudioSystem<S> {
             },
         });
         true
+    }
+}
+
+fn placement_and_priority(position: SoundPosition, looping: bool) -> (Placement, Priority) {
+    match position {
+        SoundPosition::World {
+            origin,
+            attenuation,
+        } if attenuation > 0.0 => (
+            Placement::World {
+                origin: origin.to_array(),
+                rolloff: attenuation,
+            },
+            if looping {
+                Priority::Loop
+            } else {
+                Priority::OneShot
+            },
+        ),
+        _ => (
+            Placement::Local,
+            if looping {
+                Priority::Loop
+            } else {
+                Priority::Local
+            },
+        ),
     }
 }
 
@@ -425,6 +450,45 @@ mod tests {
         sys.handle_event(&SoundEvent::LoopStop { key: 3 });
         render(&mut mixer, 256);
         assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn moving_loop_updates_placement_without_restarting() {
+        // First half silent, second half loud: if LoopStart restarted from frame 0,
+        // updating the position halfway through would jump back into silence.
+        let mut samples = vec![0i16; 200];
+        samples.extend(std::iter::repeat_n(16384i16, 200));
+        let (mut sys, mut mixer) = system(&[("sounds/fly.wav", make_wav(RATE, 1, &samples))]);
+        sys.set_listener(qf_math::Vec3::ZERO, 0.0);
+        sys.set_master_volume(1.0);
+        sys.handle_event(&SoundEvent::LoopStart {
+            key: 77,
+            sound: SoundName::Path("sounds/fly".into()),
+            position: SoundPosition::World {
+                origin: qf_math::Vec3::new(0.0, 250.0, 0.0),
+                attenuation: ATTN_NORM,
+            },
+            volume: 1.0,
+        });
+        // Advance through the 200 silent frames into the loud half.
+        render(&mut mixer, 210);
+        // Move the flying projectile from hard-left (+Y) to hard-right (-Y).
+        sys.handle_event(&SoundEvent::LoopStart {
+            key: 77,
+            sound: SoundName::Path("sounds/fly".into()),
+            position: SoundPosition::World {
+                origin: qf_math::Vec3::new(0.0, -250.0, 0.0),
+                attenuation: ATTN_NORM,
+            },
+            volume: 1.0,
+        });
+        let out = render(&mut mixer, 64);
+        let right_end = out[out.len() - 1];
+        assert!(
+            right_end > 0.2,
+            "continued in loud half on right ear: {right_end}"
+        );
+        assert_eq!(mixer.active_voices(), 1);
     }
 
     #[test]

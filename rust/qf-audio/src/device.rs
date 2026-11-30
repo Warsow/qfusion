@@ -1,11 +1,12 @@
 //! cpal output: owns the stream and runs the [`Mixer`] inside its callback.
 
 use std::fmt;
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-use crate::mixer::{self, Mixer, MixerHandle};
+use crate::mixer::{self, AudioStats, AudioStatsSnapshot, Mixer, MixerHandle};
 
 /// Largest slice rendered at once; bigger device buffers are processed in pieces so the
 /// scratch buffer can be allocated up front.
@@ -36,11 +37,16 @@ impl std::error::Error for AudioError {}
 pub struct AudioDevice {
     _stream: Stream,
     sample_rate: u32,
+    stats: std::sync::Arc<AudioStats>,
 }
 
 impl AudioDevice {
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.stats.snapshot()
     }
 
     /// Opens the default output device and starts a stream mixing for the returned handle.
@@ -55,6 +61,7 @@ impl AudioDevice {
         let config: StreamConfig = supported.into();
         let sample_rate = config.sample_rate;
         let (handle, mixer) = mixer::create(sample_rate);
+        let stats = handle.stats_handle();
 
         let stream = match format {
             SampleFormat::F32 => build::<f32>(&device, config, mixer),
@@ -69,6 +76,7 @@ impl AudioDevice {
             Self {
                 _stream: stream,
                 sample_rate,
+                stats,
             },
             handle,
         ))
@@ -89,13 +97,15 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
+                let started = Instant::now();
                 for chunk in data.chunks_mut(channels * MAX_CHUNK_FRAMES) {
                     let frames = chunk.len() / channels;
                     mixer.render(&mut scratch[..frames * 2]);
                     write_frames(chunk, channels, &scratch[..frames * 2]);
                 }
+                mixer.record_callback(started.elapsed());
             },
-            |e| eprintln!("audio stream error: {e}"),
+            |e| tracing::error!(error = %e, "audio stream error"),
             None,
         )
         .map_err(|e| AudioError::Stream(e.to_string()))

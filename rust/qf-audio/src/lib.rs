@@ -10,4 +10,5 @@ pub mod spatial;
 pub mod system;
 
 pub use device::{AudioDevice, AudioError};
+pub use mixer::{AudioStats, AudioStatsSnapshot};
 pub use system::AudioSystem;

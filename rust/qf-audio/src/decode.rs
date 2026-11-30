@@ -40,6 +40,7 @@ impl std::error::Error for DecodeError {}
 
 /// Detects the container from its magic bytes and decodes it.
 pub fn decode(data: &[u8]) -> Result<Pcm, DecodeError> {
+    profiling::scope!("qf_audio::decode");
     if data.starts_with(b"RIFF") {
         decode_wav(data)
     } else if data.starts_with(b"OggS") {
