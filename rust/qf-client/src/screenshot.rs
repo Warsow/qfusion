@@ -1,0 +1,121 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use qf_math::Vec3;
+use qf_sim::combat::PlayerInput;
+use qf_sim::entities::Gametype;
+use qf_sim::movement::walk::WalkCommand;
+
+use crate::cli::{CliOptions, ScreenshotArgs};
+use crate::content::{LoadedMap, load_content};
+use crate::hud::runtime::HudKeyState;
+use crate::hud::{HudController, HudFrameContext, Screen};
+use crate::session::{ActiveSession, BombSession, ClientSession, FreeplaySession};
+
+pub fn run_screenshot(
+    options: &CliOptions,
+    shot: &ScreenshotArgs,
+    map: &LoadedMap,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let assets = Arc::new(load_content(&options.game_dirs, map.map_pk3()));
+    let eye = (map.initial_spawn().position + Vec3::Z * 30.0).to_array();
+    let angles = map.initial_spawn().view_angles.to_array();
+    if options.hud_override.is_none() {
+        return qf_render::headless::screenshot(
+            &shot.path,
+            &assets,
+            map.bsp(),
+            map.world_mesh(),
+            shot.eye.unwrap_or(eye),
+            shot.angles.unwrap_or(angles),
+            shot.size,
+            options.fov,
+            options.freeplay,
+        );
+    }
+
+    let mut session = if options.freeplay {
+        ActiveSession::Freeplay(Box::new(FreeplaySession::new(
+            map.initial_spawn(),
+            map.spawn_gametype_entities(&Gametype::free_for_all()),
+        )))
+    } else {
+        let mut session =
+            ActiveSession::Bomb(Box::new(BombSession::new(map.bsp_arc(), options.team, 1)?));
+        session.set_asset_manager(Arc::clone(&assets));
+        session.step(
+            map,
+            Duration::from_millis(5016),
+            WalkCommand::default(),
+            &mut || PlayerInput::default(),
+        )?;
+        session
+    };
+    session.set_asset_manager(Arc::clone(&assets));
+
+    let (session_eye, session_angles) = session.view();
+    let view_eye = if shot.eye.is_none() && shot.angles.is_none() {
+        session_eye
+    } else {
+        shot.eye.unwrap_or(eye)
+    };
+    let view_angles = if shot.eye.is_none() && shot.angles.is_none() {
+        session_angles
+    } else {
+        shot.angles.unwrap_or(angles)
+    };
+
+    let mut hud = HudController::new(&assets, map, options.hud_override.as_deref());
+    if hud.regular_hud.is_none() {
+        return Err("no Warsow HUD script is available".into());
+    }
+    let snapshot = session.snapshot();
+    hud.sync_frame(
+        map,
+        &snapshot,
+        None,
+        HudFrameContext {
+            now_secs: if options.freeplay { 0.0 } else { 5.016 },
+            dt: 0.0,
+            view_angles,
+            aspect: shot.size.0 as f32 / shot.size.1 as f32,
+            fov_x: options.fov,
+            keys: HudKeyState::default(),
+            scoreboard: false,
+            ui_active: false,
+            cursor: [0.0; 2],
+        },
+    );
+    let screen = Screen {
+        width: shot.size.0 as f32,
+        height: shot.size.1 as f32,
+        scale: 1.0,
+    };
+    let canvas = hud.build_canvas(
+        &screen,
+        snapshot.is_spectating,
+        snapshot.bomb_hud.as_ref(),
+        false,
+        |_, _| {},
+    );
+    let world = qf_render::headless::ScreenshotWorld {
+        mover_poses: snapshot.movers,
+        entity_assets: snapshot.entity_assets,
+        static_assets: session
+            .static_asset_references()
+            .ok_or("session static assets are unavailable")?,
+    };
+
+    qf_render::headless::screenshot_with_hud(
+        &shot.path,
+        assets,
+        map.bsp(),
+        map.world_mesh(),
+        view_eye,
+        view_angles,
+        shot.size,
+        options.fov,
+        world,
+        canvas,
+    )
+}

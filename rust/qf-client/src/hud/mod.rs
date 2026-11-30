@@ -19,10 +19,10 @@ use qf_math::Vec3;
 use qf_render::camera::view_projection;
 use qf_sim::combat::{Team, WeaponId};
 
-use qf_client::command::TeamChoice;
-use qf_client::config::paths::hud_layout_path;
-use qf_client::content::LoadedMap;
-use qf_client::session::{BombHud, SessionSnapshot, SessionStepOutput};
+use crate::command::TeamChoice;
+use crate::config::paths::hud_layout_path;
+use crate::content::LoadedMap;
+use crate::session::{BombHud, SessionSnapshot, SessionStepOutput};
 
 use crosshair::Crosshair;
 use runtime::{BombState, HudEnv, HudKeyState, HudMiniMapIcon, HudPlayer, ItemTimer};
@@ -31,12 +31,16 @@ use weapon::{WeaponHud, WeaponSnapshot};
 pub fn load_hud_program(assets: &AssetManager, name: &str) -> Option<HudProgram> {
     match assets.load_hud(name) {
         Ok(program) => {
+            tracing::info!(hud = %program.name, statements = program.statements.len(), "loaded Warsow HUD");
             for image in &program.precached_images {
                 let _ = assets.image(image);
             }
             Some(program)
         }
-        Err(_) => None,
+        Err(error) => {
+            tracing::warn!(hud = name, %error, "Warsow HUD unavailable");
+            None
+        }
     }
 }
 
@@ -72,7 +76,13 @@ pub struct HudController {
 impl HudController {
     pub fn new(assets: &AssetManager, map: &LoadedMap, hud_override: Option<&str>) -> Self {
         let mut layout = match hud_layout_path() {
-            Some(path) => HudLayout::load(&path).0,
+            Some(path) => {
+                let (layout, error) = HudLayout::load(&path);
+                if let Some(error) = error {
+                    tracing::warn!(path = %path.display(), %error, "HUD layout ignored");
+                }
+                layout
+            }
             None => HudLayout::default(),
         };
         if let Some(name) = hud_override {
@@ -144,7 +154,9 @@ impl HudController {
 
     pub fn save_layout(&self) {
         if let Some(path) = hud_layout_path() {
-            let _ = self.layout.save(&path);
+            if let Err(error) = self.layout.save(&path) {
+                tracing::error!(path = %path.display(), %error, "HUD settings not saved");
+            }
         }
     }
 
@@ -250,6 +262,9 @@ impl HudController {
         });
         self.env.update_frame(frame.now_secs, frame.dt);
         self.env.tracker.keys = frame.keys;
+        self.env
+            .tracker
+            .update_strafe(snapshot.velocity, frame.view_angles, frame.dt);
         self.env.fps = self.fps.shown() as f32;
         self.env.velocity = snapshot.velocity;
         self.env.eye = Vec3::from_array(snapshot.eye);
@@ -367,17 +382,25 @@ impl HudController {
         };
         if let Some(step) = step_output {
             for event in &step.events.pickup_events {
-                if let qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, item, .. } = event {
-                    if let Some(hud_item) =
-                        qf_content::items::item_by_classname(item.def().classname)
-                    {
-                        self.env.tracker.record_pickup(hud_item.tag, frame.now_secs);
-                        self.env.tracker.item_timers.push(ItemTimer {
-                            item_tag: hud_item.tag,
-                            remaining_secs: item.def().respawn_ms as f32 / 1000.0,
-                            location_id: (*pickup) as i32,
-                            team: 0,
-                        });
+                match event {
+                    qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, item, .. } => {
+                        if let Some(hud_item) =
+                            qf_content::items::item_by_classname(item.def().classname)
+                        {
+                            self.env.tracker.record_pickup(hud_item.tag, frame.now_secs);
+                            self.env.tracker.item_timers.push(ItemTimer {
+                                item_tag: hud_item.tag,
+                                remaining_secs: item.def().respawn_ms as f32 / 1000.0,
+                                location_id: *pickup as i32,
+                                team: 0,
+                            });
+                        }
+                    }
+                    qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
+                        self.env
+                            .tracker
+                            .item_timers
+                            .retain(|timer| timer.location_id != *pickup as i32);
                     }
                 }
             }

@@ -1,6 +1,6 @@
 //! Legacy Bomb and Defuse HUD drawing.
 
-use qf_client::session::BombHud;
+use crate::session::BombHud;
 use qf_render::canvas::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
 
 pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
