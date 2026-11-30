@@ -4,8 +4,8 @@ use qf_content::hud::{HudStat, HudStatProvider, HudStmt, load_hud_script, parse_
 use qf_content::vfs::Vfs;
 use qf_sim::combat::{Team, WeaponId};
 
-use crate::hud::{Canvas, HudDrawCmd};
-use crate::weapon_hud::WeaponSnapshot;
+use crate::hud::weapon::WeaponSnapshot;
+use qf_render::canvas::{Canvas, HudDrawCmd};
 
 use super::{BombState, HudEnv, HudExecutor, IMG_BOMB_CARRYING, IMG_BOMB_DROP, ItemTimer};
 
