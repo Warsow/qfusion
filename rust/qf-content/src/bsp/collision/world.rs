@@ -13,6 +13,8 @@ impl Bsp {
         maxs: [f32; 3],
         contents_mask: u32,
     ) -> Result<Trace, TraceError> {
+        #[cfg(feature = "profile-collision")]
+        profiling::scope!("Bsp::trace");
         if start
             .iter()
             .chain(end.iter())
@@ -185,6 +187,8 @@ impl Bsp {
         contents_mask: u32,
         mut result: Trace,
     ) -> Trace {
+        #[cfg(feature = "profile-collision")]
+        profiling::scope!("Bsp::position_test");
         let box_mins: [f32; 3] = std::array::from_fn(|axis| origin[axis] + mins[axis] - 1.0);
         let box_maxs: [f32; 3] = std::array::from_fn(|axis| origin[axis] + maxs[axis] + 1.0);
         let center: [f32; 3] = std::array::from_fn(|axis| (box_mins[axis] + box_maxs[axis]) * 0.5);

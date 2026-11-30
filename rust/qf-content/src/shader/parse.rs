@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use super::lexer::{Cursor, Tok, eval_condition};
+use super::library::key;
 use super::types::{
     AlphaFunc, AlphaGen, Blend, BlendFactor, Cull, MapSource, RgbGen, Shader, SkyParms, Stage,
     SurfaceParms, TcGen, TcMod, WaveFunc, Waveform,
@@ -23,7 +26,6 @@ pub const IGNORED_SHADER_DIRECTIVES: &[&str] = &[
     "offsetmappingscale",
     "glossexponent",
     "glossintensity",
-    "template",
     "softparticle",
     "forceworldoutlines",
     "fogparms",
@@ -47,7 +49,7 @@ pub const IGNORED_SHADER_DIRECTIVES: &[&str] = &[
 pub const IGNORED_SHADER_PREFIXES: &[&str] = &["qer_", "q3map_"];
 
 /// Stage level directives that are deliberately not interpreted (cube maps, timelines,
-/// distortion, cel shading and other effects the world pass does not implement).
+/// distortion and other effects the world pass does not implement).
 pub const IGNORED_STAGE_DIRECTIVES: &[&str] = &[
     "cubemap",
     "shadecubemap",
@@ -56,7 +58,6 @@ pub const IGNORED_STAGE_DIRECTIVES: &[&str] = &[
     "timelinemap2",
     "timelineclampmap2",
     "distortion",
-    "celshade",
     "detail",
     "greyscale",
     "grayscale",
@@ -152,6 +153,7 @@ fn parse_rgbgen(args: &[String]) -> Option<RgbGen> {
 
 fn parse_alphagen(args: &[String]) -> Option<AlphaGen> {
     Some(match args.first()?.to_ascii_lowercase().as_str() {
+        "entity" => AlphaGen::Entity,
         "vertex" | "exactvertex" => AlphaGen::Vertex,
         "const" | "constant" => AlphaGen::Const(num(args, 1)?),
         "wave" => AlphaGen::Wave(waveform(&args[1..])?),
@@ -227,9 +229,13 @@ fn parse_map(args: &[String]) -> Option<MapSource> {
 }
 
 /// Parses one stage body; the cursor sits just after the opening brace.
-fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> Stage {
+/// Returns `None` for cubemap-only stages (`cubemap`, `shadecubemap`, `surroundmap`) that
+/// carry no 2D map so they do not turn into flat `$whiteimage` draws.
+fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> Option<Stage> {
     let mut stage = Stage::new(MapSource::White);
     let mut explicit_depth_write = false;
+    let mut has_map = false;
+    let mut cubemap_only = false;
     loop {
         cur.skip_newlines();
         match cur.peek() {
@@ -264,6 +270,7 @@ fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> St
                         Some(map) => {
                             stage.map = map;
                             stage.clamp = key == "clampmap";
+                            has_map = true;
                         }
                         None => bad(&key),
                     },
@@ -274,6 +281,7 @@ fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> St
                                 frames: args[1..].to_vec(),
                             };
                             stage.clamp = key == "animclampmap";
+                            has_map = true;
                         }
                         _ => bad(&key),
                     },
@@ -314,6 +322,17 @@ fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> St
                             args.first().cloned().unwrap_or_else(|| shader.to_string()),
                         );
                         stage.material = true;
+                        has_map = true;
+                    }
+                    "celshade" => match parse_map(&args) {
+                        Some(map) if args.len() >= 2 => {
+                            stage.map = map;
+                            has_map = true;
+                        }
+                        _ => bad("celshade"),
+                    },
+                    "cubemap" | "shadecubemap" | "surroundmap" => {
+                        cubemap_only = true;
                     }
                     "depthwrite" => explicit_depth_write = true,
                     "depthfunc" => {
@@ -329,13 +348,56 @@ fn parse_stage(cur: &mut Cursor, warnings: &mut Vec<String>, shader: &str) -> St
             }
         }
     }
+    if cubemap_only && !has_map {
+        return None;
+    }
     stage.depth_write = explicit_depth_write || (stage.blend.is_none());
-    stage
+    Some(stage)
+}
+
+fn expand_word(word: &str, args: &[String]) -> Option<String> {
+    if !word.contains('$') {
+        return Some(word.to_string());
+    }
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            let mut index = 0usize;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                index = index
+                    .saturating_mul(10)
+                    .saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if j > i + 1 && index > 0 {
+                out.push_str(args.get(index - 1)?);
+                i = j;
+                continue;
+            }
+        }
+        let ch = word[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn expand_template(body: &[Tok], args: &[String]) -> Option<Vec<Tok>> {
+    body.iter()
+        .map(|tok| match tok {
+            Tok::Word(w) => expand_word(w, args).map(Tok::Word),
+            other => Some(other.clone()),
+        })
+        .collect()
 }
 
 pub(super) fn parse_shader_body(
     cur: &mut Cursor,
     name: &str,
+    templates: &HashMap<String, Vec<Tok>>,
     warnings: &mut Vec<String>,
 ) -> Shader {
     let mut shader = Shader {
@@ -348,6 +410,34 @@ pub(super) fn parse_shader_body(
         implicit: false,
     };
     let mut polygon_offset = false;
+    let mut active_templates = Vec::new();
+    parse_into_shader(
+        cur,
+        name,
+        &mut shader,
+        &mut polygon_offset,
+        Some(templates),
+        &mut active_templates,
+        warnings,
+    );
+    if polygon_offset {
+        shader.sort.get_or_insert(4.0);
+        for stage in &mut shader.stages {
+            stage.polygon_offset = true;
+        }
+    }
+    shader
+}
+
+fn parse_into_shader(
+    cur: &mut Cursor,
+    name: &str,
+    shader: &mut Shader,
+    polygon_offset: &mut bool,
+    templates: Option<&HashMap<String, Vec<Tok>>>,
+    active_templates: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     loop {
         cur.skip_newlines();
         match cur.peek() {
@@ -358,35 +448,89 @@ pub(super) fn parse_shader_body(
             }
             Some(Tok::Open) => {
                 cur.pos += 1;
-                let stage = parse_stage(cur, warnings, name);
-                if stage.material {
+                let Some(mut stage) = parse_stage(cur, warnings, name) else {
+                    continue;
+                };
+                if stage.material
+                    && stage.blend.is_none()
+                    && stage.alpha_func.is_none()
+                    && !shader.parms.nolightmap
+                    && !matches!(stage.rgb_gen, RgbGen::Vertex | RgbGen::ExactVertex)
+                {
                     // Same layering as the implicit shader: lightmap, then diffuse filter.
                     let mut lit = Stage::new(MapSource::Lightmap);
                     lit.tc_gen = TcGen::Lightmap;
                     shader.stages.push(lit);
-                    let mut diffuse = stage;
-                    diffuse.blend = Some(Blend {
+                    stage.blend = Some(Blend {
                         src: BlendFactor::DstColor,
                         dst: BlendFactor::Zero,
                     });
-                    diffuse.depth_write = false;
-                    shader.stages.push(diffuse);
+                    stage.depth_write = false;
+                    shader.stages.push(stage);
                 } else {
+                    if stage.material
+                        && stage.blend.is_none()
+                        && shader.parms.nolightmap
+                        && stage.rgb_gen == RgbGen::Identity
+                    {
+                        stage.rgb_gen = RgbGen::Vertex;
+                    }
                     shader.stages.push(stage);
                 }
             }
             Some(Tok::Newline) => unreachable!(),
-            Some(Tok::Word(key)) => {
-                let key = key.to_ascii_lowercase();
+            Some(Tok::Word(word)) => {
+                let word = word.to_ascii_lowercase();
                 cur.pos += 1;
                 let args = cur.args();
-                if key == "if" {
+                if word == "if" {
                     if !eval_condition(&args) {
                         cur.skip_to_endif();
                     }
                     continue;
                 }
-                match key.as_str() {
+                match word.as_str() {
+                    "template" => {
+                        if let (Some(templates), Some(tpl_name)) = (templates, args.first())
+                            && let Some(tpl_body) = templates.get(&key(tpl_name))
+                            && let Some(expanded) = expand_template(tpl_body, &args[1..])
+                        {
+                            let mut sub = Cursor {
+                                toks: expanded,
+                                pos: 0,
+                            };
+                            let template_key = key(tpl_name);
+                            if active_templates.contains(&template_key) {
+                                // Legacy scripts contain a few no-op direct self-calls. Keep those
+                                // silent, but diagnose genuine multi-template cycles.
+                                if active_templates.len() > 1
+                                    || active_templates.last() != Some(&template_key)
+                                {
+                                    warnings.push(format!(
+                                        "{name}: template cycle detected: {} -> {}",
+                                        active_templates.join(" -> "),
+                                        template_key
+                                    ));
+                                }
+                            } else if active_templates.len() >= 16 {
+                                warnings.push(format!(
+                                    "{name}: template expansion exceeded depth 16 at `{template_key}`"
+                                ));
+                            } else {
+                                active_templates.push(template_key);
+                                parse_into_shader(
+                                    &mut sub,
+                                    name,
+                                    shader,
+                                    polygon_offset,
+                                    Some(templates),
+                                    active_templates,
+                                    warnings,
+                                );
+                                active_templates.pop();
+                            }
+                        }
+                    }
                     "cull" => {
                         shader.cull = match args.first().map(|a| a.to_ascii_lowercase()) {
                             Some(a) if matches!(a.as_str(), "none" | "twosided" | "disable") => {
@@ -425,7 +569,7 @@ pub(super) fn parse_shader_body(
                         });
                         shader.parms.sky = true;
                     }
-                    "polygonoffset" => polygon_offset = true,
+                    "polygonoffset" => *polygon_offset = true,
                     "sort" => {
                         shader.sort = args.first().and_then(|a| {
                             a.parse().ok().or(match a.to_ascii_lowercase().as_str() {
@@ -443,16 +587,9 @@ pub(super) fn parse_shader_body(
                     }
                     k if IGNORED_SHADER_DIRECTIVES.contains(&k)
                         || IGNORED_SHADER_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
-                    _ => warnings.push(format!("{name}: unknown directive `{key}`")),
+                    _ => warnings.push(format!("{name}: unknown directive `{word}`")),
                 }
             }
         }
     }
-    if polygon_offset {
-        shader.sort.get_or_insert(4.0);
-        for stage in &mut shader.stages {
-            stage.polygon_offset = true;
-        }
-    }
-    shader
 }

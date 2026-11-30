@@ -1,8 +1,8 @@
 use super::error::BspError;
 use super::format::*;
 use super::format::{
-    L_BRUSHES, L_BRUSHSIDES, L_ELEMENTS, L_ENTITIES, L_FACES, L_FOGS, L_LIGHTGRID, L_MODELS,
-    L_NODES, L_PLANES, L_SHADERS, L_VERTEXES,
+    L_BRUSHES, L_BRUSHSIDES, L_ELEMENTS, L_ENTITIES, L_FACES, L_FOGS, L_LIGHTARRAY, L_LIGHTGRID,
+    L_MODELS, L_NODES, L_PLANES, L_SHADERS, L_VERTEXES,
 };
 use super::lightmap::LightmapAtlas;
 use super::{entities, lightgrid, patch};
@@ -27,6 +27,8 @@ fn cstr(b: &[u8]) -> String {
 
 impl Bsp {
     pub fn parse(data: &[u8]) -> Result<Bsp, BspError> {
+        profiling::scope!("Bsp::parse");
+        tracing::debug!(bytes = data.len(), "parsing BSP");
         if data.len() < 8 {
             return Err(BspError::Truncated {
                 needed: 8,
@@ -275,7 +277,18 @@ impl Bsp {
                         .ok()?;
                     <[f32; 3]>::try_from(v).ok()
                 });
-            lightgrid::LightGrid::parse(slice(L_LIGHTGRID), mins, maxs, grid_size)
+            match format {
+                Format::Fbsp => lightgrid::LightGrid::parse_fbsp(
+                    slice(L_LIGHTGRID),
+                    slice(L_LIGHTARRAY),
+                    mins,
+                    maxs,
+                    grid_size,
+                ),
+                Format::Ibsp => {
+                    lightgrid::LightGrid::parse(slice(L_LIGHTGRID), mins, maxs, grid_size)
+                }
+            }
         };
         let mut bsp = Bsp {
             format,
@@ -306,6 +319,9 @@ impl Bsp {
         bsp.validate()?;
         bsp.build_patch_collision();
         for (i, &lump_name) in LUMP_NAMES.iter().take(nlumps).enumerate().skip(16) {
+            if i == L_LIGHTARRAY {
+                continue;
+            }
             if bsp.lumps[i].len > 0 {
                 bsp.diagnostics.push(format!(
                     "lump {} ({}) present ({} bytes): preserved as offset/len only, not decoded",
@@ -340,6 +356,15 @@ impl Bsp {
                     .push(format!("{} {n} faces are skipped", by_type[t as usize]));
             }
         }
+        tracing::debug!(
+            format = ?bsp.format,
+            vertices = bsp.vertices.len(),
+            faces = bsp.faces.len(),
+            models = bsp.models.len(),
+            patches = bsp.patches.len(),
+            diagnostics = bsp.diagnostics.len(),
+            "parsed BSP"
+        );
         Ok(bsp)
     }
 

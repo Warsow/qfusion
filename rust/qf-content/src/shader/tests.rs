@@ -271,3 +271,206 @@ fn templated_arguments_do_not_warn() {
     lib.parse_script("a {\n{\nmap $1\nrgbgen $2\n}\n}", "t");
     assert!(lib.warnings.is_empty(), "{:?}", lib.warnings);
 }
+
+#[test]
+fn expands_templates_and_celshade_diffuse_maps() {
+    let script = r#"
+weapon_Hit_Template
+{
+    cull none
+    {
+        map models/weapon_hits/$1/$2.tga
+        rgbgen entity
+        alphagen entity
+        blendfunc GL_SRC_ALPHA GL_ONE
+    }
+}
+models/weapon_hits/gunblade/hit_blastexp
+{
+    template weapon_Hit_Template gunblade hit_blastexp
+}
+models/objects/projectile/glauncher/grenade
+{
+    {
+        celshade models/objects/projectile/glauncher/grenade.tga env/cell
+    }
+    {
+        map models/objects/projectile/glauncher/grenade_pulse.tga
+        blendfunc add
+    }
+}
+recursive_tpl
+{
+    template recursive_tpl
+}
+"#;
+    let mut lib = ShaderLib::new();
+    lib.parse_script(script, "t");
+    assert!(lib.warnings.is_empty(), "{:?}", lib.warnings);
+
+    let hit = lib.get("models/weapon_hits/gunblade/hit_blastexp").unwrap();
+    assert_eq!(hit.cull, Cull::None);
+    assert_eq!(hit.stages.len(), 1);
+    assert_eq!(
+        hit.stages[0].map,
+        MapSource::Image("models/weapon_hits/gunblade/hit_blastexp.tga".into())
+    );
+    assert_eq!(hit.stages[0].rgb_gen, RgbGen::Entity);
+    assert_eq!(hit.stages[0].alpha_gen, AlphaGen::Entity);
+    assert_eq!(
+        hit.stages[0].blend,
+        Some(Blend {
+            src: BlendFactor::SrcAlpha,
+            dst: BlendFactor::One,
+        })
+    );
+
+    let grenade = lib
+        .get("models/objects/projectile/glauncher/grenade")
+        .unwrap();
+    assert_eq!(grenade.stages.len(), 2);
+    assert_eq!(
+        grenade.stages[0].map,
+        MapSource::Image("models/objects/projectile/glauncher/grenade.tga".into())
+    );
+    assert!(grenade.stages[0].blend.is_none());
+    assert!(lib.get("recursive_tpl").unwrap().stages.is_empty());
+}
+
+#[test]
+fn skips_cubemap_only_stages_and_preserves_blended_or_cutout_materials() {
+    let script = r#"
+models/mapobjects/teleporter/teleporter_01_b
+{
+    surfaceparm nolightmap
+    if textureCubeMap
+    {
+        surroundmap env/televoid/void
+        rgbgen identity
+    }
+    endif
+    {
+        rgbgen vertex
+        material models/mapobjects/teleporter/teleporter_01_b.tga
+        blendfunc blend
+    }
+}
+textures/wsw_city1/townsign01
+{
+    surfaceparm nolightmap
+    {
+        rgbgen vertex
+        material textures/wsw_city1/townsign01.tga
+        alphafunc GE128
+        depthwrite
+    }
+}
+"#;
+    let mut lib = ShaderLib::new();
+    lib.parse_script(script, "t");
+    assert!(lib.warnings.is_empty(), "{:?}", lib.warnings);
+
+    let tele = lib
+        .get("models/mapobjects/teleporter/teleporter_01_b")
+        .unwrap();
+    assert_eq!(tele.stages.len(), 1);
+    assert_eq!(
+        tele.stages[0].map,
+        MapSource::Image("models/mapobjects/teleporter/teleporter_01_b.tga".into())
+    );
+    assert_eq!(
+        tele.stages[0].blend,
+        Some(Blend {
+            src: BlendFactor::SrcAlpha,
+            dst: BlendFactor::OneMinusSrcAlpha,
+        })
+    );
+
+    let sign = lib.get("textures/wsw_city1/townsign01").unwrap();
+    assert_eq!(sign.stages.len(), 1);
+    assert_eq!(sign.stages[0].alpha_func, Some(AlphaFunc::Ge128));
+    assert!(sign.stages[0].blend.is_none());
+}
+
+#[test]
+fn nested_templates_expand_and_cycles_are_guarded() {
+    let script = r#"
+inner_tpl { { map gfx/hud/$1.tga blendfunc blend } }
+outer_tpl { template inner_tpl $1 }
+test/nested { template outer_tpl icons }
+a_tpl { template b_tpl }
+b_tpl { template a_tpl }
+test/cycle { template a_tpl }
+"#;
+    let mut lib = ShaderLib::new();
+    lib.parse_script(script, "nested");
+    let nested = lib.get("test/nested").unwrap();
+    assert_eq!(
+        nested.stages[0].map,
+        MapSource::Image("gfx/hud/icons.tga".into())
+    );
+    assert!(lib.get("test/cycle").unwrap().stages.is_empty());
+    assert!(
+        lib.warnings
+            .iter()
+            .any(|warning| warning.contains("template cycle")),
+        "{:?}",
+        lib.warnings
+    );
+}
+
+#[test]
+fn warsow_hud_shader_template_patterns_expand() {
+    let script = r#"
+weaponIcon_HUD_Template { { map gfx/hud/icons/$1.tga blendfunc blend alphagen vertex } }
+simpleIcon_HUD_Template { { map gfx/hud/icons/$1.tga blendfunc blend } }
+number_HUD_Template { { clampmap gfx/hud/$1.tga blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA rgbgen vertex alphagen vertex } }
+key_HUD_Template { { clampmap gfx/hud/keys/$1.tga blendfunc blend alphaGen vertex } }
+template_HUD_Iconflag_Teamed {
+{
+clampmap gfx/hud/icons/flags/iconflag
+blendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA
+rgbgen teamcolor $1
+}
+}
+template_HUD_Iconflag_State {
+{ clampmap gfx/hud/icons/flags/iconflag
+}
+{ clampmap gfx/hud/icons/$1
+}
+}
+gfx/wtest { template weaponIcon_HUD_Template weapon/rocket }
+gfx/stest { template simpleIcon_HUD_Template ammo/pack }
+gfx/ntest { template number_HUD_Template sbnums }
+gfx/ktest { template key_HUD_Template key_forward }
+gfx/fa { template template_HUD_Iconflag_Teamed 2 }
+gfx/fb { template template_HUD_Iconflag_Teamed 3 }
+gfx/fp { template template_HUD_Iconflag_State pmark }
+gfx/fq { template template_HUD_Iconflag_State qmarkuh }
+gfx/fr { template template_HUD_Iconflag_State arrowmark }
+"#;
+    let mut lib = ShaderLib::new();
+    lib.parse_script(script, "hud-template-test");
+    assert!(lib.warnings.is_empty(), "{:?}", lib.warnings);
+    assert!(matches!(
+        lib.get("gfx/fa").unwrap().stages[0].rgb_gen,
+        RgbGen::TeamColor(2)
+    ));
+    assert!(matches!(
+        lib.get("gfx/fb").unwrap().stages[0].rgb_gen,
+        RgbGen::TeamColor(3)
+    ));
+    assert_eq!(lib.get("gfx/fp").unwrap().stages.len(), 2);
+    assert_eq!(
+        lib.get("gfx/fq").unwrap().stages[1].map,
+        MapSource::Image("gfx/hud/icons/qmarkuh".into())
+    );
+    assert_eq!(
+        lib.get("gfx/fr").unwrap().stages[1].map,
+        MapSource::Image("gfx/hud/icons/arrowmark".into())
+    );
+    assert_eq!(
+        lib.get("gfx/ntest").unwrap().stages[0].map,
+        MapSource::Image("gfx/hud/sbnums.tga".into())
+    );
+}

@@ -25,4 +25,4 @@ pub use format::{
 };
 pub use lightmap::LightmapAtlas;
 pub use mesh::WorldMesh;
-pub use pk3::read_pk3_entry;
+pub use pk3::{read_pk3_bsp, read_pk3_entry};

@@ -241,6 +241,13 @@ pub fn tessellate_lit(
     cp: [usize; 2],
     flat: [u32; 2],
 ) -> PatchGrid {
+    profiling::scope!("bsp::patch::tessellate_lit");
+    tracing::debug!(
+        control_points = positions.len(),
+        ?cp,
+        ?flat,
+        "tessellating BSP patch"
+    );
     let step = [1usize << flat[0], 1usize << flat[1]];
     let size = grid_size(cp, step);
     let grid = evaluate(positions, cp, step);
@@ -251,14 +258,16 @@ pub fn tessellate_lit(
         v.normalize();
         *n = v.to_array();
     }
-    PatchGrid {
+    let grid = PatchGrid {
         size: [cols.len(), rows.len()],
         positions: select(&grid, size[0], &cols, &rows),
         normals: normals_grid,
         uvs: select(&evaluate(uvs, cp, step), size[0], &cols, &rows),
         lm_uvs: select(&evaluate(lm_uvs, cp, step), size[0], &cols, &rows),
         colors: select(&evaluate(colors, cp, step), size[0], &cols, &rows),
-    }
+    };
+    tracing::debug!(?grid.size, vertices = grid.positions.len(), "tessellated BSP patch");
+    grid
 }
 
 /// Triangle indices for a grid, in the legacy winding.
@@ -428,6 +437,12 @@ pub fn build_facets(
     control_points: &[[f32; 3]],
     cp: [usize; 2],
 ) -> Option<([f32; 3], [f32; 3], Vec<PatchFacet>)> {
+    profiling::scope!("bsp::patch::build_facets");
+    tracing::debug!(
+        control_points = control_points.len(),
+        ?cp,
+        "building BSP patch facets"
+    );
     let flat = flatness(COLLISION_SUBDIVISIONS, control_points, cp);
     let step = [1usize << flat[0], 1usize << flat[1]];
     let size = grid_size(cp, step);
@@ -472,6 +487,7 @@ pub fn build_facets(
         mins[k] -= 1.0;
         maxs[k] += 1.0;
     }
+    tracing::debug!(facets = facets.len(), ?flat, "built BSP patch facets");
     Some((mins, maxs, facets))
 }
 

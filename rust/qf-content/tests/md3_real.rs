@@ -17,7 +17,12 @@ fn parses_all_item_weapon_and_object_models() {
     let mut vfs = Vfs::new();
     vfs.mount_pk3_dir(&dir).unwrap();
     let mut n = 0;
-    for prefix in ["models/items/", "models/weapons/", "models/objects/"] {
+    for prefix in [
+        "models/items/",
+        "models/weapons/",
+        "models/objects/",
+        "models/weapon_hits/",
+    ] {
         for name in vfs.list(prefix).into_iter().filter(|f| f.ends_with(".md3")) {
             let m = md3::parse(&vfs.read(&name).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
             // `*_hand` models are tag-only.

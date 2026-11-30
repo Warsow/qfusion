@@ -40,8 +40,12 @@ impl Rgba8Image {
     /// Decodes with the format taken from a file extension when known; TGA has no magic
     /// number, so content sniffing alone cannot identify it.
     pub fn decode_hint(data: &[u8], ext: Option<&str>) -> Result<Self, ImageError> {
+        profiling::scope!("Rgba8Image::decode_hint");
+        tracing::debug!(bytes = data.len(), extension = ext, "decoding image");
         if data.starts_with(&KTX_MAGIC) || ext.is_some_and(|e| e.eq_ignore_ascii_case("ktx")) {
-            return Self::decode_ktx(data);
+            let image = Self::decode_ktx(data)?;
+            tracing::debug!(width = image.width, height = image.height, "decoded image");
+            return Ok(image);
         }
         let format = ext.and_then(image::ImageFormat::from_extension);
         let loaded = match format {
@@ -56,17 +60,20 @@ impl Rgba8Image {
                 if format == Some(image::ImageFormat::Tga)
                     && let Ok(tga) = decode_tga(data)
                 {
+                    tracing::debug!(width = tga.width, height = tga.height, "decoded image");
                     return Ok(tga);
                 }
                 return Err(ImageError::Decode(e.to_string()));
             }
         };
         let rgba = img.to_rgba8();
-        Ok(Self {
+        let image = Self {
             width: rgba.width(),
             height: rgba.height(),
             pixels: rgba.into_raw(),
-        })
+        };
+        tracing::debug!(width = image.width, height = image.height, "decoded image");
+        Ok(image)
     }
 
     /// KTX1 container: uncompressed 8-bit formats (luminance, alpha, RGB(A), BGR(A)) and
@@ -105,6 +112,12 @@ impl Rgba8Image {
 
     /// Full mip chain down to 1x1, starting with `self`; each level is a 2x2 box filter.
     pub fn mip_chain(&self) -> Vec<Rgba8Image> {
+        profiling::scope!("Rgba8Image::mip_chain");
+        tracing::debug!(
+            width = self.width,
+            height = self.height,
+            "generating image mip chain"
+        );
         let mut chain = vec![self.clone()];
         while let Some(last) = chain.last() {
             if last.width == 1 && last.height == 1 {
@@ -113,6 +126,7 @@ impl Rgba8Image {
             let next = last.half();
             chain.push(next);
         }
+        tracing::debug!(levels = chain.len(), "generated image mip chain");
         chain
     }
 
@@ -179,11 +193,28 @@ pub fn builtin_image(name: &str) -> Option<Rgba8Image> {
 }
 
 pub fn load_image(vfs: &Vfs, name: &str) -> Result<Rgba8Image, ImageError> {
+    profiling::scope!("load_image");
+    tracing::debug!(name, "loading image");
     if let Some(img) = builtin_image(name) {
+        tracing::debug!(
+            name,
+            width = img.width,
+            height = img.height,
+            builtin = true,
+            "loaded image"
+        );
         return Ok(img);
     }
     let data = read_image(vfs, name)?;
-    Rgba8Image::decode_hint(&data.1, data.0.rsplit_once('.').map(|(_, e)| e))
+    let image = Rgba8Image::decode_hint(&data.1, data.0.rsplit_once('.').map(|(_, e)| e))?;
+    tracing::debug!(
+        name,
+        path = data.0,
+        width = image.width,
+        height = image.height,
+        "loaded image"
+    );
+    Ok(image)
 }
 
 fn read_image(vfs: &Vfs, name: &str) -> Result<(String, Vec<u8>), ImageError> {
@@ -197,8 +228,17 @@ fn read_image(vfs: &Vfs, name: &str) -> Result<(String, Vec<u8>), ImageError> {
 /// Loads an image with its full mip chain: the levels stored in a KTX file when they form a
 /// complete chain down to 1x1, otherwise a CPU generated chain.
 pub fn load_mip_chain(vfs: &Vfs, name: &str) -> Result<Vec<Rgba8Image>, ImageError> {
+    profiling::scope!("load_mip_chain");
+    tracing::debug!(name, "loading image mip chain");
     if let Some(img) = builtin_image(name) {
-        return Ok(img.mip_chain());
+        let levels = img.mip_chain();
+        tracing::debug!(
+            name,
+            levels = levels.len(),
+            builtin = true,
+            "loaded image mip chain"
+        );
+        return Ok(levels);
     }
     let (path, data) = read_image(vfs, name)?;
     if data.starts_with(&KTX_MAGIC) {
@@ -210,11 +250,34 @@ pub fn load_mip_chain(vfs: &Vfs, name: &str) -> Result<Vec<Rgba8Image>, ImageErr
             })
             && levels.last().is_some_and(|l| l.width == 1 && l.height == 1);
         if complete {
+            tracing::debug!(
+                name,
+                path,
+                levels = levels.len(),
+                source = "ktx",
+                "loaded image mip chain"
+            );
             return Ok(levels);
         }
-        return Ok(levels[0].mip_chain());
+        let chain = levels[0].mip_chain();
+        tracing::debug!(
+            name,
+            path,
+            levels = chain.len(),
+            source = "generated",
+            "loaded image mip chain"
+        );
+        return Ok(chain);
     }
-    Ok(Rgba8Image::decode_hint(&data, path.rsplit_once('.').map(|(_, e)| e))?.mip_chain())
+    let chain = Rgba8Image::decode_hint(&data, path.rsplit_once('.').map(|(_, e)| e))?.mip_chain();
+    tracing::debug!(
+        name,
+        path,
+        levels = chain.len(),
+        source = "generated",
+        "loaded image mip chain"
+    );
+    Ok(chain)
 }
 
 const KTX_MAGIC: [u8; 12] = *b"\xABKTX 11\xBB\r\n\x1A\n";

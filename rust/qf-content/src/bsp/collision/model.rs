@@ -11,6 +11,8 @@ impl Bsp {
         maxs: [f32; 3],
         contents_mask: u32,
     ) -> Result<bool, TraceError> {
+        #[cfg(feature = "profile-collision")]
+        profiling::scope!("Bsp::box_touches_model");
         if origin
             .iter()
             .chain(mins.iter())
@@ -45,6 +47,8 @@ impl Bsp {
         sweep: ([f32; 3], [f32; 3], [f32; 3], [f32; 3]),
         contents_mask: u32,
     ) -> Result<Trace, TraceError> {
+        #[cfg(feature = "profile-collision")]
+        profiling::scope!("Bsp::trace_model");
         let (start, end, mins, maxs) = sweep;
         if start
             .iter()

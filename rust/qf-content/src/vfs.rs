@@ -62,6 +62,8 @@ impl Vfs {
 
     /// Mounts a pk3 archive; its entries override earlier mounts.
     pub fn mount_pk3(&mut self, path: &Path) -> Result<usize, VfsError> {
+        profiling::scope!("Vfs::mount_pk3");
+        tracing::debug!(path = %path.display(), "mounting PK3");
         let file =
             File::open(path).map_err(|e| VfsError::Io(format!("{}: {e}", path.display())))?;
         let mut zip = ZipArchive::new(BufReader::new(file))
@@ -81,12 +83,15 @@ impl Vfs {
         }
         self.sources
             .push((path.display().to_string(), Source::Pk3(Mutex::new(zip))));
+        tracing::debug!(path = %path.display(), entries = count, "mounted PK3");
         Ok(count)
     }
 
     /// Mounts every `*.pk3` directly inside `dir` in alphabetical order, as the legacy
     /// filesystem does, and returns the number of archives mounted.
     pub fn mount_pk3_dir(&mut self, dir: &Path) -> Result<usize, VfsError> {
+        profiling::scope!("Vfs::mount_pk3_dir");
+        tracing::debug!(path = %dir.display(), "mounting PK3 directory");
         let mut paks: Vec<PathBuf> = std::fs::read_dir(dir)
             .map_err(|e| VfsError::Io(format!("{}: {e}", dir.display())))?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -99,6 +104,7 @@ impl Vfs {
         for pak in &paks {
             self.mount_pk3(pak)?;
         }
+        tracing::debug!(path = %dir.display(), archives = paks.len(), "mounted PK3 directory");
         Ok(paks.len())
     }
 
@@ -155,7 +161,7 @@ impl Vfs {
         Ok(data)
     }
 
-    /// Lists normalized entry names below `prefix` across all pk3 mounts.
+    /// Lists normalized entry names below `prefix` across archive and loose mounts.
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let prefix = normalize(prefix);
         let mut names: Vec<String> = self
@@ -164,8 +170,35 @@ impl Vfs {
             .filter(|name| name.starts_with(&prefix))
             .cloned()
             .collect();
+        for (_, source) in &self.sources {
+            if let Source::Dir(root) = source {
+                let mut files = Vec::new();
+                collect_files(root, root, &mut files);
+                names.extend(files.into_iter().filter(|name| name.starts_with(&prefix)));
+            }
+        }
         names.sort();
+        names.dedup();
         names
+    }
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_files(root, &path, out);
+        } else if file_type.is_file() {
+            if let Ok(relative) = path.strip_prefix(root) {
+                out.push(normalize(&relative.to_string_lossy()));
+            }
+        }
     }
 }
 

@@ -6,6 +6,8 @@ impl Bsp {
     /// Triangle mesh of a model (0 = world): planar and trisurf faces, plus
     /// patches tessellated at the legacy default `r_subdivisions`.
     pub fn model_mesh(&self, model: usize) -> Result<WorldMesh, BspError> {
+        profiling::scope!("Bsp::model_mesh");
+        tracing::debug!(model, "building BSP model mesh");
         let m = self.models.get(model).ok_or(BspError::IndexOutOfRange {
             what: "model".into(),
             index: model as i64,
@@ -76,6 +78,14 @@ impl Bsp {
                 mesh.triangle_shaders.push(f.shader as u32);
             }
         }
+        tracing::debug!(
+            model,
+            vertices = mesh.positions.len(),
+            triangles = mesh.indices.len() / 3,
+            patch_triangles = mesh.patch_triangles,
+            skipped_faces = mesh.skipped_faces,
+            "built BSP model mesh"
+        );
         Ok(mesh)
     }
 }

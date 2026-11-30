@@ -1,5 +1,8 @@
+pub mod assets;
 pub mod bsp;
+pub mod hud;
 pub mod image;
+pub mod items;
 pub mod map;
 pub mod md3;
 pub mod shader;

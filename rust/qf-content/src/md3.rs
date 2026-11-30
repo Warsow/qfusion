@@ -142,6 +142,8 @@ fn decode_normal(packed: u16) -> Vec3 {
 }
 
 pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
+    profiling::scope!("md3::parse");
+    tracing::debug!(bytes = data.len(), "parsing MD3");
     let r = Reader(data);
     if r.slice(0, 4, "header")? != IDENT {
         return Err(Md3Error::BadIdent);
@@ -249,13 +251,21 @@ pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
         so += ofs_end;
     }
 
-    Ok(Md3Model {
+    let model = Md3Model {
         name,
         frames,
         tags,
         num_tags,
         surfaces,
-    })
+    };
+    tracing::debug!(
+        name = model.name,
+        frames = model.frames.len(),
+        tags = model.tags.len(),
+        surfaces = model.surfaces.len(),
+        "parsed MD3"
+    );
+    Ok(model)
 }
 
 #[cfg(test)]

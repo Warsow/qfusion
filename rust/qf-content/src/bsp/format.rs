@@ -34,6 +34,7 @@ pub(super) const L_ELEMENTS: usize = 11;
 pub(super) const L_FOGS: usize = 12;
 pub(super) const L_FACES: usize = 13;
 pub(super) const L_LIGHTGRID: usize = 15;
+pub(super) const L_LIGHTARRAY: usize = 17;
 
 pub const FACETYPE_PLANAR: i32 = 1;
 pub const FACETYPE_PATCH: i32 = 2;

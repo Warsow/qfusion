@@ -130,6 +130,7 @@ pub enum RgbGen {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlphaGen {
     Identity,
+    Entity,
     Vertex,
     Const(f32),
     Wave(Waveform),
