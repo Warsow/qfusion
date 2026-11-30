@@ -10,11 +10,13 @@ use std::collections::BTreeMap;
 use bevy_ecs::prelude::*;
 use qf_math::{Bounds, Vec3};
 
+use qf_content::assets::stock_asset_references;
 use qf_content::bsp::entities::Entity as LumpEntity;
 
 use super::components::{
-    Classname, Enabled, Level, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player,
-    Registry, ScriptRng, SimRng, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
+    Classname, Enabled, EntityAssets, EntityVisible, Level, LumpIndex, MoverSoundComp, Occupants,
+    Outbox, PendingTouches, PickupItem, Placement, Player, Registry, ScriptRng, SimRng,
+    SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::{
     atof, atoi, class_is, freed_at_spawn, links_of, movedir, passes_gametype_filter, placement_of,
@@ -44,6 +46,7 @@ pub(super) struct Spawned {
     pub world: World,
     pub warnings: Vec<SpawnWarning>,
     pub unsupported: BTreeMap<String, usize>,
+    pub speaker_warnings: Vec<crate::sound::SpeakerWarning>,
 }
 
 pub(super) fn spawn_all<M: BrushModels + ?Sized>(
@@ -77,6 +80,10 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     world.init_resource::<Occupants>();
     world.init_resource::<PendingTouches>();
     world.init_resource::<Outbox>();
+    world.insert_resource(super::components::AssetRegistry {
+        manager: None,
+        references: std::sync::Arc::from(stock_asset_references()),
+    });
     schedule::install(&mut world);
 
     let alive: Vec<bool> = lump
@@ -92,16 +99,27 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     let mut by_lump = Vec::with_capacity(lump.len());
     for (index, entity) in lump.iter().enumerate() {
         let spawned = match entity.get("classname") {
-            Some(classname) if alive[index] => Some(
-                world
+            Some(classname) if alive[index] => {
+                let entity_id = world
                     .spawn((
                         LumpIndex(index),
                         Classname(classname.to_ascii_lowercase()),
                         links_of(entity),
                         placement_of(entity),
                     ))
-                    .id(),
-            ),
+                    .id();
+                let references = qf_content::assets::entity_models::models_for_entity(entity);
+                if !references.is_empty() {
+                    world.entity_mut(entity_id).insert((
+                        EntityAssets {
+                            models: references,
+                            has_origin: entity.get("origin").and_then(Vec3::parse).is_some(),
+                        },
+                        EntityVisible(true),
+                    ));
+                }
+                Some(entity_id)
+            }
             _ => None,
         };
         by_lump.push(spawned);
@@ -110,6 +128,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
 
     // Pass 2: behaviours.
     let mut warnings = Vec::new();
+    let mut speaker_warnings = Vec::new();
     let mut unsupported = BTreeMap::new();
     for (index, entity) in lump.iter().enumerate() {
         let Some(ecs) = world.resource::<Registry>().by_lump[index] else {
@@ -125,6 +144,9 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
             alive: &alive,
             models,
             gravity,
+            spawn_pickups: gametype.spawn_pickups,
+            speaker_warnings: &mut speaker_warnings,
+            index,
             ecs,
             entity,
         };
@@ -148,6 +170,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
         world,
         warnings,
         unsupported,
+        speaker_warnings,
     }
 }
 
@@ -157,6 +180,9 @@ struct Spawner<'a, M: BrushModels + ?Sized> {
     alive: &'a [bool],
     models: &'a M,
     gravity: f32,
+    spawn_pickups: bool,
+    speaker_warnings: &'a mut Vec<crate::sound::SpeakerWarning>,
+    index: usize,
     ecs: Entity,
     entity: &'a LumpEntity,
 }
@@ -164,6 +190,18 @@ struct Spawner<'a, M: BrushModels + ?Sized> {
 impl<M: BrushModels + ?Sized> Spawner<'_, M> {
     /// `Ok(false)` means the classname has no simulated behaviour.
     fn spawn_behavior(&mut self, classname: &str) -> Result<bool, &'static str> {
+        if let Some(item) = crate::combat::items::item_by_classname(classname) {
+            let visible = self.spawn_pickups;
+            self.insert(EntityVisible(visible));
+            if visible {
+                self.insert(PickupItem {
+                    item,
+                    state: crate::combat::pickups::PickupState::Available,
+                });
+            }
+            return Ok(true);
+        }
+
         let spawnflags = self.entity.get("spawnflags").map_or(0, atoi);
         let wait = self.entity.get("wait").map_or(0.0, atof);
         match classname {
@@ -184,12 +222,35 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
             "target_teleporter" => self.insert(UseKind::Teleporter {
                 spectator_only: spawnflags & SPAWNFLAG_TELEPORTER_SPECTATOR != 0,
             }),
+            "target_speaker" => match crate::sound::Speaker::from_entity(self.index, self.entity) {
+                Ok(Some(speaker)) => {
+                    let mut entity = self.world.entity_mut(self.ecs);
+                    entity.insert(SpeakerComp(speaker));
+                    if self.entity.get("targetname").is_some() {
+                        entity.insert(UseKind::Speaker);
+                    }
+                }
+                Ok(None) => unreachable!("classname is target_speaker"),
+                Err(warning) => {
+                    self.world.despawn(self.ecs);
+                    self.speaker_warnings.push(warning);
+                }
+            },
             "func_killbox" => {
                 let volume = self.volume()?;
                 self.insert((volume, UseKind::Killbox));
             }
-            "func_door" | "func_door_rotating" | "func_plat" | "func_button" | "func_rotating" => {
-                // Validates the model; the mover itself is built after all entities exist.
+            "func_door" | "func_door_rotating" | "func_plat" => {
+                self.volume()?;
+                if let Some(sound) = crate::sound::MoverSound::from_entity_with_bounds(
+                    self.index,
+                    self.entity,
+                    |model| self.models.model_bounds(model),
+                ) {
+                    self.insert(MoverSoundComp(sound));
+                }
+            }
+            "func_button" | "func_rotating" | "func_explosive" | "func_wall" => {
                 self.volume()?;
             }
             // Aiming points, destinations and entities with no effect on the player:

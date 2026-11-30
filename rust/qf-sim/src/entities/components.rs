@@ -4,12 +4,46 @@
 //! interface in `mod.rs`.
 
 use bevy_ecs::prelude::*;
+use qf_content::assets::{AssetManager, AssetReference, EntityModelReference};
 use qf_math::Vec3;
+use std::sync::Arc;
 
 use super::{Destination, Occupant, TriggerEvent};
 use crate::movement::player::TICK_DURATION;
 use crate::movement::pmove::{PmoveState, PredictedEvent, TouchContext};
 use crate::rng::Rng;
+
+/// Client content mounted for this simulation. Rendering and audio resolve assets
+/// through the same CPU-side manager; deterministic simulation never reads it.
+#[derive(Resource, Clone)]
+pub(crate) struct AssetRegistry {
+    pub manager: Option<Arc<AssetManager>>,
+    pub references: Arc<[AssetReference]>,
+}
+
+#[derive(Component, Clone, Debug)]
+pub(crate) struct EntityAssets {
+    pub models: Vec<EntityModelReference>,
+    pub has_origin: bool,
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntityVisible(pub bool);
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PickupItem {
+    pub item: crate::combat::items::ItemId,
+    pub state: crate::combat::pickups::PickupState,
+}
+
+#[derive(Component, Clone, Debug)]
+pub(crate) struct SpeakerComp(pub crate::sound::Speaker);
+
+#[derive(Component, Clone, Debug)]
+pub(crate) struct MoverSoundComp(pub crate::sound::MoverSound);
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DynamicModelId(pub u32);
 
 /// Stable engine-facing player slot. Shared by physics and gametype entities,
 /// so there is no separate roster entity per player.
@@ -102,21 +136,31 @@ pub(super) enum UseKind {
     /// `trigger_relay_use` / `target_relay_use`.
     Relay,
     /// `target_delay_use`.
-    Delay { wait_s: f32 },
+    Delay {
+        wait_s: f32,
+    },
     /// `target_kill_use`.
     Kill,
     /// `target_teleporter_use`.
-    Teleporter { spectator_only: bool },
+    Teleporter {
+        spectator_only: bool,
+    },
     /// `trigger_counter_use`.
-    Counter { remaining: i32, silent: bool },
+    Counter {
+        remaining: i32,
+        silent: bool,
+    },
     /// `hurt_use` with the TOGGLE flag.
     HurtToggle,
     /// `target_print_use`: centre-prints the entity's `message`.
-    Print { silent: bool },
+    Print {
+        silent: bool,
+    },
     /// `use_killbox`.
     Killbox,
     /// The `use` of the brush mover at this index of the mover list.
     Mover(usize),
+    Speaker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,4 +253,6 @@ pub(super) struct Outbox {
     pub events: Vec<TriggerEvent>,
     pub predicted: Vec<PredictedEvent>,
     pub weapons: Vec<crate::combat::firing::WeaponEvent>,
+    pub pickups: Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
+    pub sounds: Vec<crate::sound::SoundEvent>,
 }

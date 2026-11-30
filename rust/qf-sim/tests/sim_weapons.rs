@@ -138,7 +138,7 @@ fn dead_players_are_not_hit() {
 
 #[test]
 fn rockets_are_entities_that_explode_on_the_floor() {
-    let mut sim = sim(WeaponId::RocketLauncher, -60.0);
+    let mut sim = sim(WeaponId::RocketLauncher, -30.0);
     fire(&mut sim, true);
     sim.tick(&Floor, &Models).unwrap();
     fire(&mut sim, false);
@@ -150,6 +150,35 @@ fn rockets_are_entities_that_explode_on_the_floor() {
     }
     assert!(sim.view().projectiles.is_empty());
     assert!(all.iter().any(|e| matches!(e, WeaponEvent::Impact { .. })));
+}
+
+#[test]
+fn firing_origin_tracks_the_live_crouched_eye_position() {
+    let mut sim = sim(WeaponId::Electrobolt, 0.0);
+    sim.push_input(
+        0,
+        WalkCommand {
+            up: -1.0,
+            ..WalkCommand::default()
+        },
+    );
+    for _ in 0..14 {
+        sim.tick(&Floor, &Models).unwrap();
+    }
+    sim.drain_events();
+
+    fire(&mut sim, true);
+    sim.tick(&Floor, &Models).unwrap();
+    let origin = weapon_events(&mut sim)
+        .into_iter()
+        .find_map(|event| match event {
+            WeaponEvent::Fired { origin, .. } => Some(origin),
+            _ => None,
+        })
+        .unwrap();
+
+    assert_eq!(origin, sim.view().players[0].eye);
+    assert!((origin[2] - sim.view().players[0].origin[2] - 12.0).abs() < 1e-5);
 }
 
 #[test]

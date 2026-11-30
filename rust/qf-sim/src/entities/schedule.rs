@@ -19,7 +19,7 @@ use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent};
 
 use super::components::{Outbox, Player};
 use super::movers::PushedPlayer;
-use super::{BrushModels, logic, movers, players};
+use super::{BrushModels, logic, movers, pickups, players};
 
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct MapTick;
@@ -159,6 +159,7 @@ pub(super) fn install(world: &mut World) {
             .in_set(Phase::Weapons),
         (
             thinks.run_if(|run: Res<Run>| run.thinks || run.touch),
+            pickups::step.run_if(|run: Res<Run>| run.players),
             touch_pass.run_if(|run: Res<Run>| run.touch),
         )
             .chain()
@@ -172,10 +173,12 @@ pub(super) fn install(world: &mut World) {
 }
 
 fn thinks(world: &mut World) {
+    profiling::scope!("qf-sim::schedule::thinks");
     logic::run_thinks(world);
 }
 
 fn touch_pass(world: &mut World) {
+    profiling::scope!("qf-sim::schedule::touch");
     let swept = world.resource::<TouchFrame>().swept;
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         logic::touch_pass(world, borrowed.models(), swept);
@@ -183,6 +186,7 @@ fn touch_pass(world: &mut World) {
 }
 
 fn movers_step(world: &mut World) {
+    profiling::scope!("qf-sim::schedule::movers");
     if world.resource::<players::Fault>().0.is_some() {
         return;
     }
@@ -219,6 +223,7 @@ fn movers_step(world: &mut World) {
 }
 
 fn finish(world: &mut World) {
+    profiling::scope!("qf-sim::schedule::finish");
     *world.resource_mut::<Run>() = Run::default();
 }
 

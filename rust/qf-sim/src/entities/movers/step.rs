@@ -193,6 +193,7 @@ fn run_think(world: &mut World, i: usize) {
         MoverThink::RotateDecel => rotate_think(world, i, false),
         MoverThink::SpawnDoorTrigger => spawn_door_trigger(world, i),
         MoverThink::CalcMoveSpeed => calc_move_speed(world, i),
+        MoverThink::Explode => explode_mover(world, i),
     }
 }
 
@@ -250,6 +251,104 @@ pub(in crate::entities) fn use_mover(world: &mut World, i: usize) {
         }
         MoverKind::Button => button_fire(world, i),
         MoverKind::Rotating => rotating_use(world, i),
+        MoverKind::Explosive => explosive_use(world, i),
+        MoverKind::Wall => wall_use(world, i),
+    }
+}
+
+fn explosive_use(world: &mut World, i: usize) {
+    let time = now(world);
+    let m = mv(world, i);
+    if !m.can_use {
+        return;
+    }
+    if m.spawnflags & 1 != 0 {
+        // `func_explosive_spawn`
+        m.active = true;
+        m.can_use = false;
+        let entity = m.entity;
+        world.entity_mut(entity).remove::<UseKind>();
+        return;
+    }
+    if !m.active {
+        return;
+    }
+    if m.delay_s > 0.0 {
+        m.think = Some((time + seconds_to_ms(m.delay_s), MoverThink::Explode));
+        return;
+    }
+    explode_mover(world, i);
+}
+
+fn explode_mover(world: &mut World, i: usize) {
+    let m = mv(world, i);
+    if !m.active {
+        return;
+    }
+    let (entity, reusable, max_health) = (m.entity, m.can_use, m.max_health);
+    logic::use_targets(world, entity);
+    let m = mv(world, i);
+    m.active = false;
+    m.think = None;
+    if reusable {
+        m.health = max_health;
+    } else {
+        m.health = 0;
+        m.max_health = 0;
+    }
+}
+
+fn wall_use(world: &mut World, i: usize) {
+    let m = mv(world, i);
+    if !m.can_use {
+        return;
+    }
+    m.active = !m.active;
+    if m.spawnflags & 2 == 0 {
+        m.can_use = false;
+        let entity = m.entity;
+        world.entity_mut(entity).remove::<UseKind>();
+    }
+}
+
+/// Immediately destroys/hides the `func_explosive` at lump index `lump` (when a scripted
+/// gametype handles its own blast delay).
+pub(in crate::entities) fn destroy_explosive(world: &mut World, lump: usize) -> bool {
+    let Some(i) = world
+        .resource::<Movers>()
+        .list
+        .iter()
+        .position(|m| m.lump == lump && m.kind == MoverKind::Explosive)
+    else {
+        return false;
+    };
+    explode_mover(world, i);
+    true
+}
+
+/// Restores `func_explosive` entities to their spawn state at the start of a round.
+pub(in crate::entities) fn reset_explosives(world: &mut World) {
+    let count = world.resource::<Movers>().list.len();
+    for i in 0..count {
+        let (is_explosive, entity, can_use) = {
+            let m = mv(world, i);
+            if m.kind != MoverKind::Explosive {
+                continue;
+            }
+            m.active = m.initial_active;
+            m.can_use = m.initial_can_use;
+            m.max_health = m.initial_max_health;
+            m.health = m.initial_max_health;
+            m.think = None;
+            (true, m.entity, m.can_use)
+        };
+        if is_explosive {
+            if can_use {
+                world.entity_mut(entity).insert(UseKind::Mover(i));
+            } else {
+                world.entity_mut(entity).remove::<UseKind>();
+            }
+        }
     }
 }
 
@@ -448,9 +547,14 @@ pub(in crate::entities) fn shoot(
     if m.health > 0 {
         return true;
     }
+    let is_explosive = m.kind == MoverKind::Explosive;
     m.health = m.max_health;
     world.resource_mut::<Level>().set_time(time_ms);
-    use_mover(world, i);
+    if is_explosive {
+        explode_mover(world, i);
+    } else {
+        use_mover(world, i);
+    }
     true
 }
 

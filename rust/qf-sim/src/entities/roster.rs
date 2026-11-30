@@ -1,20 +1,21 @@
 //! Gametype player roster stored in a `bevy_ecs` world.
 //!
-//! One entity per player slot holds the engine-owned [`Player`] state; the movement
-//! lock is a resource. Scripts and the host reach it only through [`Roster`], which
-//! keeps slots stable and iterates in slot order, so no Bevy type or query order is
-//! observable. This is the storage that later joins the map entity world.
+//! One entity per player slot owns the player's authoritative state. Scripts and the
+//! host reach it only through [`Roster`], so no Bevy type or query order is observable.
 
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
+use qf_math::{Vec3, ViewAngles};
 
 use super::components::Slot;
+use super::players::{Armor, Cmd, Health, LastTick, Noclip, PlayerStats, TeamC, Walker};
+use super::weapons::{Alive, WeaponCmd};
+use crate::combat::inventory::Inventory;
 use crate::combat::player::{Player, Team};
+use crate::movement::player::NoclipPlayer;
+use crate::movement::walk::WalkPlayer;
 use crate::value::Value;
-
-#[derive(Component, Debug)]
-pub(crate) struct GamePlayer(pub(crate) Player);
 
 /// `set_movement_locked`: whether player movement input is frozen by the gametype.
 #[derive(Resource, Debug)]
@@ -28,11 +29,17 @@ struct HudState(BTreeMap<usize, BTreeMap<String, Value>>);
 #[derive(Resource, Debug, Default)]
 struct SlotIndex(Vec<Entity>);
 
-/// The gametype's view of the players stored in the shared entity world. Get one per
-/// access from [`MapEntities::roster`](super::MapEntities::roster) (cheap); it borrows the world.
+/// The gametype's component-backed view of the players in the shared entity world.
 #[derive(Debug)]
 pub struct Roster<'w> {
     world: &'w mut World,
+}
+
+fn default_walker() -> Walker {
+    Walker(WalkPlayer::from_noclip(&NoclipPlayer {
+        position: Vec3::ZERO,
+        view_angles: ViewAngles::ZERO,
+    }))
 }
 
 impl<'w> Roster<'w> {
@@ -66,14 +73,49 @@ impl<'w> Roster<'w> {
             .find_map(|(entity, value)| (value.0 == slot).then_some(entity));
         let entity = match existing {
             Some(entity) => {
-                self.world
-                    .entity_mut(entity)
-                    .insert(GamePlayer(Player::new(team)));
+                let mut player = self.world.entity_mut(entity);
+                let missing_walker = !player.contains::<Walker>();
+                player.insert((
+                    TeamC(team),
+                    Alive(false),
+                    Health(0.0),
+                    Armor(0.0),
+                    Inventory::default(),
+                    PlayerStats::default(),
+                ));
+                if missing_walker {
+                    player.insert(default_walker());
+                }
+                if !player.contains::<Cmd>() {
+                    player.insert(Cmd::default());
+                }
+                if !player.contains::<Noclip>() {
+                    player.insert(Noclip::default());
+                }
+                if !player.contains::<LastTick>() {
+                    player.insert(LastTick::default());
+                }
+                if !player.contains::<WeaponCmd>() {
+                    player.insert(WeaponCmd::default());
+                }
                 entity
             }
             None => self
                 .world
-                .spawn((Slot(slot), GamePlayer(Player::new(team))))
+                .spawn((
+                    Slot(slot),
+                    TeamC(team),
+                    Alive(false),
+                    Health(0.0),
+                    Armor(0.0),
+                    default_walker(),
+                    Cmd::default(),
+                    Noclip::default(),
+                    LastTick::default(),
+                    Inventory::default(),
+                    PlayerStats::default(),
+                    WeaponCmd::default(),
+                ))
                 .id(),
         };
         self.world.resource_mut::<SlotIndex>().0.push(entity);
@@ -84,17 +126,48 @@ impl<'w> Roster<'w> {
         self.world.resource::<SlotIndex>().0.get(slot).copied()
     }
 
-    pub fn get(self, slot: usize) -> Option<&'w Player> {
+    fn snapshot(&self, slot: usize) -> Option<Player> {
         let entity = self.entity(slot)?;
-        let world: &'w World = self.world;
-        world.get::<GamePlayer>(entity).map(|p| &p.0)
+        let walker = &self.world.get::<Walker>(entity)?.0;
+        Some(Player {
+            team: self.world.get::<TeamC>(entity)?.0,
+            alive: self.world.get::<Alive>(entity)?.0,
+            health: self.world.get::<Health>(entity)?.0,
+            armor: self.world.get::<Armor>(entity)?.0,
+            origin: walker.state.origin,
+            velocity: walker.state.velocity,
+            yaw: walker.view_angles.yaw,
+            pitch: walker.view_angles.pitch,
+            inventory: self.world.get::<Inventory>(entity)?.clone(),
+            stats: self.world.get::<PlayerStats>(entity)?.0.clone(),
+        })
     }
 
-    pub fn get_mut(self, slot: usize) -> Option<&'w mut Player> {
+    /// Reconstructs the public player snapshot from its authoritative components.
+    pub fn get(self, slot: usize) -> Option<Player> {
+        self.snapshot(slot)
+    }
+
+    /// Mutates a temporary public value, then writes every field back to ECS together.
+    pub fn with_player_mut<R>(self, slot: usize, f: impl FnOnce(&mut Player) -> R) -> Option<R> {
         let entity = self.entity(slot)?;
-        self.world
-            .get_mut::<GamePlayer>(entity)
-            .map(|p| &mut p.into_inner().0)
+        let mut player = self.snapshot(slot)?;
+        let result = f(&mut player);
+        let mut entity = self.world.entity_mut(entity);
+        entity.insert((
+            TeamC(player.team),
+            Alive(player.alive),
+            Health(player.health),
+            Armor(player.armor),
+            player.inventory,
+            PlayerStats(player.stats),
+        ));
+        if let Some(mut walker) = entity.get_mut::<Walker>() {
+            walker.0.state.origin = player.origin;
+            walker.0.state.velocity = player.velocity;
+            walker.0.view_angles = ViewAngles::new(player.pitch, player.yaw, 0.0);
+        }
+        Some(result)
     }
 
     pub fn movement_locked(&self) -> bool {
@@ -103,6 +176,10 @@ impl<'w> Roster<'w> {
 
     pub fn publish_hud(&mut self, slot: usize, values: BTreeMap<String, Value>) {
         self.world.resource_mut::<HudState>().0.insert(slot, values);
+    }
+
+    pub fn clear_hud(&mut self) {
+        self.world.resource_mut::<HudState>().0.clear();
     }
 
     pub fn hud(self, slot: usize) -> Option<&'w BTreeMap<String, Value>> {
@@ -114,6 +191,11 @@ impl<'w> Roster<'w> {
         self.world.resource_mut::<MovementLock>().0 = locked;
     }
 }
+
+pub(super) fn movement_locked(world: &World) -> Option<bool> {
+    world.get_resource::<MovementLock>().map(|lock| lock.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,7 +212,9 @@ mod tests {
         assert!(Roster::new(&mut world).is_empty());
         assert_eq!(Roster::new(&mut world).add(Team::Alpha), 0);
         assert_eq!(Roster::new(&mut world).add(Team::Beta), 1);
-        Roster::new(&mut world).get_mut(0).unwrap().health = 42.0;
+        Roster::new(&mut world)
+            .with_player_mut(0, |player| player.health = 42.0)
+            .unwrap();
         assert_eq!(Roster::new(&mut world).len(), 2);
         assert_eq!(Roster::new(&mut world).get(0).unwrap().health, 42.0);
         assert_eq!(Roster::new(&mut world).get(1).unwrap().team, Team::Beta);

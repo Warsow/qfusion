@@ -14,7 +14,7 @@ use qf_sim::combat::Pickups;
 use qf_sim::entities::MapEntities;
 use qf_sim::sound::{
     SOUND_JUMPPAD, SOUND_LAUNCHPAD, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT, SOUND_WALLJUMP_FAILED,
-    SpeakerSet,
+    SpeakerSet, WEAPON_AND_ITEM_SOUNDS,
 };
 
 const USAGE: &str = "usage: world-audit <game-dir> [--map <pack.pk3>]... [--verbose]\n\
@@ -120,7 +120,8 @@ fn run() -> Result<(), String> {
             SOUND_WALLJUMP_FAILED,
         ]
         .iter()
-        .map(|s| s.to_string())
+        .chain(WEAPON_AND_ITEM_SOUNDS)
+        .map(|s| (*s).to_string())
         .collect();
         sounds.extend(
             SpeakerSet::from_entities(&bsp.parsed_entities)

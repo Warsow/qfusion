@@ -47,6 +47,8 @@ pub(super) enum MoverKind {
     Plat,
     Button,
     Rotating,
+    Explosive,
+    Wall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,7 @@ enum MoverThink {
     RotateDecel,
     SpawnDoorTrigger,
     CalcMoveSpeed,
+    Explode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +141,12 @@ pub(super) struct Mover {
     pushes: bool,
     trigger_stamp: i64,
     touchable: bool,
+    pub active: bool,
+    can_use: bool,
+    delay_s: f32,
+    initial_active: bool,
+    initial_can_use: bool,
+    initial_max_health: i32,
 }
 
 impl Mover {
@@ -211,7 +220,7 @@ mod world;
 
 pub(in crate::entities) use self::spawn::spawn_all;
 pub(in crate::entities) use self::step::{
-    shoot, step, touched_by_player, trigger_touched, use_mover,
+    destroy_explosive, reset_explosives, shoot, step, touched_by_player, trigger_touched, use_mover,
 };
 pub(in crate::entities) use self::world::poses;
 pub use world::{MoverWorld, PushedPlayer};

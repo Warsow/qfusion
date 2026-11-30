@@ -5,6 +5,7 @@ pub struct Gametype {
     pub name: String,
     pub team_based: bool,
     pub max_players_in_team: i32,
+    pub spawn_pickups: bool,
 }
 
 impl Gametype {
@@ -13,6 +14,7 @@ impl Gametype {
             name: "dm".into(),
             team_based: false,
             max_players_in_team: 0,
+            spawn_pickups: true,
         }
     }
 
@@ -22,6 +24,7 @@ impl Gametype {
             name: "bomb".into(),
             team_based: true,
             max_players_in_team: 5,
+            spawn_pickups: false,
         }
     }
 }

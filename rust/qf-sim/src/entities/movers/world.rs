@@ -84,6 +84,7 @@ pub(in crate::entities) fn poses(world: &World) -> Vec<MoverPose> {
         .resource::<Movers>()
         .list
         .iter()
+        .filter(|m| m.active)
         .map(|m| MoverPose {
             entity: m.lump,
             model: m.model,

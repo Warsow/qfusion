@@ -87,6 +87,7 @@ fn churned(lump: &[Entity]) -> MapEntities {
         world: spawned.world,
         warnings: spawned.warnings,
         unsupported: spawned.unsupported,
+        speaker_warnings: spawned.speaker_warnings,
     }
 }
 

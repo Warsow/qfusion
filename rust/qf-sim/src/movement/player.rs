@@ -18,23 +18,28 @@ pub struct NoclipPlayer {
 
 impl NoclipPlayer {
     pub fn spawn(entities: &[Entity]) -> Result<Self, SpawnError> {
-        let spawn = ["info_player_deathmatch", "info_player_start"]
-            .into_iter()
-            .find_map(|classname| {
-                entities.iter().find_map(|entity| {
-                    if !entity
-                        .get("classname")
-                        .is_some_and(|value| value.eq_ignore_ascii_case(classname))
-                    {
-                        return None;
-                    }
+        let spawn = [
+            "info_player_deathmatch",
+            "info_player_start",
+            "team_CTF_alphaspawn",
+            "team_CTF_betaspawn",
+        ]
+        .into_iter()
+        .find_map(|classname| {
+            entities.iter().find_map(|entity| {
+                if !entity
+                    .get("classname")
+                    .is_some_and(|value| value.eq_ignore_ascii_case(classname))
+                {
+                    return None;
+                }
 
-                    let position = Vec3::parse(entity.get("origin")?)?;
-                    let view_angles = parse_angles(entity)?;
-                    Some((position, view_angles))
-                })
+                let position = Vec3::parse(entity.get("origin")?)?;
+                let view_angles = parse_angles(entity)?;
+                Some((position, view_angles))
             })
-            .ok_or(SpawnError::NoSpawnPoint)?;
+        })
+        .ok_or(SpawnError::NoSpawnPoint)?;
 
         Ok(Self {
             position: spawn.0,
@@ -211,6 +216,18 @@ mod tests {
         let player = NoclipPlayer::spawn(&entities).unwrap();
         assert_eq!(player.position, Vec3::new(-5.0, 4.0, 9.0));
         assert_eq!(player.view_angles, ViewAngles::new(0.0, 270.0, 0.0));
+    }
+
+    #[test]
+    fn falls_back_to_team_spawns_for_bomb_only_maps() {
+        let entities = [entity(
+            "team_CTF_alphaspawn",
+            "12 34 56",
+            Some(("angle", "180")),
+        )];
+        let player = NoclipPlayer::spawn(&entities).unwrap();
+        assert_eq!(player.position, Vec3::new(12.0, 34.0, 56.0));
+        assert_eq!(player.view_angles, ViewAngles::new(0.0, 180.0, 0.0));
     }
 
     #[test]

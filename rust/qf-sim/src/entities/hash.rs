@@ -4,12 +4,14 @@
 //! result does not depend on spawn layout, archetype order or query iteration order.
 
 use std::fmt::Debug;
+use std::fmt::Write;
 
 use bevy_ecs::prelude::*;
 
 use super::components::{
-    Classname, Enabled, Level, Links, LumpIndex, Occupants, Outbox, Placement, Registry, ScriptRng,
-    Think, Timing, TouchKind, UseKind, Volume,
+    Classname, DynamicModelId, Enabled, EntityAssets, EntityVisible, Level, Links, LumpIndex,
+    Occupants, Outbox, PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing,
+    TouchKind, UseKind, Volume,
 };
 use super::movers::Movers;
 
@@ -17,6 +19,13 @@ const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
 struct Fnv(u64);
+
+impl std::fmt::Write for Fnv {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.bytes(s.as_bytes());
+        Ok(())
+    }
+}
 
 impl Fnv {
     fn bytes(&mut self, bytes: &[u8]) {
@@ -26,7 +35,7 @@ impl Fnv {
     }
 
     fn text(&mut self, value: &impl Debug) {
-        self.bytes(format!("{value:?}").as_bytes());
+        let _ = write!(self, "{value:?}");
         // Field separator so adjacent values cannot run together.
         self.bytes(&[0xFF]);
     }
@@ -60,6 +69,39 @@ pub(super) fn state_hash(world: &World) -> u64 {
         component::<TouchKind>(&mut hash, world, entity);
         component::<UseKind>(&mut hash, world, entity);
         component::<Think>(&mut hash, world, entity);
+        component::<PickupItem>(&mut hash, world, entity);
+        component::<EntityVisible>(&mut hash, world, entity);
+        match world.get::<SpeakerComp>(entity) {
+            Some(speaker) => hash.text(&speaker.0.looping_on),
+            None => hash.bytes(&[0]),
+        }
+    }
+
+    let mut dynamic = Vec::new();
+    if let Some(mut query) =
+        world.try_query::<(&DynamicModelId, &Placement, &EntityAssets, &EntityVisible)>()
+    {
+        dynamic.extend(
+            query.iter(world).map(|(id, placement, assets, visible)| {
+                (id.0, *placement, assets.clone(), *visible)
+            }),
+        );
+    }
+    dynamic.sort_unstable_by_key(|(id, ..)| *id);
+    for (id, placement, assets, visible) in dynamic {
+        hash.text(&id);
+        hash.text(&(
+            placement.origin[0].to_bits(),
+            placement.origin[1].to_bits(),
+            placement.origin[2].to_bits(),
+        ));
+        hash.text(&(
+            placement.angles[0].to_bits(),
+            placement.angles[1].to_bits(),
+            placement.angles[2].to_bits(),
+        ));
+        hash.text(&assets.models);
+        hash.text(&visible);
     }
 
     if let Some(movers) = world.get_resource::<Movers>() {
@@ -68,15 +110,71 @@ pub(super) fn state_hash(world: &World) -> u64 {
         }
     }
     hash.text(&world.resource::<Occupants>().0);
-    hash.text(&world.resource::<Outbox>().events);
+    let outbox = world.resource::<Outbox>();
+    hash.text(&outbox.events);
+    hash.text(&outbox.pickups);
+    hash.text(&outbox.sounds);
+    hash.text(&super::roster::movement_locked(world));
     for (slot, entity) in super::players::in_slot_order_ro(world) {
         hash.text(&slot);
         component::<super::players::Cmd>(&mut hash, world, entity);
         component::<super::players::Walker>(&mut hash, world, entity);
+        component::<super::players::Noclip>(&mut hash, world, entity);
+        component::<super::players::LastTick>(&mut hash, world, entity);
+        component::<super::players::TeamC>(&mut hash, world, entity);
+        hash.text(
+            &world
+                .get::<super::players::Health>(entity)
+                .map(|v| v.0.to_bits()),
+        );
+        hash.text(
+            &world
+                .get::<super::players::Armor>(entity)
+                .map(|v| v.0.to_bits()),
+        );
+        component::<super::players::PlayerStats>(&mut hash, world, entity);
         component::<crate::combat::Inventory>(&mut hash, world, entity);
         component::<super::weapons::WeaponCmd>(&mut hash, world, entity);
         component::<super::weapons::Alive>(&mut hash, world, entity);
     }
+    hash.text(&world.get_resource::<super::weapons::ShotIds>().map(|s| s.0));
     hash.text(&super::weapons::shots(world));
     hash.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FNV_OFFSET, Fnv};
+
+    #[test]
+    fn text_matches_allocated_debug_formatting() {
+        #[allow(dead_code)]
+        #[derive(Debug)]
+        struct Composite {
+            name: &'static str,
+            values: Vec<Option<(i32, f64, bool)>>,
+        }
+
+        let values = [
+            Composite {
+                name: "first",
+                values: vec![Some((7, 12.5, true)), None],
+            },
+            Composite {
+                name: "second",
+                values: vec![None, Some((-3, -0.25, false))],
+            },
+        ];
+
+        for value in values {
+            let mut streamed = Fnv(FNV_OFFSET);
+            streamed.text(&value);
+
+            let mut allocated = Fnv(FNV_OFFSET);
+            allocated.bytes(format!("{value:?}").as_bytes());
+            allocated.bytes(&[0xFF]);
+
+            assert_eq!(streamed.0, allocated.0);
+        }
+    }
 }

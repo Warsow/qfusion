@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use bevy_ecs::prelude::World;
+use qf_content::assets::{
+    AssetManager, AssetReference, EntityModelReference, stock_asset_references,
+};
 use qf_math::{Vec3, ViewAngles};
 
 use qf_content::bsp::entities::Entity;
 
-use super::components::{self, Classname, Level, LumpIndex, Occupants, Registry, TouchKind};
+use super::components::{
+    self, Classname, DynamicModelId, EntityAssets, EntityVisible, Level, LumpIndex, MoverSoundComp,
+    Occupants, Placement, Registry, SpeakerComp, TouchKind,
+};
 use super::hash;
 use super::logic;
 use super::players;
-use super::roster::{GamePlayer, Roster};
+use super::roster::Roster;
 use super::schedule;
 use super::weapons;
 use super::{
@@ -26,6 +33,7 @@ pub struct MapEntities {
     pub(super) world: World,
     pub(super) warnings: Vec<SpawnWarning>,
     pub(super) unsupported: BTreeMap<String, usize>,
+    pub(super) speaker_warnings: Vec<crate::sound::SpeakerWarning>,
 }
 
 impl fmt::Debug for MapEntities {
@@ -39,6 +47,46 @@ impl fmt::Debug for MapEntities {
 }
 
 impl MapEntities {
+    pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
+        self.world.insert_resource(components::AssetRegistry {
+            manager: Some(assets),
+            references: Arc::from(stock_asset_references()),
+        });
+    }
+
+    pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
+        self.world
+            .get_resource::<components::AssetRegistry>()
+            .and_then(|registry| registry.manager.clone())
+    }
+
+    pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
+        self.world
+            .get_resource::<components::AssetRegistry>()
+            .map(|registry| registry.references.clone())
+    }
+
+    pub fn entity_asset_requirements(&self) -> Vec<super::EntityAssetRequirements> {
+        self.world
+            .resource::<Registry>()
+            .by_lump
+            .iter()
+            .filter_map(|entity| entity.as_ref())
+            .filter_map(|&entity| {
+                let lump = self.world.get::<LumpIndex>(entity)?;
+                let placement = self.world.get::<Placement>(entity)?;
+                let assets = self.world.get::<EntityAssets>(entity)?;
+                Some(super::EntityAssetRequirements {
+                    lump_index: lump.0,
+                    origin: assets.has_origin.then_some(placement.origin),
+                    angles: placement.angles,
+                    models: assets.models.clone(),
+                    visible: self.world.get::<EntityVisible>(entity).is_none_or(|v| v.0),
+                })
+            })
+            .collect()
+    }
+
     /// Instantiates supported entities from a parsed entity lump for a
     /// free-for-all game (`notfree` entities are dropped).
     pub fn spawn<M: BrushModels + ?Sized>(entities: &[Entity], models: &M) -> Self {
@@ -51,11 +99,13 @@ impl MapEntities {
         models: &M,
         gametype: &Gametype,
     ) -> Self {
+        profiling::scope!("qf-sim::MapEntities::spawn_for_gametype");
         let spawned = spawn::spawn_all(entities, models, gametype);
         Self {
             world: spawned.world,
             warnings: spawned.warnings,
             unsupported: spawned.unsupported,
+            speaker_warnings: spawned.speaker_warnings,
         }
     }
 
@@ -80,54 +130,6 @@ impl MapEntities {
             .resource_mut::<components::ScriptRng>()
             .rng
             .below(count)
-    }
-
-    /// Copies gametype-owned player fields into the physics/weapon components
-    /// immediately before a tick. It does not create a second player entity.
-    pub(crate) fn sync_gametype_to_physics(&mut self) {
-        let players = players::in_slot_order(&mut self.world);
-        for (_, entity) in players {
-            let Some(game) = self.world.get::<GamePlayer>(entity) else {
-                continue;
-            };
-            let inventory = game.0.inventory.clone();
-            let alive = game.0.alive;
-            self.world
-                .entity_mut(entity)
-                .insert((inventory, weapons::Alive(alive)));
-        }
-    }
-
-    /// Writes physics, inventory and alive results back to the gametype view
-    /// component on the same ECS entity after a tick.
-    pub(crate) fn sync_physics_to_gametype(&mut self) {
-        let players = players::in_slot_order(&mut self.world);
-        for (_, entity) in players {
-            let Some(walker) = self.world.get::<players::Walker>(entity) else {
-                continue;
-            };
-            let origin = walker.0.state.origin;
-            let velocity = walker.0.state.velocity;
-            let view_angles = walker.0.view_angles;
-            let inventory = self
-                .world
-                .get::<Inventory>(entity)
-                .cloned()
-                .unwrap_or_default();
-            let alive = self
-                .world
-                .get::<weapons::Alive>(entity)
-                .is_none_or(|alive| alive.0);
-            let Some(mut game) = self.world.get_mut::<GamePlayer>(entity) else {
-                continue;
-            };
-            game.0.origin = origin;
-            game.0.velocity = velocity;
-            game.0.pitch = view_angles.pitch;
-            game.0.yaw = view_angles.yaw;
-            game.0.inventory = inventory;
-            game.0.alive = alive;
-        }
     }
 
     /// Deterministic generator for `(current tick, purpose)`; independent of any
@@ -157,6 +159,122 @@ impl MapEntities {
     /// Entities with a supported classname that could not be created.
     pub fn warnings(&self) -> &[SpawnWarning] {
         &self.warnings
+    }
+
+    pub fn speaker_warnings(&self) -> &[crate::sound::SpeakerWarning] {
+        &self.speaker_warnings
+    }
+
+    pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
+        self.world
+            .resource::<Registry>()
+            .by_lump
+            .iter()
+            .filter_map(|slot| slot.as_ref().copied())
+            .filter_map(|entity| {
+                let lump = self.world.get::<LumpIndex>(entity)?.0;
+                self.world.get::<EntityAssets>(entity)?;
+                Some((
+                    lump,
+                    self.world
+                        .get::<EntityVisible>(entity)
+                        .is_none_or(|visible| visible.0),
+                ))
+            })
+            .collect()
+    }
+
+    pub fn speaker_sounds(&self) -> Vec<String> {
+        self.world
+            .resource::<Registry>()
+            .by_lump
+            .iter()
+            .filter_map(|slot| slot.as_ref().copied())
+            .filter_map(|entity| self.world.get::<SpeakerComp>(entity))
+            .map(|speaker| speaker.0.noise.clone())
+            .collect()
+    }
+
+    pub fn initial_speaker_events(&self) -> Vec<crate::sound::SoundEvent> {
+        self.world
+            .resource::<Registry>()
+            .by_lump
+            .iter()
+            .filter_map(|slot| slot.as_ref().copied())
+            .filter_map(|entity| self.world.get::<SpeakerComp>(entity))
+            .filter(|speaker| speaker.0.looping_on)
+            .map(|speaker| speaker.0.loop_start())
+            .collect()
+    }
+
+    pub fn mover_sound_specs(&self) -> Vec<crate::sound::MoverSound> {
+        self.world
+            .resource::<Registry>()
+            .by_lump
+            .iter()
+            .filter_map(|slot| slot.as_ref().copied())
+            .filter_map(|entity| self.world.get::<MoverSoundComp>(entity))
+            .map(|sound| sound.0.clone())
+            .collect()
+    }
+
+    pub fn set_dynamic_model(
+        &mut self,
+        id: u32,
+        spec: Option<(Vec3, f32, Vec<EntityModelReference>)>,
+    ) {
+        let existing = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &DynamicModelId)>()
+            .iter(&self.world)
+            .find_map(|(entity, dynamic)| (dynamic.0 == id).then_some(entity));
+        let Some((origin, yaw, models)) = spec.filter(|(_, _, models)| !models.is_empty()) else {
+            if let Some(entity) = existing {
+                self.world.despawn(entity);
+            }
+            return;
+        };
+        let bundle = (
+            DynamicModelId(id),
+            Placement {
+                origin,
+                angles: Vec3::new(0.0, yaw, 0.0),
+            },
+            EntityAssets {
+                models,
+                has_origin: true,
+            },
+            EntityVisible(true),
+        );
+        match existing {
+            Some(entity) => {
+                self.world.entity_mut(entity).insert(bundle);
+            }
+            None => {
+                self.world.spawn(bundle);
+            }
+        }
+    }
+
+    pub fn dynamic_models(&self) -> Vec<super::DynamicModelView> {
+        let Some(mut query) =
+            self.world
+                .try_query::<(&DynamicModelId, &Placement, &EntityAssets, &EntityVisible)>()
+        else {
+            return Vec::new();
+        };
+        let mut models: Vec<_> = query
+            .iter(&self.world)
+            .filter(|(_, _, _, visible)| visible.0)
+            .map(|(id, placement, assets, _)| super::DynamicModelView {
+                id: id.0,
+                origin: placement.origin,
+                yaw_degrees: placement.angles[1],
+                models: assets.models.clone(),
+            })
+            .collect();
+        models.sort_unstable_by_key(|model| model.id);
+        models
     }
 
     /// Classnames present in the map that are not simulated, with counts.
@@ -217,6 +335,14 @@ impl MapEntities {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)
     }
 
+    pub fn drain_pickup_events(&mut self) -> Vec<(crate::combat::pickups::PickupEvent, Vec3)> {
+        std::mem::take(&mut self.world.resource_mut::<components::Outbox>().pickups)
+    }
+
+    pub fn drain_sound_events(&mut self) -> Vec<crate::sound::SoundEvent> {
+        std::mem::take(&mut self.world.resource_mut::<components::Outbox>().sounds)
+    }
+
     /// Replaces the other solid players that telefrags can hit.
     pub fn set_occupants(&mut self, occupants: Vec<Occupant>) {
         self.world.resource_mut::<Occupants>().0 = occupants;
@@ -273,6 +399,16 @@ impl MapEntities {
     /// Current pose of every brush mover, in lump order.
     pub fn mover_poses(&self) -> Vec<MoverPose> {
         movers::poses(&self.world)
+    }
+
+    /// Destroys/hides a `func_explosive` brush model by lump index.
+    pub fn destroy_explosive(&mut self, entity: usize) -> bool {
+        movers::destroy_explosive(&mut self.world, entity)
+    }
+
+    /// Restores `func_explosive` brush models to their initial spawn state.
+    pub fn reset_explosives(&mut self) {
+        movers::reset_explosives(&mut self.world);
     }
 
     /// Runs the movers for one tick, after the player's movement: thinks and
@@ -351,6 +487,13 @@ impl MapEntities {
         self.world.get::<Inventory>(entity)
     }
 
+    pub fn player_health_armor(&mut self, slot: u8) -> Option<(f32, f32)> {
+        let entity = players::entity_of(&mut self.world, slot)?;
+        let health = self.world.get::<players::Health>(entity)?.0;
+        let armor = self.world.get::<players::Armor>(entity)?.0;
+        Some((health, armor))
+    }
+
     /// Dead players neither fire nor can be hit.
     pub fn set_alive(&mut self, slot: u8, alive: bool) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
@@ -377,12 +520,18 @@ impl MapEntities {
         yaw: f32,
         pitch: f32,
     ) {
-        if let Some(entity) = players::entity_of(&mut self.world, slot)
-            && let Some(mut walker) = self.world.get_mut::<players::Walker>(entity)
-        {
-            walker.0.state.origin = origin;
-            walker.0.state.velocity = velocity;
-            walker.0.view_angles = ViewAngles::new(pitch, yaw, 0.0);
+        if let Some(entity) = players::entity_of(&mut self.world, slot) {
+            let alive = self
+                .world
+                .get::<weapons::Alive>(entity)
+                .is_some_and(|alive| alive.0);
+            if let Some(mut walker) = self.world.get_mut::<players::Walker>(entity) {
+                walker.0.view_angles = ViewAngles::new(pitch, yaw, 0.0);
+                if alive {
+                    walker.0.state.origin = origin;
+                    walker.0.state.velocity = velocity;
+                }
+            }
         }
     }
 
@@ -400,6 +549,11 @@ impl MapEntities {
     /// Projectiles in flight, in spawn order.
     pub fn projectiles(&self) -> Vec<Projectile> {
         weapons::shots(&self.world)
+    }
+
+    /// Projectiles in flight together with their asset metadata, in id order.
+    pub fn projectile_views(&self) -> Vec<super::ProjectileView> {
+        weapons::projectile_views(&self.world)
     }
 
     /// Slots of all players, ascending.

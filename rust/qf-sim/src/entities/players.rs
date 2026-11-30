@@ -11,6 +11,7 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use crate::combat::Inventory;
+use crate::combat::player::{START_HEALTH, Team};
 use crate::movement::player::{PlayerCommand, StepError};
 use crate::movement::pmove::{PmoveState, PmoveTouch, PredictedEvent, TouchContext};
 use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
@@ -40,6 +41,18 @@ pub(super) struct LastTick(pub Option<TickOutcome>);
 #[derive(Resource, Default)]
 pub(super) struct Fault(pub Option<StepError>);
 
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TeamC(pub Team);
+
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(super) struct Health(pub f32);
+
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(super) struct Armor(pub f32);
+
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub(super) struct PlayerStats(pub std::collections::BTreeMap<String, i64>);
+
 pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
     match entity_of(world, slot) {
         Some(entity) => {
@@ -55,6 +68,10 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
                 Inventory::default(),
                 super::weapons::WeaponCmd::default(),
                 super::weapons::Alive(true),
+                TeamC(Team::Alpha),
+                Health(START_HEALTH),
+                Armor(0.0),
+                PlayerStats::default(),
             ));
         }
     }
@@ -126,6 +143,7 @@ impl PmoveTouch for TouchHook<'_> {
 
 /// The `Movement` system: every player moves once, in slot order.
 pub(super) fn movement(world: &mut World) {
+    profiling::scope!("qf-sim::schedule::movement");
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let players = in_slot_order(world);
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {

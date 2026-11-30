@@ -81,6 +81,7 @@ fn command(tick: usize) -> WalkCommand {
         right: if tick % 90 < 20 { 0.5 } else { 0.0 },
         up: if tick % 70 == 5 { 1.0 } else { 0.0 },
         special: tick % 110 == 40,
+        zoom: false,
         view_angles: qf_math::ViewAngles::new(0.0, (tick as f32 * 0.7).sin() * 25.0, 0.0),
     }
 }

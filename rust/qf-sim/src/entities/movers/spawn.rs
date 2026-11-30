@@ -41,6 +41,8 @@ pub(in crate::entities) fn spawn_all(
             "func_plat" => MoverKind::Plat,
             "func_button" => MoverKind::Button,
             "func_rotating" => MoverKind::Rotating,
+            "func_explosive" => MoverKind::Explosive,
+            "func_wall" => MoverKind::Wall,
             _ => continue,
         };
         let Some(model) = model_of(entity) else {
@@ -54,7 +56,9 @@ pub(in crate::entities) fn spawn_all(
     link_teams(&mut movers);
     let count = movers.len();
     for (i, mover) in movers.iter().enumerate() {
-        world.entity_mut(mover.entity).insert(UseKind::Mover(i));
+        if mover.can_use {
+            world.entity_mut(mover.entity).insert(UseKind::Mover(i));
+        }
     }
     world.resource_mut::<Movers>().list = movers;
 
@@ -132,6 +136,12 @@ fn build(
         pushes: true,
         trigger_stamp: i64::MIN / 2,
         touchable: false,
+        active: true,
+        can_use: true,
+        delay_s: key(source, "delay"),
+        initial_active: true,
+        initial_can_use: true,
+        initial_max_health: 0,
     };
     let health = source.get("health").map_or(0, atoi);
     let lip = |default: f32| or_default(key(source, "lip"), default);
@@ -249,7 +259,41 @@ fn build(
             m.accel = rate("accel");
             m.decel = rate("decel");
         }
+        MoverKind::Explosive => {
+            m.pushes = false;
+            if spawnflags & 1 != 0 {
+                // `TRIGGER_SPAWN`: hidden and non-solid until triggered.
+                m.active = false;
+                m.can_use = true;
+            } else {
+                m.active = true;
+                m.can_use = source.get("targetname").is_some();
+            }
+            if !m.can_use {
+                let h = if health > 0 { health } else { 100 };
+                m.health = h;
+                m.max_health = h;
+            }
+        }
+        MoverKind::Wall => {
+            m.pushes = false;
+            if spawnflags & 7 == 0 {
+                m.active = true;
+                m.can_use = false;
+            } else {
+                let mut flags = spawnflags | 1;
+                if flags & 4 != 0 {
+                    flags |= 2;
+                }
+                m.spawnflags = flags;
+                m.active = flags & 4 != 0;
+                m.can_use = true;
+            }
+        }
     }
+    m.initial_active = m.active;
+    m.initial_can_use = m.can_use;
+    m.initial_max_health = m.max_health;
     m
 }
 

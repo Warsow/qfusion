@@ -42,6 +42,7 @@ mod map_entities;
 mod mover_tests;
 mod movers;
 mod parse;
+mod pickups;
 #[cfg(test)]
 mod player_tests;
 mod players;
@@ -59,6 +60,24 @@ pub use gametype::Gametype;
 pub use map_entities::MapEntities;
 pub use movers::{MoverWorld, PushedPlayer};
 pub use touch::PlayerTouch;
+pub use weapons::ProjectileView;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityAssetRequirements {
+    pub lump_index: usize,
+    pub origin: Option<qf_math::Vec3>,
+    pub angles: qf_math::Vec3,
+    pub models: Vec<qf_content::assets::EntityModelReference>,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicModelView {
+    pub id: u32,
+    pub origin: qf_math::Vec3,
+    pub yaw_degrees: f32,
+    pub models: Vec<qf_content::assets::EntityModelReference>,
+}
 
 pub const DEFAULT_LEVEL_GRAVITY: f32 = 850.0;
 
@@ -69,6 +88,8 @@ pub const SUPPORTED_MOVERS: &[&str] = &[
     "func_plat",
     "func_button",
     "func_rotating",
+    "func_explosive",
+    "func_wall",
 ];
 
 /// Classnames with a volume or a think that fire targets.

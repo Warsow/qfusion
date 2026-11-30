@@ -4,8 +4,8 @@ use qf_math::{Angles, Vec3, ViewAngles, angle_to_short};
 
 use super::player::{NoclipPlayer, PlayerCommand, StepError, TICK_DURATION};
 use super::pmove::{
-    BUTTON_SPECIAL, PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveTouch,
-    PmoveWorld, PredictedEvent, pmove, pmove_with_touch,
+    BUTTON_SPECIAL, BUTTON_ZOOM, PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState,
+    PmoveTouch, PmoveWorld, PredictedEvent, pmove, pmove_with_touch,
 };
 use crate::entities::{BrushModels, MapEntities, TriggerEvent};
 
@@ -22,6 +22,8 @@ pub struct WalkCommand {
     pub up: f32,
     /// Dash, wall jump and double jump button.
     pub special: bool,
+    /// Zoom the view and reduce mouse sensitivity.
+    pub zoom: bool,
     /// Pitch (positive looks up), yaw and roll in degrees.
     pub view_angles: ViewAngles,
 }
@@ -64,6 +66,13 @@ impl WalkPlayer {
         }
     }
 
+    /// Adopt a server-written view as the client's new absolute angle baseline.
+    pub fn adopt_view_angles(&mut self, view_angles: ViewAngles) {
+        self.view_angles = view_angles;
+        self.state.view_angles = Vec3::from_array(view_angles.to_entity().to_array());
+        self.state.delta_angles = [0; 3];
+    }
+
     pub fn eye_position(&self) -> Vec3 {
         let mut eye = self.state.origin;
         eye[2] += self.state.view_height;
@@ -103,16 +112,22 @@ impl WalkPlayer {
         }
         let axis = |value: f32| (value.clamp(-1.0, 1.0) * MOVE_AXIS) as i8;
 
-        self.view_angles = command.view_angles;
         // Legacy pitch is positive downward.
         let angles = command
             .view_angles
             .to_entity()
             .to_array()
             .map(|angle| angle_to_short(angle) as i16);
+        let mut buttons = 0;
+        if command.special {
+            buttons |= BUTTON_SPECIAL;
+        }
+        if command.zoom {
+            buttons |= BUTTON_ZOOM;
+        }
         let pm_command = PmoveCommand {
             msec: TICK_DURATION.as_millis() as u8,
-            buttons: if command.special { BUTTON_SPECIAL } else { 0 },
+            buttons,
             forward_move: axis(command.forward),
             side_move: axis(command.right),
             up_move: axis(command.up),
@@ -125,6 +140,18 @@ impl WalkPlayer {
             }
             None => pmove(world, &self.rules, &mut self.state, &pm_command),
         };
+        self.view_angles = command.view_angles;
+        // A nonzero delta angle marks server-side rewrites such as teleports.
+        let view_rewritten = self
+            .state
+            .view_angles
+            .to_array()
+            .into_iter()
+            .zip(angles)
+            .any(|(view, command_angle)| angle_to_short(view) as i16 != command_angle);
+        if view_rewritten {
+            self.view_angles = Angles::from_array(self.state.view_angles.to_array()).to_view();
+        }
         self.events.extend(result.events.iter().cloned());
         self.ground_entity = result.ground_entity;
         self.touched = result.touch_entities.clone();

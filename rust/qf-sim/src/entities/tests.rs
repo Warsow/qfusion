@@ -38,6 +38,53 @@ fn ent(properties: &[(&str, &str)]) -> Entity {
     }
 }
 
+#[test]
+fn registers_static_and_entity_assets_without_exposing_ecs_ids() {
+    use qf_content::assets::AssetKind;
+    use qf_content::assets::AssetManager;
+    use std::sync::Arc;
+
+    let entities = vec![
+        ent(&[("classname", "weapon_rocketlauncher"), ("origin", "1 2 3")]),
+        ent(&[
+            ("classname", "item_health"),
+            ("origin", "4 5 6"),
+            ("spawnflags", "2"),
+        ]),
+        ent(&[
+            ("classname", "misc_model"),
+            ("model", "models/unplaced.md3"),
+        ]),
+        ent(&[("classname", "info_null"), ("model", "models/ignored.md3")]),
+    ];
+    let mut map = MapEntities::spawn(&entities, &Boxes(Vec::new()));
+    let hash_before_assets = map.state_hash();
+    map.set_asset_manager(Arc::new(AssetManager::new()));
+    assert_eq!(map.state_hash(), hash_before_assets);
+
+    let requirements = map.entity_asset_requirements();
+    assert_eq!(requirements.len(), 3);
+    assert_eq!(requirements[0].lump_index, 0);
+    assert_eq!(
+        requirements[0].models[0].model,
+        "models/weapons/rlauncher/rlauncher.md3"
+    );
+    assert_eq!(requirements[1].lump_index, 1);
+    assert_eq!(
+        requirements[1].models[0].model,
+        "models/items/health/mega/mega_health.md3"
+    );
+    assert_eq!(requirements[2].lump_index, 2);
+    assert_eq!(requirements[2].origin, None);
+    let static_refs = map.static_asset_references().unwrap();
+    assert!(
+        static_refs
+            .iter()
+            .any(|reference| reference.kind == AssetKind::Model
+                && reference.path == "models/objects/projectile/rlauncher/rocket_strong.md3")
+    );
+}
+
 fn step(
     entities: &mut MapEntities,
     boxes: &Boxes,
@@ -272,6 +319,49 @@ fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
 }
 
 #[test]
+fn teleporter_keeps_walking_view_synced_across_catchup_ticks() {
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
+    ]);
+    let entities = [
+        ent(&[
+            ("classname", "trigger_teleport"),
+            ("model", "*1"),
+            ("target", "d"),
+        ]),
+        ent(&[
+            ("classname", "misc_teleporter_dest"),
+            ("targetname", "d"),
+            ("origin", "1000 2000 3000"),
+            ("angle", "90"),
+        ]),
+    ];
+    let mut map = MapEntities::spawn(&entities, &boxes);
+    let mut player = WalkPlayer::from_noclip(&crate::movement::player::NoclipPlayer {
+        position: Vec3::new(0.0, 0.0, 24.0),
+        view_angles: qf_math::ViewAngles::ZERO,
+    });
+    player.state.origin = Vec3::new(0.0, 0.0, 24.0);
+    map.set_player(0, player);
+    map.push_input(
+        0,
+        WalkCommand {
+            forward: 1.0,
+            view_angles: qf_math::ViewAngles::ZERO,
+            ..WalkCommand::default()
+        },
+    );
+
+    for tick in 1..=3 {
+        map.tick_players(&EmptyWorld, &boxes, tick * 8).unwrap();
+    }
+
+    let player = map.player(0).expect("walking player");
+    assert_eq!(player.view_angles, qf_math::ViewAngles::new(0.0, 90.0, 0.0));
+}
+
+#[test]
 fn teleport_destination_info_teleport_destination_is_raised_16() {
     let boxes = Boxes(vec![
         (Vec3::ZERO, Vec3::ZERO),
@@ -386,17 +476,132 @@ fn unsupported_classnames_are_counted() {
     let entities = [
         ent(&[("classname", "worldspawn")]),
         ent(&[("classname", "item_health_small")]),
-        ent(&[("classname", "ITEM_HEALTH_SMALL")]),
+        ent(&[("classname", "ITEM_BOGUS")]),
         ent(&[("classname", "target_position")]),
     ];
     let map = MapEntities::spawn(&entities, &boxes);
-    assert_eq!(
-        map.unsupported_classnames().get("item_health_small"),
-        Some(&2)
+    assert_eq!(map.unsupported_classnames().get("item_bogus"), Some(&1));
+    assert!(
+        !map.unsupported_classnames()
+            .contains_key("item_health_small")
     );
+    assert!(map.entity_visibility().contains(&(1, true)));
     assert_eq!(map.unsupported_classnames().len(), 1);
 }
 
+#[test]
+fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
+    use crate::combat::WeaponId;
+    use crate::combat::pickups::PickupEvent;
+    use crate::combat::player::Team;
+    use crate::movement::player::NoclipPlayer;
+    use crate::sim::{Sim, SimEvent};
+
+    let entities = [
+        ent(&[("classname", "item_health_small"), ("origin", "0 0 0")]),
+        ent(&[("classname", "ammo_machinegun"), ("origin", "0 0 0")]),
+    ];
+    let boxes = Boxes(Vec::new());
+    let bomb_map = MapEntities::spawn_for_gametype(&entities, &boxes, &Gametype::bomb());
+    assert_eq!(bomb_map.entity_visibility(), vec![(0, false), (1, false)]);
+    assert_eq!(bomb_map.trigger_count(), 0);
+
+    let mut map = MapEntities::spawn(&entities, &boxes);
+    map.init_roster();
+    assert_eq!(map.roster().add(Team::Alpha), 0);
+    map.roster()
+        .with_player_mut(0, |player| {
+            player.alive = true;
+            player.health = 90.0;
+        })
+        .unwrap();
+    let mut sim = Sim::new(map, 7);
+    sim.add_player(
+        0,
+        WalkPlayer::from_noclip(&NoclipPlayer {
+            position: Vec3::new(0.0, 0.0, 24.0),
+            view_angles: qf_math::ViewAngles::ZERO,
+        }),
+    );
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+    let pickups: Vec<_> = sim
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SimEvent::Pickup { event, origin } => Some((event, origin)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pickups.len(), 2);
+    assert!(pickups.iter().all(|(event, origin)| {
+        *origin == Vec3::ZERO && matches!(event, PickupEvent::PickedUp { player: 0, .. })
+    }));
+    assert_eq!(sim.map_mut().roster().get(0).unwrap().health, 95.0);
+    assert_eq!(sim.inventory(0).unwrap().ammo(WeaponId::Machinegun), 100);
+    assert_eq!(sim.entity_visibility(), vec![(0, false), (1, false)]);
+
+    sim.map_mut()
+        .set_player_motion(0, Vec3::new(500.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    let mut respawns = Vec::new();
+    for _ in 1..=2_500 {
+        sim.tick(&EmptyWorld, &boxes).unwrap();
+        respawns.extend(
+            sim.drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SimEvent::Pickup { event, origin } => Some((event, origin)),
+                    _ => None,
+                }),
+        );
+    }
+    assert_eq!(respawns.len(), 2);
+    assert!(
+        respawns
+            .iter()
+            .all(|(event, _)| matches!(event, PickupEvent::Respawned { .. }))
+    );
+    assert_eq!(sim.entity_visibility(), vec![(0, true), (1, true)]);
+}
+
+#[test]
+fn relay_target_speaker_toggles_and_emits_sound_events() {
+    use crate::sim::{Sim, SimEvent};
+    use crate::sound::SoundEvent;
+
+    let entities = [
+        ent(&[("classname", "target_relay"), ("target", "speaker")]),
+        ent(&[
+            ("classname", "target_speaker"),
+            ("targetname", "speaker"),
+            ("origin", "1 2 3"),
+            ("noise", "sounds/world/fan"),
+            ("spawnflags", "1"),
+        ]),
+    ];
+    let boxes = Boxes(Vec::new());
+    let mut sim = Sim::new(MapEntities::spawn(&entities, &boxes), 1);
+    assert!(matches!(
+        sim.initial_speaker_events().as_slice(),
+        [SoundEvent::LoopStart { key: 1, .. }]
+    ));
+    assert_eq!(sim.speaker_sounds(), vec!["sounds/world/fan"]);
+
+    assert!(sim.map_mut().activate(0, 8));
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+    assert!(
+        sim.drain_events()
+            .iter()
+            .any(|event| matches!(event, SimEvent::Sound(SoundEvent::LoopStop { key: 1 })))
+    );
+
+    assert!(sim.map_mut().activate(0, 16));
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+    assert!(
+        sim.drain_events()
+            .iter()
+            .any(|event| matches!(event, SimEvent::Sound(SoundEvent::LoopStart { key: 1, .. })))
+    );
+}
 #[test]
 fn atof_parses_prefixes() {
     assert_eq!(atof("0.2"), 0.2);

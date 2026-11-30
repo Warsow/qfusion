@@ -7,10 +7,14 @@
 //! many ticks to run, as [`ModeSimulation`](super::movement::walk::ModeSimulation) does with its
 //! accumulator. It is GPU- and window-free.
 
+use std::sync::Arc;
+
+use qf_content::assets::AssetManager;
+use qf_content::assets::AssetReference;
 use qf_math::Vec3;
 use qf_math::ViewAngles;
 
-use super::entities::{BrushModels, MapEntities, MoverPose, TriggerEvent};
+use super::entities::{BrushModels, MapEntities, MoverPose, ProjectileView, TriggerEvent};
 use super::movement::player::{StepError, TICK_DURATION};
 use super::movement::pmove::{PmoveWorld, PredictedEvent};
 use super::movement::walk::{WalkCommand, WalkPlayer};
@@ -20,11 +24,19 @@ use crate::combat::{PlayerInput, Projectile, WeaponEvent, WeaponId};
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimEvent {
     /// A movement event predicted by `pmove` for the player of `slot`.
-    Pmove { slot: u8, event: PredictedEvent },
+    Pmove {
+        slot: u8,
+        event: PredictedEvent,
+    },
     /// A map entity fired.
     Trigger(TriggerEvent),
     /// A shot, projectile, impact or damage from the weapon system.
     Weapon(WeaponEvent),
+    Pickup {
+        event: crate::combat::pickups::PickupEvent,
+        origin: Vec3,
+    },
+    Sound(crate::sound::SoundEvent),
 }
 
 impl From<WeaponEvent> for SimEvent {
@@ -67,6 +79,7 @@ pub struct SimView {
     pub players: Vec<PlayerView>,
     pub movers: Vec<MoverPose>,
     pub projectiles: Vec<Projectile>,
+    pub projectile_views: Vec<ProjectileView>,
 }
 
 /// One logged input or tick of a [`Sim`].
@@ -198,9 +211,12 @@ impl Sim {
         collision: &dyn PmoveWorld,
         models: &dyn BrushModels,
     ) -> Result<(), StepError> {
+        profiling::scope!("qf-sim::Sim::tick");
         let result = self.tick_inner(collision, models);
-        let hash = self.map.state_hash();
-        self.record(LogOp::Tick(hash));
+        if self.log.is_some() {
+            let hash = self.state_hash();
+            self.record(LogOp::Tick(hash));
+        }
         result
     }
 
@@ -210,9 +226,7 @@ impl Sim {
         models: &dyn BrushModels,
     ) -> Result<(), StepError> {
         let time_ms = (self.map.tick() as i64 + 1) * TICK_DURATION.as_millis() as i64;
-        self.map.sync_gametype_to_physics();
         let result = self.map.tick_players(collision, models, time_ms);
-        self.map.sync_physics_to_gametype();
         self.events.extend(
             self.map
                 .take_player_events()
@@ -227,6 +241,18 @@ impl Sim {
         );
         self.events
             .extend(self.map.drain_events().into_iter().map(SimEvent::from));
+        self.events.extend(
+            self.map
+                .drain_pickup_events()
+                .into_iter()
+                .map(|(event, origin)| SimEvent::Pickup { event, origin }),
+        );
+        self.events.extend(
+            self.map
+                .drain_sound_events()
+                .into_iter()
+                .map(SimEvent::Sound),
+        );
         result
     }
 
@@ -239,6 +265,10 @@ impl Sim {
 
     pub fn inventory(&mut self, slot: u8) -> Option<&crate::combat::Inventory> {
         self.map.inventory(slot)
+    }
+
+    pub fn player_health_armor(&mut self, slot: u8) -> Option<(f32, f32)> {
+        self.map.player_health_armor(slot)
     }
 
     pub fn inventory_mut(&mut self, slot: u8) -> Option<&mut crate::combat::Inventory> {
@@ -315,16 +345,22 @@ impl Sim {
                 })
             })
             .collect();
+        let projectile_views = self.map.projectile_views();
         SimView {
             tick: self.map.tick(),
             players,
             movers: self.map.mover_poses(),
-            projectiles: self.map.projectiles(),
+            projectiles: projectile_views
+                .iter()
+                .map(|view| view.projectile.clone())
+                .collect(),
+            projectile_views,
         }
     }
 
     /// Hash of all simulated state; equal hashes mean equal simulations.
     pub fn state_hash(&self) -> u64 {
+        profiling::scope!("qf-sim::Sim::state_hash");
         self.map.state_hash()
     }
 
@@ -335,5 +371,53 @@ impl Sim {
 
     pub fn map_mut(&mut self) -> &mut MapEntities {
         &mut self.map
+    }
+
+    pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
+        self.map.set_asset_manager(assets);
+    }
+
+    pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
+        self.map.asset_manager()
+    }
+
+    pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
+        self.map.static_asset_references()
+    }
+
+    pub fn entity_asset_requirements(&self) -> Vec<super::entities::EntityAssetRequirements> {
+        self.map.entity_asset_requirements()
+    }
+
+    pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
+        self.map.entity_visibility()
+    }
+
+    pub fn set_dynamic_model(
+        &mut self,
+        id: u32,
+        spec: Option<(Vec3, f32, Vec<qf_content::assets::EntityModelReference>)>,
+    ) {
+        self.map.set_dynamic_model(id, spec);
+    }
+
+    pub fn dynamic_models(&self) -> Vec<super::entities::DynamicModelView> {
+        self.map.dynamic_models()
+    }
+
+    pub fn speaker_sounds(&self) -> Vec<String> {
+        self.map.speaker_sounds()
+    }
+
+    pub fn initial_speaker_events(&self) -> Vec<crate::sound::SoundEvent> {
+        self.map.initial_speaker_events()
+    }
+
+    pub fn speaker_warnings(&self) -> &[crate::sound::SpeakerWarning] {
+        self.map.speaker_warnings()
+    }
+
+    pub fn mover_sound_specs(&self) -> Vec<crate::sound::MoverSound> {
+        self.map.mover_sound_specs()
     }
 }

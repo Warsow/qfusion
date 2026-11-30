@@ -234,6 +234,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
     }
 
     fn run(mut self) -> PmoveResult {
+        profiling::scope!("qf-sim::pmove");
         self.begin_move();
 
         let fall_velocity = if self.velocity[2] < 0.0 {

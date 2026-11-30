@@ -10,10 +10,9 @@ use qf_math::{Angles, Bounds, Vec3};
 
 use super::inventory::Inventory;
 use super::weapons::WeaponId;
-use crate::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
+use crate::movement::pmove::{CONTENTS_SOLID, PLAYER_STAND_VIEWHEIGHT, PmoveWorld};
 use crate::rng::Rng;
 
-pub const EYE_HEIGHT: f32 = 22.0;
 pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
 pub const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
 
@@ -23,7 +22,7 @@ const MAX_KNOCKBACK: f32 = 200.0;
 const GRENADE_GRAVITY: f32 = 800.0;
 const GRENADE_RESTITUTION: f32 = 0.5;
 const BULLET_RANGE: f32 = 8192.0;
-const PROJECTILE_PRESTEP: f32 = 16.0;
+const PROJECTILE_PRESTEP: f32 = 72.0;
 const MAX_PROJECTILE_AGE_MS: u32 = 10_000;
 const RNG_PURPOSE_FIRE: u32 = 0x1000;
 
@@ -40,10 +39,11 @@ pub struct PlayerInput {
 
 /// What the weapon rules need to know about a player; the simulation fills it from the
 /// player entity's components and writes the changed parts back.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Combatant {
     pub alive: bool,
     pub origin: Vec3,
+    pub view_height: f32,
     /// Degrees; pitch is positive looking down (legacy convention).
     pub yaw: f32,
     pub pitch: f32,
@@ -51,6 +51,21 @@ pub struct Combatant {
     pub input: PlayerInput,
     /// Knockback velocity accumulated this step, for movement to consume.
     pub impulse: Vec3,
+}
+
+impl Default for Combatant {
+    fn default() -> Self {
+        Self {
+            alive: false,
+            origin: Vec3::ZERO,
+            view_height: PLAYER_STAND_VIEWHEIGHT as f32,
+            yaw: 0.0,
+            pitch: 0.0,
+            inventory: Inventory::default(),
+            input: PlayerInput::default(),
+            impulse: Vec3::ZERO,
+        }
+    }
 }
 
 impl Combatant {
@@ -167,7 +182,7 @@ fn signed(rng: &mut Rng) -> f32 {
 }
 
 fn muzzle(player: &Combatant) -> Vec3 {
-    player.origin + Vec3::new(0.0, 0.0, EYE_HEIGHT)
+    player.origin + Vec3::new(0.0, 0.0, player.view_height)
 }
 
 /// Radius damage around `center` with linear falloff to the nearest point of each
@@ -290,14 +305,26 @@ impl Weapons {
         tick: u64,
         dt_ms: u32,
     ) -> Vec<WeaponEvent> {
-        let mut events = Vec::new();
-        for index in 0..players.len() {
-            self.step_player(players, world, index, seed, tick, dt_ms, &mut events);
-        }
+        let mut events = self.step_players(players, world, seed, tick, dt_ms);
         self.step_projectiles(players, world, dt_ms, &mut events);
         events
     }
 
+    /// Advances player weapons and appends any projectiles they fire.
+    pub(crate) fn step_players(
+        &mut self,
+        players: &mut [Combatant],
+        world: &dyn PmoveWorld,
+        seed: u64,
+        tick: u64,
+        dt_ms: u32,
+    ) -> Vec<WeaponEvent> {
+        let mut events = Vec::new();
+        for index in 0..players.len() {
+            self.step_player(players, world, index, seed, tick, dt_ms, &mut events);
+        }
+        events
+    }
     #[allow(clippy::too_many_arguments)]
     fn step_player(
         &mut self,
@@ -364,19 +391,30 @@ impl Weapons {
             direction: forward,
         });
         if def.is_projectile() {
-            let spawn = world.trace(
-                start,
-                Vec3::ZERO,
-                Vec3::ZERO,
-                start + forward * PROJECTILE_PRESTEP,
-                CONTENTS_SOLID,
-            );
-            let origin = if spawn.fraction >= 1.0 {
-                start + forward * PROJECTILE_PRESTEP
-            } else {
-                spawn.end_position
-            };
-            let velocity = forward * def.speed;
+            let spawn_end = start + forward * PROJECTILE_PRESTEP;
+            let spawn_hit = sweep(players, world, index, start, spawn_end);
+            let mut origin = spawn_hit.point;
+            let mut velocity = forward * def.speed;
+            if spawn_hit.fraction < 1.0 {
+                if weapon == WeaponId::GrenadeLauncher && spawn_hit.victim.is_none() {
+                    let along = velocity.dot(spawn_hit.normal);
+                    velocity -= spawn_hit.normal * ((1.0 + GRENADE_RESTITUTION) * along);
+                    origin += spawn_hit.normal * 0.5;
+                } else {
+                    detonate(
+                        players,
+                        world,
+                        weapon,
+                        index,
+                        spawn_hit.point,
+                        spawn_hit.normal,
+                        forward,
+                        spawn_hit.victim,
+                        events,
+                    );
+                    return;
+                }
+            }
             let id = self.next_id;
             self.next_id += 1;
             self.projectiles.push(Projectile {
@@ -450,66 +488,78 @@ impl Weapons {
         dt_ms: u32,
         events: &mut Vec<WeaponEvent>,
     ) {
-        let dt = dt_ms as f32 / 1000.0;
         let mut alive = Vec::with_capacity(self.projectiles.len());
         for mut projectile in std::mem::take(&mut self.projectiles) {
-            let def = projectile.weapon.def();
-            let grenade = projectile.weapon == WeaponId::GrenadeLauncher;
-            projectile.age_ms += dt_ms;
-            if grenade {
-                projectile.velocity[2] -= GRENADE_GRAVITY * dt;
+            if Self::step_projectile(&mut projectile, players, world, dt_ms, events) {
+                alive.push(projectile);
             }
-            let end = projectile.origin + projectile.velocity * dt;
-            let hit = sweep(players, world, projectile.owner, projectile.origin, end);
-            let direction = projectile.velocity.normalized_or(Vec3::Z);
-            if hit.fraction < 1.0 {
-                if hit.victim.is_none() && grenade {
-                    let normal = hit.normal;
-                    let along = projectile.velocity.dot(normal);
-                    projectile.velocity -= normal * ((1.0 + GRENADE_RESTITUTION) * along);
-                    projectile.origin = hit.point + normal * 0.5;
-                } else {
-                    detonate(
-                        players,
-                        world,
-                        projectile.weapon,
-                        projectile.owner,
-                        hit.point,
-                        hit.normal,
-                        direction,
-                        hit.victim,
-                        events,
-                    );
-                    continue;
-                }
+        }
+        self.projectiles = alive;
+    }
+
+    /// Advances one projectile, returning whether it remains in flight.
+    pub(crate) fn step_projectile(
+        projectile: &mut Projectile,
+        players: &mut [Combatant],
+        world: &dyn PmoveWorld,
+        dt_ms: u32,
+        events: &mut Vec<WeaponEvent>,
+    ) -> bool {
+        let dt = dt_ms as f32 / 1000.0;
+        let def = projectile.weapon.def();
+        let grenade = projectile.weapon == WeaponId::GrenadeLauncher;
+        projectile.age_ms += dt_ms;
+        if grenade {
+            projectile.velocity[2] -= GRENADE_GRAVITY * dt;
+        }
+        let end = projectile.origin + projectile.velocity * dt;
+        let hit = sweep(players, world, projectile.owner, projectile.origin, end);
+        let direction = projectile.velocity.normalized_or(Vec3::Z);
+        if hit.fraction < 1.0 {
+            if hit.victim.is_none() && grenade {
+                let normal = hit.normal;
+                let along = projectile.velocity.dot(normal);
+                projectile.velocity -= normal * ((1.0 + GRENADE_RESTITUTION) * along);
+                projectile.origin = hit.point + normal * 0.5;
             } else {
-                projectile.origin = end;
-            }
-            let lifetime = if def.timeout > 0 {
-                def.timeout
-            } else {
-                MAX_PROJECTILE_AGE_MS
-            };
-            if projectile.age_ms >= lifetime.min(MAX_PROJECTILE_AGE_MS) {
                 detonate(
                     players,
                     world,
                     projectile.weapon,
                     projectile.owner,
-                    projectile.origin,
-                    Vec3::Z,
+                    hit.point,
+                    hit.normal,
                     direction,
-                    None,
+                    hit.victim,
                     events,
                 );
-                continue;
+                return false;
             }
-            alive.push(projectile);
+        } else {
+            projectile.origin = end;
         }
-        self.projectiles = alive;
+        let lifetime = if def.timeout > 0 {
+            def.timeout
+        } else {
+            MAX_PROJECTILE_AGE_MS
+        };
+        if projectile.age_ms >= lifetime.min(MAX_PROJECTILE_AGE_MS) {
+            detonate(
+                players,
+                world,
+                projectile.weapon,
+                projectile.owner,
+                projectile.origin,
+                Vec3::Z,
+                direction,
+                None,
+                events,
+            );
+            return false;
+        }
+        true
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +595,64 @@ mod tests {
         };
         player.inventory.give_weapon(weapon, ammo);
         player
+    }
+
+    #[test]
+    fn hitscan_origin_uses_the_players_current_view_height() {
+        for view_height in [PLAYER_STAND_VIEWHEIGHT as f32, 12.0] {
+            let mut shooter = player(Vec3::new(10.0, 20.0, 30.0), Electrobolt, 10);
+            shooter.view_height = view_height;
+            let mut weapons = Weapons::default();
+            settle(&mut weapons, std::slice::from_mut(&mut shooter));
+            shooter.input.fire = true;
+
+            let events = weapons.step(&mut [shooter], &Wall, 1, 11, 8);
+            let origin = events
+                .iter()
+                .find_map(|event| match event {
+                    WeaponEvent::Fired { origin, .. } => Some(*origin),
+                    _ => None,
+                })
+                .unwrap();
+
+            assert_eq!(origin, Vec3::new(10.0, 20.0, 30.0 + view_height));
+        }
+    }
+
+    #[test]
+    fn projectile_origin_uses_the_legacy_prestep() {
+        let mut shooter = player(Vec3::ZERO, RocketLauncher, 5);
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, std::slice::from_mut(&mut shooter));
+        shooter.input.fire = true;
+
+        let events = weapons.step(&mut [shooter], &Wall, 1, 11, 8);
+        let origin = events
+            .iter()
+            .find_map(|event| match event {
+                WeaponEvent::Projectile { origin, .. } => Some(*origin),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(origin, Vec3::new(72.0, 0.0, PLAYER_STAND_VIEWHEIGHT as f32));
+    }
+
+    #[test]
+    fn projectile_prestep_resolves_an_immediate_wall_impact() {
+        let mut shooter = player(Vec3::new(950.0, 0.0, 0.0), RocketLauncher, 5);
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, std::slice::from_mut(&mut shooter));
+        shooter.input.fire = true;
+
+        let events = weapons.step(&mut [shooter], &Wall, 1, 11, 8);
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::Impact { victim: None, .. }))
+        );
+        assert!(weapons.projectiles().is_empty());
     }
 
     fn settle(weapons: &mut Weapons, players: &mut [Combatant]) {
@@ -626,7 +734,7 @@ mod tests {
 
     #[test]
     fn rocket_flies_hits_the_wall_and_splashes_the_shooter() {
-        let mut players = [player(Vec3::new(990.0 - 40.0, 0.0, 0.0), RocketLauncher, 5)];
+        let mut players = [player(Vec3::new(900.0, 0.0, 0.0), RocketLauncher, 5)];
         let mut weapons = Weapons::default();
         settle(&mut weapons, &mut players);
         players[0].input.fire = true;

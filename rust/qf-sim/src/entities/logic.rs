@@ -11,8 +11,8 @@ use crate::movement::pmove::{
 };
 
 use super::components::{
-    Enabled, Level, Links, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player, Think,
-    ThinkKind, Timing, TouchKind, UseKind, Volume,
+    Enabled, Level, Links, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player,
+    SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::seconds_to_ms;
 use super::{BrushModels, Destination, TriggerEvent, Victim};
@@ -142,6 +142,19 @@ pub(super) fn use_entity(world: &mut World, entity: Entity) {
     match kind {
         UseKind::Multi => multi_trigger(world, entity),
         UseKind::Mover(index) => super::movers::use_mover(world, index),
+        UseKind::Speaker => {
+            let activator_origin = world
+                .resource::<Player>()
+                .0
+                .as_ref()
+                .map(|player| player.state.origin);
+            let event = world
+                .get_mut::<SpeakerComp>(entity)
+                .map(|mut speaker| speaker.0.trigger(activator_origin));
+            if let Some(event) = event {
+                world.resource_mut::<Outbox>().sounds.push(event);
+            }
+        }
         UseKind::Enable => {
             if let Some(mut enabled) = world.get_mut::<Enabled>(entity) {
                 enabled.0 = true;

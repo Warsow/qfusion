@@ -83,6 +83,7 @@ fn command(tick: usize) -> WalkCommand {
         right: if tick % 90 < 20 { 0.5 } else { 0.0 },
         up: if tick % 70 == 5 { 1.0 } else { 0.0 },
         special: tick % 110 == 40,
+        zoom: false,
         view_angles: qf_math::ViewAngles::new(0.0, (tick as f32 * 0.7).sin() * 25.0, 0.0),
     }
 }
@@ -187,4 +188,102 @@ fn non_finite_input_is_reported_without_moving() {
         Err(StepError::NonFiniteInput)
     );
     assert_eq!(map.player(0).unwrap().state, before);
+}
+
+#[test]
+fn roster_mutations_and_physics_share_one_player_state() {
+    let mut map = map();
+    map.init_roster();
+    let slot = map.roster().add(crate::combat::Team::Beta);
+    assert!(map.roster().get(slot).unwrap().health == 0.0);
+    map.roster()
+        .with_player_mut(slot, |player| {
+            player.alive = true;
+            player.health = 75.0;
+            player.origin = Vec3::new(12.0, 34.0, 56.0);
+            player.yaw = 90.0;
+            player
+                .inventory
+                .give_weapon(crate::combat::WeaponId::RocketLauncher, 7);
+            player.stats.insert("rounds".to_owned(), 3);
+        })
+        .unwrap();
+    map.set_noclip(0, true);
+    map.push_input(
+        0,
+        WalkCommand {
+            forward: 1.0,
+            ..WalkCommand::default()
+        },
+    );
+
+    map.tick_players(&Floor, &Models, 8).unwrap();
+
+    let snapshot = map.roster().get(slot).unwrap();
+    let physics = map.player(0).unwrap();
+    assert_eq!(snapshot.origin, physics.state.origin);
+    assert_eq!(snapshot.velocity, physics.state.velocity);
+    assert_eq!(snapshot.yaw, physics.view_angles.yaw);
+    assert_eq!(snapshot.pitch, physics.view_angles.pitch);
+    assert_eq!(snapshot.health, 75.0);
+    assert_eq!(snapshot.stats.get("rounds"), Some(&3));
+    assert_eq!(
+        snapshot
+            .inventory
+            .ammo(crate::combat::WeaponId::RocketLauncher),
+        map.inventory(0)
+            .unwrap()
+            .ammo(crate::combat::WeaponId::RocketLauncher)
+    );
+}
+
+#[test]
+fn surviving_projectiles_keep_their_ecs_entity_and_assets() {
+    use qf_content::assets::paths::{models, sounds};
+
+    use super::weapons::{Shot, ShotAssets};
+
+    let mut map = map();
+    map.set_player(0, walker());
+    map.set_noclip(0, true);
+    map.inventory_mut(0)
+        .unwrap()
+        .give_weapon(crate::combat::WeaponId::RocketLauncher, 3);
+    for tick in 0..8 {
+        map.tick_players(&Floor, &Models, (tick + 1) * 8).unwrap();
+    }
+    map.push_weapon_input(
+        0,
+        crate::combat::PlayerInput {
+            fire: true,
+            ..Default::default()
+        },
+    );
+    map.tick_players(&Floor, &Models, 72).unwrap();
+
+    let (entity, age, assets) = map
+        .world
+        .query::<(bevy_ecs::entity::Entity, &Shot, &ShotAssets)>()
+        .iter(&map.world)
+        .map(|(entity, shot, assets)| (entity, shot.0.age_ms, *assets))
+        .next()
+        .expect("rocket remains in flight");
+    assert_eq!(assets.model, models::PROJECTILE_ROCKET);
+    assert_eq!(assets.loop_sound, Some(sounds::ROCKET_FLY));
+    assert!(!assets.optional_model);
+    assert_eq!(age, 8);
+
+    map.push_weapon_input(0, crate::combat::PlayerInput::default());
+    map.tick_players(&Floor, &Models, 80).unwrap();
+
+    let (survivor, age, survivor_assets) = map
+        .world
+        .query::<(bevy_ecs::entity::Entity, &Shot, &ShotAssets)>()
+        .iter(&map.world)
+        .map(|(entity, shot, assets)| (entity, shot.0.age_ms, *assets))
+        .next()
+        .expect("rocket survives the next tick");
+    assert_eq!(survivor, entity);
+    assert_eq!(age, 16);
+    assert_eq!(survivor_assets, assets);
 }
