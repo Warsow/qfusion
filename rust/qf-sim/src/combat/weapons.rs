@@ -307,6 +307,19 @@ mod tests {
             WeaponId::from_name("weapon_electrobolt"),
             Some(WeaponId::Electrobolt)
         );
+        for (name, id) in [
+            ("gb", WeaponId::Gunblade),
+            ("mg", WeaponId::Machinegun),
+            ("rg", WeaponId::Riotgun),
+            ("gl", WeaponId::GrenadeLauncher),
+            ("rl", WeaponId::RocketLauncher),
+            ("pg", WeaponId::Plasmagun),
+            ("lg", WeaponId::Lasergun),
+            ("eb", WeaponId::Electrobolt),
+            ("sw", WeaponId::Shockwave),
+        ] {
+            assert_eq!(WeaponId::from_name(name), Some(id));
+        }
         assert_eq!(WeaponId::from_name("nope"), None);
     }
 }

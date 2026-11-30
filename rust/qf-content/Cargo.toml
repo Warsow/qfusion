@@ -8,6 +8,7 @@ description = "qfusion content: virtual filesystem, BSP maps, shaders, images an
 profile-collision = []
 
 [dependencies]
+clap = { workspace = true }
 qf-math = { path = "../qf-math" }
 profiling = { workspace = true }
 tracing = { workspace = true }

@@ -8,6 +8,7 @@ profile = ["qf-render/profile", "profiling/profile-with-tracing", "dep:tracing-c
 profile-collision = ["profile", "qf-render/profile-collision", "qf-content/profile-collision"]
 
 [dependencies]
+clap = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 qf-audio = { path = "../qf-audio" }
 qf-content = { path = "../qf-content" }

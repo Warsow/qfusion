@@ -1,3 +1,4 @@
+use clap::Parser;
 use std::path::PathBuf;
 
 use tracing::Metadata;
@@ -16,30 +17,65 @@ pub struct TraceOptions {
     pub frames: Option<u64>,
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "qf-client",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+struct TraceCli {
+    #[arg(long, value_name = "FILE")]
+    trace: Option<PathBuf>,
+
+    #[arg(
+        long = "trace-frames",
+        value_name = "N",
+        value_parser = parse_frame_limit
+    )]
+    trace_frames: Option<u64>,
+}
+
 impl TraceOptions {
     pub fn from_args() -> Result<Self, String> {
         let mut options = Self {
             path: std::env::var_os("QF_TRACE").map(PathBuf::from),
             frames: None,
         };
+        let mut clap_args = vec![std::ffi::OsString::from("qf-client")];
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
-            let arg = arg.to_string_lossy();
-            match arg.as_ref() {
-                "--trace" => {
-                    options.path = Some(args.next().ok_or("--trace requires a file")?.into());
-                }
-                "--trace-frames" => {
-                    options.frames = Some(parse_frame_limit(
-                        args.next()
-                            .ok_or("--trace-frames requires a positive frame count")?
-                            .to_string_lossy()
-                            .as_ref(),
-                    )?);
-                }
-                _ => {}
+            let text = arg.to_string_lossy();
+            if text == "--trace" {
+                clap_args.push(arg);
+                clap_args.push(
+                    args.next()
+                        .ok_or_else(|| "--trace requires a file".to_string())?,
+                );
+            } else if text.starts_with("--trace=") {
+                clap_args.push(arg);
+            } else if text == "--trace-frames" {
+                clap_args.push(arg);
+                clap_args.push(
+                    args.next().ok_or_else(|| {
+                        "--trace-frames requires a positive frame count".to_string()
+                    })?,
+                );
+            } else if text.starts_with("--trace-frames=") {
+                clap_args.push(arg);
             }
         }
+        let parsed = TraceCli::try_parse_from(clap_args).map_err(|error| {
+            let text = error.to_string();
+            if text.contains("--trace-frames requires a positive integer") {
+                "--trace-frames requires a positive integer".to_owned()
+            } else {
+                text
+            }
+        })?;
+        if parsed.trace.is_some() {
+            options.path = parsed.trace;
+        }
+        options.frames = parsed.trace_frames;
         if options.frames.is_some() && options.path.is_none() {
             return Err("--trace-frames requires --trace or QF_TRACE".into());
         }

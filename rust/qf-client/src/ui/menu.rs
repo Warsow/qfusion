@@ -6,9 +6,21 @@
 #![allow(dead_code)]
 
 use crate::command::{InputContext, TeamChoice};
+use crate::session::GametypeKind;
 use qf_render::canvas::{Canvas, Rect, Screen, text_size};
 
 pub type UiAction = crate::command::ClientCommand;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbyMenuContext {
+    pub gametype: GametypeKind,
+    pub match_state: String,
+    pub team_choice: TeamChoice,
+    pub is_spectating: bool,
+    pub can_ready: bool,
+    pub is_ready: bool,
+    pub has_loadout: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuKey {
@@ -60,6 +72,7 @@ pub struct Menu {
     title: String,
     items: Vec<MenuItem>,
     selected: usize,
+    pub back_action: UiAction,
 }
 
 impl Menu {
@@ -69,7 +82,54 @@ impl Menu {
             title: title.to_owned(),
             items,
             selected: 0,
+            back_action: UiAction::ResumeGame,
         }
+    }
+
+    pub fn set_back_action(mut self, action: UiAction) -> Self {
+        self.back_action = action;
+        self
+    }
+
+    pub fn in_game(ctx: &LobbyMenuContext) -> Self {
+        let title = match ctx.gametype {
+            GametypeKind::Bomb => {
+                let phase = match ctx.match_state.as_str() {
+                    "playing" => "LIVE".to_owned(),
+                    "warmup" => "WARMUP".to_owned(),
+                    "countdown" => "COUNTDOWN".to_owned(),
+                    "postmatch" => "POSTMATCH".to_owned(),
+                    state => state.to_uppercase(),
+                };
+                format!("BOMB - {}", phase)
+            }
+            GametypeKind::Freeplay => "FREEPLAY".to_owned(),
+        };
+        let mut items = Vec::new();
+        if ctx.is_spectating {
+            items.push(MenuItem { label: "JOIN".into(), action: UiAction::OpenTeamMenu });
+            items.push(MenuItem { label: "SPECTATE".into(), action: UiAction::ResumeGame });
+        } else {
+            items.push(MenuItem { label: "RESUME".into(), action: UiAction::ResumeGame });
+            if ctx.can_ready {
+                items.push(MenuItem {
+                    label: if ctx.is_ready { "NOT READY".to_owned() } else { "READY".to_owned() },
+                    action: UiAction::ToggleReady,
+                });
+            }
+            if ctx.has_loadout {
+                items.push(MenuItem {
+                    label: "LOADOUT".into(),
+                    action: UiAction::OpenLoadoutMenu(crate::command::LoadoutMenuId::Loadout),
+                });
+            }
+            items.push(MenuItem { label: "SWITCH TEAM".into(), action: UiAction::OpenTeamMenu });
+            items.push(MenuItem { label: "SPECTATE".into(), action: UiAction::SetTeam(TeamChoice::Spectator) });
+        }
+        items.push(MenuItem { label: "HUD SETTINGS".into(), action: UiAction::OpenHudSettings });
+        items.push(MenuItem { label: "LEGACY LAYOUT".into(), action: UiAction::OpenHudEditor });
+        items.push(MenuItem { label: "QUIT".into(), action: UiAction::Quit });
+        Self::new(&title, items).set_back_action(UiAction::ResumeGame)
     }
 
     /// The in-game pause menu.
@@ -176,7 +236,7 @@ impl Menu {
                     action: UiAction::BackToPause,
                 },
             ],
-        )
+        ).set_back_action(UiAction::BackToPause)
     }
     /// Team join screen; the current choice is marked with `>`.
     pub fn team(current: TeamChoice) -> Self {
@@ -193,9 +253,11 @@ impl Menu {
             vec![
                 item("ALPHA", TeamChoice::Alpha),
                 item("BETA", TeamChoice::Beta),
+                item("ANY TEAM", TeamChoice::AnyTeam),
                 item("SPECTATE", TeamChoice::Spectator),
+                MenuItem { label: "BACK".into(), action: UiAction::BackToPause },
             ],
-        )
+        ).set_back_action(UiAction::BackToPause)
     }
 
     pub fn is_open(&self) -> bool {
@@ -304,7 +366,7 @@ impl Menu {
             MenuKey::Up => self.selected = (self.selected + count - 1) % count,
             MenuKey::Down => self.selected = (self.selected + 1) % count,
             MenuKey::Activate => return Some(self.items[self.selected].action.clone()),
-            MenuKey::Back => return Some(UiAction::ResumeGame),
+            MenuKey::Back => return Some(self.back_action.clone()),
         }
         None
     }
@@ -399,16 +461,43 @@ mod tests {
         let mut menu = Menu::team(TeamChoice::Beta);
         menu.open();
         let labels: Vec<_> = menu.items().iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["ALPHA", "> BETA", "SPECTATE"]);
-        assert_eq!(
-            menu.key(MenuKey::Activate),
-            Some(UiAction::SetTeam(TeamChoice::Alpha))
-        );
-        menu.key(MenuKey::Up);
-        assert_eq!(
-            menu.key(MenuKey::Activate),
-            Some(UiAction::SetTeam(TeamChoice::Spectator))
-        );
+        assert_eq!(labels, ["ALPHA", "> BETA", "ANY TEAM", "SPECTATE", "BACK"]);
+        assert_eq!(menu.back_action, UiAction::BackToPause);
+        assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::SetTeam(TeamChoice::Alpha)));
+        menu.set_selected(2);
+        assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::SetTeam(TeamChoice::AnyTeam)));
+        menu.set_selected(4);
+        assert_eq!(menu.key(MenuKey::Back), Some(UiAction::BackToPause));
+    }
+
+    #[test]
+    fn in_game_spectator_menu_uses_join_and_spectate() {
+        let ctx = LobbyMenuContext {
+            gametype: GametypeKind::Bomb,
+            match_state: "warmup".into(),
+            team_choice: TeamChoice::Spectator,
+            is_spectating: true,
+            can_ready: false,
+            is_ready: false,
+            has_loadout: true,
+        };
+        let menu = Menu::in_game(&ctx);
+        assert_eq!(menu.title.as_str(), "BOMB - WARMUP");
+        assert_eq!(menu.items().iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["JOIN", "SPECTATE", "HUD SETTINGS", "LEGACY LAYOUT", "QUIT"]);
+    }
+
+    #[test]
+    fn in_game_bomb_ready_live_and_freeplay_titles() {
+        let not_ready = LobbyMenuContext { gametype: GametypeKind::Bomb, match_state: "warmup".into(), team_choice: TeamChoice::Alpha, is_spectating: false, can_ready: true, is_ready: false, has_loadout: true };
+        let menu = Menu::in_game(&not_ready);
+        assert_eq!(menu.title.as_str(), "BOMB - WARMUP");
+        assert!(menu.items().iter().any(|i| i.label == "READY"));
+        let ready = LobbyMenuContext { is_ready: true, match_state: "countdown".into(), ..not_ready.clone() };
+        assert!(Menu::in_game(&ready).items().iter().any(|i| i.label == "NOT READY"));
+        let live = LobbyMenuContext { match_state: "playing".into(), is_ready: false, can_ready: false, ..not_ready.clone() };
+        assert_eq!(Menu::in_game(&live).title.as_str(), "BOMB - LIVE");
+        let freeplay = LobbyMenuContext { gametype: GametypeKind::Freeplay, match_state: "playing".into(), is_ready: false, can_ready: false, ..not_ready };
+        assert_eq!(Menu::in_game(&freeplay).title.as_str(), "FREEPLAY");
     }
 
     #[test]

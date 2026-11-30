@@ -2,6 +2,7 @@
 pub struct Loadout {
     pub primary: [&'static str; 2],
     pub secondary: &'static str,
+    pub carrier_pref: bool,
 }
 
 impl Default for Loadout {
@@ -9,6 +10,7 @@ impl Default for Loadout {
         Self {
             primary: ["rl", "eb"],
             secondary: "pg",
+            carrier_pref: true,
         }
     }
 }

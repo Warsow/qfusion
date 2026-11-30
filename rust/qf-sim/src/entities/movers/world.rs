@@ -32,6 +32,9 @@ impl<'a> MoverWorld<'a> {
 impl PmoveWorld for MoverWorld<'_> {
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, mask: u32) -> PmTrace {
         let mut best = self.world.trace(start, mins, maxs, end, mask);
+        if best.fraction == 0.0 {
+            return best;
+        }
         for pose in &self.poses {
             let Some(trace) =
                 self.models
@@ -50,6 +53,8 @@ impl PmoveWorld for MoverWorld<'_> {
                     start_solid: trace.start_solid,
                     all_solid: trace.all_solid,
                 };
+            } else if trace.start_solid {
+                best.start_solid = true;
             }
         }
         best

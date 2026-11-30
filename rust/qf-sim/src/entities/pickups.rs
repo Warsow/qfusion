@@ -6,7 +6,7 @@ use crate::combat::pickups::{
 };
 
 use super::components::{EntityVisible, Level, LumpIndex, Outbox, PickupItem, Placement};
-use super::players::{Armor, Health, Noclip, PlayerStats, Walker};
+use super::players::{Armor, Health, Noclip, PlayerStats, TeamC, Walker};
 use super::weapons::Alive;
 
 pub(super) fn step(world: &mut World) {
@@ -27,11 +27,13 @@ fn pickup_entities(world: &mut World) -> Vec<(usize, Entity, PickupItem, qf_math
 
 fn respawn_due(world: &mut World, now_ms: u64) {
     for (lump, entity, pickup, origin) in pickup_entities(world) {
-        let Some(mut current) = world.get_mut::<PickupItem>(entity) else {
-            continue;
+        let event = {
+            let Some(mut current) = world.get_mut::<PickupItem>(entity) else {
+                continue;
+            };
+            respawn_if_due(&mut current.state, lump, pickup.item, now_ms)
         };
-        if let Some(event) = respawn_if_due(&mut current.state, lump, pickup.item, now_ms) {
-            drop(current);
+        if let Some(event) = event {
             world.entity_mut(entity).insert(EntityVisible(true));
             world.resource_mut::<Outbox>().pickups.push((event, origin));
         }
@@ -43,6 +45,9 @@ fn touch_players(world: &mut World, now_ms: u64) {
     for (slot, player) in super::players::in_slot_order(world) {
         if !world.get::<Alive>(player).is_some_and(|alive| alive.0)
             || world.get::<Noclip>(player).is_some_and(|noclip| noclip.0)
+            || world
+                .get::<TeamC>(player)
+                .is_some_and(|team| team.0.is_spectator())
         {
             continue;
         }

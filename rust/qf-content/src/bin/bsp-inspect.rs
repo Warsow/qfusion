@@ -1,30 +1,38 @@
 use qf_content::bsp::{Bsp, read_pk3_entry};
-use std::path::Path;
+use std::path::PathBuf;
+
+use clap::Parser;
 
 const USAGE: &str =
     "usage: bsp-inspect <map.bsp | pack.pk3> [--entry maps/wbomb1.bsp] [--obj out.obj]";
 
+#[derive(Debug, Parser)]
+#[command(name = "bsp-inspect")]
+struct Cli {
+    #[arg(value_name = "MAP")]
+    input: PathBuf,
+    #[arg(long, value_name = "BSP")]
+    entry: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    obj: Option<PathBuf>,
+}
+
 fn main() {
-    if let Err(e) = run() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
         eprintln!("error: {e}\n{USAGE}");
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let input = args.next().ok_or("missing input")?;
-    let (mut entry, mut obj) = (None, None);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--entry" => entry = Some(args.next().ok_or("--entry requires a value")?),
-            "--obj" => obj = Some(args.next().ok_or("--obj requires a value")?),
-            _ => return Err(format!("unknown argument {a}")),
-        }
-    }
-    let path = Path::new(&input);
-    let data = if input.to_lowercase().ends_with(".pk3") {
-        let entry = entry.ok_or("--entry is required for pk3 input")?;
+fn run(cli: Cli) -> Result<(), String> {
+    let path = cli.input.as_path();
+    let data = if cli
+        .input
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pk3"))
+    {
+        let entry = cli.entry.ok_or("--entry is required for pk3 input")?;
         read_pk3_entry(path, &entry)?
     } else {
         std::fs::read(path).map_err(|e| e.to_string())?
@@ -86,9 +94,9 @@ fn run() -> Result<(), String> {
     for d in &bsp.diagnostics {
         println!("  - {d}");
     }
-    if let Some(out) = obj {
+    if let Some(out) = cli.obj {
         std::fs::write(&out, mesh.to_obj()).map_err(|e| e.to_string())?;
-        println!("wrote {out}");
+        println!("wrote {}", out.display());
     }
     Ok(())
 }

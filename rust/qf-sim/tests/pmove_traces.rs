@@ -17,9 +17,7 @@ const RATES: &[f32] = &[125.0, 100.0, 62.5, 60.0, 50.0, 30.0];
 
 /// Same-compiler tolerance from `rust/docs/movement-and-collision.md`.
 const DEFAULT_TOLERANCE: f32 = 0.05;
-/// The dash scenarios differ from the legacy build by up to ~0.033 velocity units (the
-/// legacy x64 build normalises the dash direction with the SSE `rsqrtss` estimate; Rust
-/// uses an exact square root), which stays inside the default tolerance.
+/// Dash normalization uses SSE `rsqrtss` on x86 and the scalar fallback elsewhere.
 const DASH_TOLERANCE: f32 = DEFAULT_TOLERANCE;
 
 struct CollisionPlane {

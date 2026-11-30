@@ -12,8 +12,8 @@ use qf_math::Vec3;
 /// Content bits a point query can report in the Rust world; movement only reads these.
 const POINT_CONTENTS_MASK: u32 = MASK_WATER | CONTENTS_SOLID | CONTENTS_PLAYERCLIP;
 
-/// Tolerances of the trajectory comparison. The default matches the legacy fixtures: the
-/// original uses `rsqrtss` for dash normalisation, which leaves ~0.033 of error.
+/// Tolerances of the trajectory comparison. The default accommodates floating-point
+/// differences on non-SSE fallback targets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tolerances {
     pub position: f32,

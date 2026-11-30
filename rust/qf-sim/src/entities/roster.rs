@@ -89,7 +89,9 @@ impl<'w> Roster<'w> {
                 if !player.contains::<Cmd>() {
                     player.insert(Cmd::default());
                 }
-                if !player.contains::<Noclip>() {
+                if team.is_spectator() {
+                    player.insert(Noclip(true));
+                } else if !player.contains::<Noclip>() {
                     player.insert(Noclip::default());
                 }
                 if !player.contains::<LastTick>() {
@@ -110,7 +112,7 @@ impl<'w> Roster<'w> {
                     Armor(0.0),
                     default_walker(),
                     Cmd::default(),
-                    Noclip::default(),
+                    Noclip(team.is_spectator()),
                     LastTick::default(),
                     Inventory::default(),
                     PlayerStats::default(),
@@ -152,8 +154,17 @@ impl<'w> Roster<'w> {
     pub fn with_player_mut<R>(self, slot: usize, f: impl FnOnce(&mut Player) -> R) -> Option<R> {
         let entity = self.entity(slot)?;
         let mut player = self.snapshot(slot)?;
+        let previous_team = player.team;
         let result = f(&mut player);
+        if player.team.is_spectator() {
+            player.alive = false;
+        }
         let mut entity = self.world.entity_mut(entity);
+        if player.team.is_spectator() {
+            entity.insert(Noclip(true));
+        } else if previous_team.is_spectator() {
+            entity.insert(Noclip(false));
+        }
         entity.insert((
             TeamC(player.team),
             Alive(player.alive),
@@ -219,6 +230,42 @@ mod tests {
         assert_eq!(Roster::new(&mut world).get(0).unwrap().health, 42.0);
         assert_eq!(Roster::new(&mut world).get(1).unwrap().team, Team::Beta);
         assert!(Roster::new(&mut world).get(2).is_none());
+    }
+
+    #[test]
+    fn spectator_team_updates_noclip_and_alive() {
+        let mut world = world();
+        assert_eq!(Roster::new(&mut world).add(Team::Spectator), 0);
+        let mut query = world.query::<(&TeamC, &Noclip, &Alive)>();
+        let (team, noclip, alive) = query.iter(&world).next().unwrap();
+        assert_eq!(team.0, Team::Spectator);
+        assert!(noclip.0);
+        assert!(!alive.0);
+        Roster::new(&mut world)
+            .with_player_mut(0, |player| player.team = Team::Alpha)
+            .unwrap();
+        let mut query = world.query::<(&TeamC, &Noclip)>();
+        let (team, noclip) = query.iter(&world).next().unwrap();
+        assert_eq!(team.0, Team::Alpha);
+        assert!(!noclip.0);
+        let entity = world.resource::<SlotIndex>().0[0];
+        world.entity_mut(entity).insert(Noclip(true));
+        Roster::new(&mut world)
+            .with_player_mut(0, |player| player.team = Team::Beta)
+            .unwrap();
+        assert!(world.get::<Noclip>(entity).unwrap().0);
+        Roster::new(&mut world)
+            .with_player_mut(0, |player| {
+                player.team = Team::Spectator;
+                player.alive = true;
+            })
+            .unwrap();
+        assert!(world.get::<Noclip>(entity).unwrap().0);
+        assert!(!world.get::<Alive>(entity).unwrap().0);
+        Roster::new(&mut world)
+            .with_player_mut(0, |player| player.team = Team::Beta)
+            .unwrap();
+        assert!(!world.get::<Noclip>(entity).unwrap().0);
     }
 
     #[test]

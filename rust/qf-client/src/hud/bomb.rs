@@ -3,6 +3,16 @@
 use crate::session::BombHud;
 use qf_render::canvas::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
 
+fn warmup_status_text(hud: &BombHud) -> &'static str {
+    if hud.spectating {
+        "SPECTATING - PRESS ESC TO JOIN"
+    } else if hud.ready {
+        "READY - WAITING FOR MATCH"
+    } else {
+        "WARMUP - PRESS ESC -> READY"
+    }
+}
+
 pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
     let pixel = 2.0 * screen.scale;
     let white = [1.0, 1.0, 1.0, 1.0];
@@ -24,8 +34,14 @@ pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
         white,
     );
     centered(canvas, &hud.state_text(), 28.0, 1.0, white);
-    centered(canvas, &hud.clock_text(), 48.0, 2.0, white);
-    centered(canvas, hud.role_text(), 80.0, 1.0, [0.8, 0.8, 0.8, 1.0]);
+    if hud.match_state == "warmup" {
+        centered(canvas, warmup_status_text(hud), 48.0, 1.0, [1.0, 0.9, 0.3, 1.0]);
+    } else {
+        centered(canvas, &hud.clock_text(), 48.0, 2.0, white);
+        if !hud.spectating {
+            centered(canvas, hud.role_text(), 80.0, 1.0, [0.8, 0.8, 0.8, 1.0]);
+        }
+    }
     if let Some(text) = hud.bomb_text() {
         let color = match hud.bomb.as_str() {
             "armed" | "exploded" => [1.0, 0.3, 0.2, 1.0],
@@ -57,6 +73,9 @@ pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
     if hud.winner >= 0 && hud.match_state == "postmatch" {
         let name = if hud.winner == 0 { "ALPHA" } else { "BETA" };
         centered(canvas, &format!("{name} WINS"), 150.0, 2.0, white);
+    }
+    if hud.spectating {
+        return;
     }
     let status = if hud.alive {
         format!("HP {}  AR {}", hud.health, hud.armor)
@@ -96,6 +115,27 @@ mod tests {
         let mut canvas = Canvas::default();
         draw_bomb_hud(state, &SCREEN, &mut canvas);
         canvas
+    }
+
+    #[test]
+    fn warmup_spectator_status_replaces_clock_role_and_dead_vitals() {
+        let state = BombHud {
+            match_state: "warmup".into(),
+            spectating: true,
+            alive: false,
+            ready: false,
+            ..BombHud::default()
+        };
+        assert_eq!(warmup_status_text(&state), "SPECTATING - PRESS ESC TO JOIN");
+        let canvas = draw(&state);
+        for command in &canvas.commands {
+            if let qf_render::canvas::HudDrawCmd::Text(text) = command {
+                assert!(!text.text.contains("ATTACK"));
+                assert!(!text.text.contains("DEFEND"));
+                assert!(!text.text.contains("DEAD"));
+                assert!(!text.text.contains("0:00"));
+            }
+        }
     }
 
     #[test]

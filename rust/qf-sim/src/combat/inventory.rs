@@ -39,6 +39,7 @@ pub struct Inventory {
     pending: Option<WeaponId>,
     state: WeaponState,
     state_ms: u32,
+    infinite_ammo: bool,
 }
 
 impl Default for Inventory {
@@ -51,6 +52,7 @@ impl Default for Inventory {
             pending: None,
             state: WeaponState::Ready,
             state_ms: 0,
+            infinite_ammo: false,
         }
     }
 }
@@ -58,6 +60,14 @@ impl Default for Inventory {
 impl Inventory {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn infinite_ammo(&self) -> bool {
+        self.infinite_ammo
+    }
+
+    pub fn set_infinite_ammo(&mut self, enabled: bool) {
+        self.infinite_ammo = enabled;
     }
 
     pub fn owns(&self, weapon: WeaponId) -> bool {
@@ -95,11 +105,14 @@ impl Inventory {
 
     /// Whether a shot can be paid for. Weapons without an ammo cost always can.
     pub fn has_ammo(&self, weapon: WeaponId) -> bool {
-        self.ammo(weapon) >= weapon.def().ammo_per_shot
+        self.infinite_ammo || self.ammo(weapon) >= weapon.def().ammo_per_shot
     }
 
     /// Consumes the ammo of one shot; false (and nothing consumed) when short.
     pub fn spend_shot(&mut self, weapon: WeaponId) -> bool {
+        if self.infinite_ammo {
+            return true;
+        }
         let cost = weapon.def().ammo_per_shot;
         if self.ammo(weapon) < cost {
             return false;
@@ -319,6 +332,20 @@ mod tests {
         assert_eq!(inv.selected(), Some(Machinegun));
     }
 
+    #[test]
+    fn infinite_ammo_fires_without_consuming_and_clear_resets() {
+        let mut inv = Inventory::default();
+        inv.give_weapon(RocketLauncher, 0);
+        inv.set_infinite_ammo(true);
+        assert!(inv.infinite_ammo());
+        assert!(inv.has_ammo(RocketLauncher));
+        assert!(inv.spend_shot(RocketLauncher));
+        assert_eq!(inv.ammo(RocketLauncher), 0);
+        inv.clear();
+        assert!(!inv.infinite_ammo());
+        assert!(!inv.has_ammo(RocketLauncher));
+        assert!(!inv.spend_shot(RocketLauncher));
+    }
     #[test]
     fn ammo_is_capped_and_shots_are_paid() {
         let mut inv = armed();

@@ -208,7 +208,7 @@ impl Bsp {
             let offset = n.abs().dot(Vec3::from_array(half));
             if distance >= offset {
                 stack.push(node.children[0]);
-            } else if distance < -offset {
+            } else if distance <= -offset {
                 stack.push(node.children[1]);
             } else {
                 stack.push(node.children[1]);

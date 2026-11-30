@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_sim::compare::{
     Cause, LoggingWorld, Report, Tolerances, classify, compare, first_exact_mismatch,
@@ -34,6 +35,67 @@ const USAGE: &str = "usage:
 
 Without --map the map pack is looked up as map_<name>.pk3 in $WARSOW_BASEWSW (default
 C:\\Program Files (x86)\\Warsow 2.1\\basewsw). Exit status: 0 match, 1 divergence, 2 error.";
+
+#[derive(Debug, Parser)]
+#[command(name = "qf-movecmp")]
+struct Cli {
+    #[command(subcommand)]
+    command: MovecmpCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum MovecmpCommand {
+    Sample(SampleArgs),
+    Compare(CompareArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+struct SampleArgs {
+    #[arg(long, value_name = "MAP")]
+    map: PathBuf,
+    #[arg(long, value_name = "BSP")]
+    entry: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    #[arg(long, value_name = "DEG", default_value_t = 0.0)]
+    yaw: f32,
+}
+
+#[derive(Debug, ClapArgs)]
+struct CompareArgs {
+    #[arg(long, value_name = "FILE")]
+    recording: PathBuf,
+    #[arg(long, value_name = "MAP")]
+    map: Option<PathBuf>,
+    #[arg(long, value_name = "ENTRY")]
+    entry: Option<String>,
+    #[arg(
+        long = "legacy-exe",
+        value_name = "EXE",
+        conflicts_with_all = ["legacy_recording", "rust_only"]
+    )]
+    legacy_exe: Option<PathBuf>,
+    #[arg(
+        long = "legacy-recording",
+        value_name = "FILE",
+        conflicts_with_all = ["legacy_exe", "rust_only"]
+    )]
+    legacy_recording: Option<PathBuf>,
+    #[arg(long = "legacy-trace", value_name = "FILE")]
+    legacy_trace: Option<PathBuf>,
+    #[arg(long = "out-dir", value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+    #[arg(long)]
+    rust_only: bool,
+    #[arg(long)]
+    per_step: bool,
+    #[arg(long = "tol-position", value_name = "N")]
+    tol_position: Option<f32>,
+    #[arg(long = "tol-velocity", value_name = "N")]
+    tol_velocity: Option<f32>,
+    #[arg(long, value_name = "TICKS", default_value_t = 125)]
+    window: usize,
+}
 
 fn main() {
     match run() {
@@ -62,51 +124,46 @@ struct Args {
     tolerances: Tolerances,
 }
 
-fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args {
-        window: 125,
-        tolerances: Tolerances::default(),
-        ..Args::default()
-    };
-    while let Some(arg) = it.next() {
-        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} requires a value"));
-        let number = |s: String| {
-            s.parse::<f32>()
-                .map_err(|_| format!("invalid number {s:?}"))
-        };
-        match arg.as_str() {
-            "--map" => a.map = Some(value("--map")?.into()),
-            "--entry" => a.entry = Some(value("--entry")?),
-            "--out" => a.out = Some(value("--out")?.into()),
-            "--recording" => a.recording = Some(value("--recording")?.into()),
-            "--legacy-exe" => a.legacy_exe = Some(value("--legacy-exe")?.into()),
-            "--legacy-recording" => a.legacy_recording = Some(value("--legacy-recording")?.into()),
-            "--legacy-trace" => a.legacy_trace = Some(value("--legacy-trace")?.into()),
-            "--out-dir" => a.out_dir = Some(value("--out-dir")?.into()),
-            "--rust-only" => a.rust_only = true,
-            "--per-step" => a.per_step = true,
-            "--yaw" => a.yaw = number(value("--yaw")?)?,
-            "--window" => {
-                a.window = value("--window")?
-                    .parse()
-                    .map_err(|_| "invalid --window".to_string())?;
-            }
-            "--tol-position" => a.tolerances.position = number(value("--tol-position")?)?,
-            "--tol-velocity" => a.tolerances.velocity = number(value("--tol-velocity")?)?,
-            other => return Err(format!("unknown argument {other}")),
-        }
-    }
-    Ok(a)
-}
-
 fn run() -> Result<i32, String> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or("missing command")?;
-    let args = parse_args(args)?;
-    match command.as_str() {
-        "sample" => sample(&args),
-        "compare" => compare_command(&args),
-        _ => Err(format!("unknown command {command}")),
+    let cli = Cli::parse();
+    match cli.command {
+        MovecmpCommand::Sample(sample_args) => {
+            let args = Args {
+                map: Some(sample_args.map),
+                entry: sample_args.entry,
+                out: Some(sample_args.out),
+                yaw: sample_args.yaw,
+                window: 125,
+                tolerances: Tolerances::default(),
+                ..Args::default()
+            };
+            sample(&args)
+        }
+        MovecmpCommand::Compare(compare_args) => {
+            let mut tolerances = Tolerances::default();
+            if let Some(position) = compare_args.tol_position {
+                tolerances.position = position;
+            }
+            if let Some(velocity) = compare_args.tol_velocity {
+                tolerances.velocity = velocity;
+            }
+            let args = Args {
+                map: compare_args.map,
+                entry: compare_args.entry,
+                out: None,
+                recording: Some(compare_args.recording),
+                legacy_exe: compare_args.legacy_exe,
+                legacy_recording: compare_args.legacy_recording,
+                legacy_trace: compare_args.legacy_trace,
+                out_dir: compare_args.out_dir,
+                rust_only: compare_args.rust_only,
+                per_step: compare_args.per_step,
+                yaw: 0.0,
+                window: compare_args.window,
+                tolerances,
+            };
+            compare_command(&args)
+        }
     }
 }
 

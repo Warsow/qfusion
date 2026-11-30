@@ -47,7 +47,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
     }
 
     pub(super) fn accelerate(&mut self, wish_dir: Vec3, wish_speed: f32, accel: f32) {
-        let real_speed = self.velocity.length();
+        let real_speed = self.velocity.length_fast();
         let current_speed = self.velocity.dot(wish_dir);
         let add_speed = wish_speed - current_speed;
         if add_speed <= 0.0 {
@@ -69,7 +69,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
         self.velocity = self.velocity.ma(accel_speed, wish_dir);
 
         if crouch_slide {
-            let new_speed = self.velocity.length();
+            let new_speed = self.velocity.length_fast();
             if new_speed > wish_speed && new_speed != 0.0 {
                 self.velocity *= wish_speed.max(real_speed) / new_speed;
             }
@@ -350,7 +350,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
             max_speed *= 2.0;
         }
 
-        let speed = self.velocity.length();
+        let speed = self.velocity.length_fast();
         if speed < 1.0 {
             self.velocity = Vec3::ZERO;
         } else {

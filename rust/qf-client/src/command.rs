@@ -10,6 +10,7 @@ pub enum InputContext {
 pub enum TeamChoice {
     Alpha,
     Beta,
+    AnyTeam,
     Spectator,
 }
 
@@ -45,6 +46,10 @@ pub enum ClientCommand {
     PlayTestSound,
     ToggleRecording,
     SetTeam(TeamChoice),
+    ToggleReady,
+    SetCarrierPref(bool),
+    SpectateCycleTarget,
+    SpectateToggleMode,
     SetPrimary([&'static str; 2]),
     SetSecondary(&'static str),
     GameCommand { name: String, args: String },

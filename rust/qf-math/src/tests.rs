@@ -14,6 +14,55 @@ fn scalar_lerp() {
 }
 
 #[test]
+fn scalar_sqrt_helpers() {
+    const SQRT_FOUR: f32 = f32_sqrt_const(4.0);
+    const RSQRT_FOUR: f32 = f32_rsqrt_const(4.0);
+
+    assert_eq!(SQRT_FOUR, 2.0);
+    assert_eq!(RSQRT_FOUR, 0.5);
+    assert_eq!(f32_rsqrt(0.0), f32::INFINITY);
+    assert_eq!(f32_rsqrt(-0.0), f32::NEG_INFINITY);
+    assert_eq!(f32_sqrt(0.0), 0.0);
+    assert_eq!(f32_sqrt(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(f32_sqrt(f32::INFINITY), f32::INFINITY);
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse"
+    ))]
+    {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+
+        for value in [0.25, 1.0, 2.0, 3.0, 4.0, 12345.0, f32::MAX] {
+            let expected = unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(value))) };
+            assert_eq!(f32_rsqrt(value).to_bits(), expected.to_bits());
+        }
+    }
+
+    for value in [
+        f32::from_bits(1),
+        0.25,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        12345.0,
+        f32::MAX,
+    ] {
+        let expected = value.sqrt();
+        let actual = f32_sqrt_const(value);
+        let tolerance = 2.0 * f32::EPSILON * expected;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{value}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
 fn vec2_basics_and_ops() {
     let mut v = vec2(3.0, 4.0);
     assert_eq!(format!("{v:?}"), "[3.0, 4.0]");
@@ -103,6 +152,13 @@ fn vec3_debug_normalize_and_pmove_ops() {
     let (nv, nlen) = vec3(0.0, 3.0, 4.0).normalize_with_len();
     assert!(close(nlen, 5.0));
     assert!(close_vec3(nv, vec3(0.0, 0.6, 0.8)));
+
+    let mut fast = vec3(3.0, 4.0, 0.0);
+    let inverse_length = f32_rsqrt(fast.length_squared());
+    assert_eq!(fast.length_fast().to_bits(), f32_sqrt(25.0).to_bits());
+    assert_eq!(fast.length_xy_fast().to_bits(), f32_sqrt(25.0).to_bits());
+    fast.normalize_fast();
+    assert_eq!(fast, vec3(3.0 * inverse_length, 4.0 * inverse_length, 0.0));
 
     let mut n2d = vec3(3.0, 4.0, 12.0);
     let len2d = n2d.normalize2d();

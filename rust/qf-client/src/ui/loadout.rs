@@ -6,22 +6,36 @@ use crate::session::Loadout;
 
 pub fn loadout_menu(loadout: &Loadout, id: LoadoutMenuId) -> Menu {
     match id {
-        LoadoutMenuId::Loadout => Menu::new(
-            "LOADOUT",
-            vec![
-                MenuItem {
-                    label: format!("PRIMARY {}", loadout.primary_label()),
-                    action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Primary),
-                },
-                MenuItem {
-                    label: format!("SECONDARY {}", loadout.secondary.to_uppercase()),
-                    action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Secondary),
-                },
-            ],
-        ),
-        LoadoutMenuId::Primary => Menu::new(
-            "PRIMARY",
-            Loadout::primary_pairs()
+        LoadoutMenuId::Loadout => {
+            let mut menu = Menu::new(
+                "LOADOUT",
+                vec![
+                    MenuItem {
+                        label: format!("PRIMARY {}", loadout.primary_label()),
+                        action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Primary),
+                    },
+                    MenuItem {
+                        label: format!("SECONDARY {}", loadout.secondary.to_uppercase()),
+                        action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Secondary),
+                    },
+                    MenuItem {
+                        label: format!(
+                            "CARRIER PREF: {}",
+                            if loadout.carrier_pref { "ON" } else { "OFF" }
+                        ),
+                        action: UiAction::SetCarrierPref(!loadout.carrier_pref),
+                    },
+                    MenuItem {
+                        label: "BACK".into(),
+                        action: UiAction::BackToPause,
+                    },
+                ],
+            );
+            menu.back_action = UiAction::BackToPause;
+            menu
+        }
+        LoadoutMenuId::Primary => {
+            let mut items: Vec<MenuItem> = Loadout::primary_pairs()
                 .iter()
                 .map(|pair| MenuItem {
                     label: format!(
@@ -32,26 +46,35 @@ pub fn loadout_menu(loadout: &Loadout, id: LoadoutMenuId) -> Menu {
                     ),
                     action: UiAction::SetPrimary(*pair),
                 })
-                .collect(),
-        ),
-        LoadoutMenuId::Secondary => Menu::new(
-            "SECONDARY",
-            Loadout::SECONDARIES
+                .collect();
+            items.push(MenuItem {
+                label: "BACK".into(),
+                action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout),
+            });
+            let mut menu = Menu::new("PRIMARY", items);
+            menu.back_action = UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout);
+            menu
+        }
+        LoadoutMenuId::Secondary => {
+            let mut items: Vec<MenuItem> = Loadout::SECONDARIES
                 .iter()
                 .map(|weapon| MenuItem {
                     label: format!(
                         "{}{}",
-                        if *weapon == loadout.secondary {
-                            "> "
-                        } else {
-                            ""
-                        },
+                        if *weapon == loadout.secondary { "> " } else { "" },
                         weapon.to_uppercase()
                     ),
                     action: UiAction::SetSecondary(weapon),
                 })
-                .collect(),
-        ),
+                .collect();
+            items.push(MenuItem {
+                label: "BACK".into(),
+                action: UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout),
+            });
+            let mut menu = Menu::new("SECONDARY", items);
+            menu.back_action = UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout);
+            menu
+        }
     }
 }
 
@@ -62,19 +85,28 @@ mod tests {
     #[test]
     fn loadout_menus_mark_current_selection() {
         let loadout = Loadout::default();
-        let primary = loadout_menu(&loadout, LoadoutMenuId::Primary);
+        let mut primary = loadout_menu(&loadout, LoadoutMenuId::Primary);
         assert_eq!(
             primary
                 .items()
                 .iter()
                 .map(|item| item.label.as_str())
                 .collect::<Vec<_>>(),
-            ["RL LG", "> RL EB", "LG EB"]
+            ["RL LG", "> RL EB", "LG EB", "BACK"]
         );
-        let secondary = loadout_menu(&loadout, LoadoutMenuId::Secondary);
+        let mut secondary = loadout_menu(&loadout, LoadoutMenuId::Secondary);
         assert_eq!(secondary.items()[0].label, "> PG");
-        assert_eq!(secondary.items().len(), Loadout::SECONDARIES.len());
+        assert_eq!(secondary.items().len(), Loadout::SECONDARIES.len() + 1);
         let root = loadout_menu(&loadout, LoadoutMenuId::Loadout);
+        primary.open();
+        secondary.open();
         assert_eq!(root.items()[0].label, "PRIMARY RL EB");
+        assert!(root.items().iter().any(|item| item.label == "CARRIER PREF: ON"));
+        assert_eq!(root.items().last().unwrap().label, "BACK");
+        assert_eq!(root.back_action, UiAction::BackToPause);
+        assert_eq!(primary.back_action, UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout));
+        assert_eq!(secondary.back_action, UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout));
+        assert_eq!(primary.key(crate::ui::MenuKey::Back), Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)));
+        assert_eq!(secondary.key(crate::ui::MenuKey::Back), Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)));
     }
 }

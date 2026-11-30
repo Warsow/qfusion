@@ -564,6 +564,39 @@ fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
 }
 
 #[test]
+fn spectator_players_do_not_touch_pickups() {
+    use crate::combat::player::Team;
+    use crate::movement::player::NoclipPlayer;
+    use crate::sim::{Sim, SimEvent};
+
+    let entities = [ent(&[
+        ("classname", "item_health_small"),
+        ("origin", "0 0 0"),
+    ])];
+    let boxes = Boxes(Vec::new());
+    let mut map = MapEntities::spawn(&entities, &boxes);
+    map.init_roster();
+    assert_eq!(map.roster().add(Team::Spectator), 0);
+    map.set_alive(0, true);
+    map.set_noclip(0, false);
+
+    let mut sim = Sim::new(map, 7);
+    sim.add_player(
+        0,
+        WalkPlayer::from_noclip(&NoclipPlayer {
+            position: Vec3::new(0.0, 0.0, 24.0),
+            view_angles: qf_math::ViewAngles::ZERO,
+        }),
+    );
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+    assert!(
+        sim.drain_events()
+            .iter()
+            .all(|event| !matches!(event, SimEvent::Pickup { .. }))
+    );
+    assert_eq!(sim.entity_visibility(), vec![(0, true)]);
+}
+#[test]
 fn relay_target_speaker_toggles_and_emits_sound_events() {
     use crate::sim::{Sim, SimEvent};
     use crate::sound::SoundEvent;
@@ -923,6 +956,7 @@ fn gametype_filters_follow_g_can_spawn_entity() {
     };
     assert_eq!(count(&Gametype::bomb()), vec![2, 3]);
     assert_eq!(count(&Gametype::free_for_all()), vec![1, 4]);
+    assert_eq!(count(&Gametype::freeplay()), vec![2, 4]);
     let mut duel = Gametype::bomb();
     duel.max_players_in_team = 1;
     assert_eq!(count(&duel), vec![1, 3]);

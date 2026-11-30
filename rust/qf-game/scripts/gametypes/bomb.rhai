@@ -109,7 +109,9 @@ fn init(g) {
         time_limit: ms(cfg.time_limit_minutes * 60),
     };
     this.started = false;
-    this.match_state = "countdown";
+    this.match_state = "warmup";
+    this.ready = #{};
+    g.set_movement_locked(false);
     this.state_since = 0;
     this.match_started = 0;
     this.round_state = "pre";
@@ -187,15 +189,24 @@ fn start_match(g) {
     this.match_state = "countdown";
     this.state_since = g.now();
     this.match_started = g.now();
+    this.ready = #{};
     g.set_movement_locked(true);
     g.emit("countdown", #{});
     for id in 0..g.player_count() {
-        this.spawn_player(g, id);
+        if !g.is_spectator(id) {
+            this.spawn_player(g, id);
+        }
     }
 }
 
 fn on_player_joined(g, id) {
-    if this.started && this.match_state == "countdown" {
+    this.ready[id.to_string()] = false;
+    if g.is_spectator(id) {
+        return;
+    }
+    if this.match_state == "warmup" {
+        this.spawn_player(g, id);
+    } else if this.started && this.match_state == "countdown" {
         this.spawn_player(g, id);
     }
 }
@@ -274,12 +285,74 @@ fn on_command(g, id, name, args) {
         }
         return true;
     }
+    if name == "ready" {
+        if g.is_spectator(id) || this.match_state != "warmup" {
+            return false;
+        }
+        this.ready[id.to_string()] = true;
+        g.emit("player_ready", #{ player: id, ready: true });
+        this.check_all_ready(g);
+        return true;
+    }
+    if name == "notready" {
+        if g.is_spectator(id) || (this.match_state != "warmup" && this.match_state != "countdown") {
+            return false;
+        }
+        this.ready[id.to_string()] = false;
+        g.emit("player_ready", #{ player: id, ready: false });
+        if this.match_state == "countdown" {
+            this.match_state = "warmup";
+            this.started = false;
+            g.set_movement_locked(false);
+            g.emit("warmup", #{});
+        }
+        return true;
+    }
+    if name == "toggleready" {
+        if g.is_spectator(id) || (this.match_state != "warmup" && this.match_state != "countdown") {
+            return false;
+        }
+        let key = id.to_string();
+        let is_ready = this.ready.contains(key) && this.ready[key];
+        if is_ready {
+            this.ready[key] = false;
+            g.emit("player_ready", #{ player: id, ready: false });
+            if this.match_state == "countdown" {
+                this.match_state = "warmup";
+                this.started = false;
+                g.set_movement_locked(false);
+                g.emit("warmup", #{});
+            }
+        } else {
+            this.ready[key] = true;
+            g.emit("player_ready", #{ player: id, ready: true });
+            if this.match_state == "warmup" {
+                this.check_all_ready(g);
+            }
+        }
+        return true;
+    }
     if name == "suicide" {
-        this.on_damage(g, id, -1, g.health(id) + g.armor(id) + 1.0);
+        if g.is_spectator(id) {
+            return true;
+        }
+        if this.match_state == "warmup" {
+            if g.alive(id) {
+                this.spawn_player(g, id);
+            }
+        } else if this.match_state == "playing" {
+            this.on_damage(g, id, -1, g.health(id) + g.armor(id) + 1.0);
+        }
         return true;
     }
     if name == "carrier" {
-        g.set_stat(id, "no_carrier", if args == "off" { 1 } else { 0 });
+        if args == "off" || args == "0" {
+            g.set_stat(id, "no_carrier", 1);
+        } else if args == "on" || args == "1" {
+            g.set_stat(id, "no_carrier", 0);
+        } else if args == "" {
+            g.set_stat(id, "no_carrier", if g.stat(id, "no_carrier") == 0 { 1 } else { 0 });
+        }
         return true;
     }
     if name == "primary" {
@@ -307,9 +380,26 @@ fn on_command(g, id, name, args) {
     false
 }
 
+fn check_all_ready(g) {
+    let active = 0;
+    let all_ready = true;
+    for id in 0..g.player_count() {
+        if !g.is_spectator(id) {
+            active += 1;
+            let key = id.to_string();
+            if !this.ready.contains(key) || this.ready[key] != true {
+                all_ready = false;
+            }
+        }
+    }
+    if active > 0 && all_ready {
+        this.start_match(g);
+    }
+}
+
 // Selecting during the pre-round phase re-issues the inventory immediately.
 fn regive(g, id) {
-    if this.round_state == "pre" && g.alive(id) {
+    if (this.match_state == "warmup" || (this.match_state == "playing" && this.round_state == "pre")) && g.alive(id) && !g.is_spectator(id) {
         this.give_inventory(g, id);
     }
 }
@@ -322,15 +412,36 @@ fn on_team_change(g, id, team) {
         this.release_bomb(g, id, false);
     }
     g.set_team(id, team);
-    if this.match_state == "playing" {
+    this.ready[id.to_string()] = false;
+
+    if team == 2 {
         g.ghost(id);
-    }
-    if this.match_state == "countdown" && this.started {
-        this.spawn_player(g, id);
-    }
-    if this.match_state == "playing" && this.round_state == "round" {
-        this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
-        this.check_elimination(g);
+        g.clear_weapons(id);
+        if this.match_state == "playing" && this.round_state == "round" {
+            this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
+            this.check_elimination(g);
+        }
+        if this.match_state == "countdown" && this.team_size(g, 0) + this.team_size(g, 1) == 0 {
+            this.match_state = "warmup";
+            this.started = false;
+            g.set_movement_locked(false);
+            g.emit("warmup", #{});
+        }
+        if this.match_state == "warmup" {
+            this.check_all_ready(g);
+        }
+    } else if team == 0 || team == 1 {
+        if this.match_state == "warmup" {
+            this.spawn_player(g, id);
+        } else if this.match_state == "countdown" && this.started {
+            this.spawn_player(g, id);
+        } else if this.match_state == "playing" {
+            g.ghost(id);
+            if this.round_state == "round" {
+                this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
+                this.check_elimination(g);
+            }
+        }
     }
 }
 
@@ -341,7 +452,17 @@ fn spawn_protected(g) {
 }
 
 fn on_damage(g, victim, attacker, amount) {
-    if this.match_state != "playing" || !g.alive(victim) {
+    if g.is_spectator(victim) || !g.alive(victim) {
+        return;
+    }
+    if this.match_state == "warmup" {
+        if g.apply_damage(victim, amount) {
+            g.emit("killed", #{ victim: victim, attacker: attacker });
+            this.spawn_player(g, victim);
+        }
+        return;
+    }
+    if this.match_state != "playing" {
         return;
     }
     if this.round_state != "round" && this.round_state != "finished" {
@@ -462,7 +583,9 @@ fn begin_pre(g) {
         g.ghost(id);
     }
     for id in 0..g.player_count() {
-        this.spawn_player(g, id);
+        if !g.is_spectator(id) {
+            this.spawn_player(g, id);
+        }
     }
     this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
     g.set_movement_locked(true);
@@ -474,7 +597,7 @@ fn give_bomb(g) {
     let attackers = [];
     let preferred = [];
     for id in 0..g.player_count() {
-        if g.team(id) == this.attacker {
+        if g.team(id) == this.attacker && !g.is_spectator(id) {
             attackers.push(id);
             if this.cfg.carriers && g.stat(id, "no_carrier") == 0 {
                 preferred.push(id);
@@ -504,6 +627,9 @@ fn begin_round(g) {
 
 fn tick(g) {
     let now = g.now();
+    if this.match_state == "warmup" {
+        return;
+    }
     if this.match_state == "postmatch" {
         return;
     }
@@ -821,6 +947,9 @@ fn hud(g, id) {
             plant_letter = this.sites[s].letter;
         }
     }
+    let can_shoot = g.alive(id) && !g.is_spectator(id) && (this.match_state == "warmup" || (this.match_state == "playing" && this.round_state == "round"));
+    let is_ready = this.ready.contains(id.to_string()) && this.ready[id.to_string()];
+    let carrier_pref = g.stat(id, "no_carrier") == 0;
     #{
         plant_site: plant_letter,
         match_state: this.match_state,
@@ -840,5 +969,10 @@ fn hud(g, id) {
         bomb_site: letter,
         progress: min(max(progress, 0.0), 1.0),
         winner: this.winner,
+        gametype: "bomb",
+        spectating: g.is_spectator(id),
+        can_shoot: can_shoot,
+        ready: is_ready,
+        carrier_pref: carrier_pref,
     }
 }

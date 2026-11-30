@@ -9,6 +9,14 @@ pub struct Gametype {
 }
 
 impl Gametype {
+    pub fn freeplay() -> Self {
+        Self {
+            name: "freeplay".into(),
+            team_based: true,
+            max_players_in_team: 0,
+            spawn_pickups: true,
+        }
+    }
     pub fn free_for_all() -> Self {
         Self {
             name: "dm".into(),
@@ -26,5 +34,19 @@ impl Gametype {
             max_players_in_team: 5,
             spawn_pickups: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeplay_uses_team_based_unlimited_players_and_pickups() {
+        let gametype = Gametype::freeplay();
+        assert_eq!(gametype.name, "freeplay");
+        assert!(gametype.team_based);
+        assert_eq!(gametype.max_players_in_team, 0);
+        assert!(gametype.spawn_pickups);
     }
 }

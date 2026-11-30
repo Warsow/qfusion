@@ -14,6 +14,7 @@ use qf_content::bsp::{Bsp, Model};
 use qf_math::{Bounds, Vec3};
 use qf_sim::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use qf_sim::combat::player::{DamageCause, DamageRequest, Player, Team};
+use qf_sim::combat::weapons::WeaponId;
 use qf_sim::entities::{Gametype, MapEntities, MoverPose, TriggerEvent, Victim};
 use qf_sim::movement::player::NoclipPlayer;
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
@@ -72,6 +73,15 @@ impl fmt::Debug for GameHost {
 
 impl GameHost {
     pub fn from_bsp(script: &str, bsp: Arc<Bsp>, seed: u64) -> Result<Self, GameError> {
+        Self::from_bsp_for_gametype(script, bsp, &Gametype::bomb(), seed)
+    }
+
+    pub fn from_bsp_for_gametype(
+        script: &str,
+        bsp: Arc<Bsp>,
+        gametype: &Gametype,
+        seed: u64,
+    ) -> Result<Self, GameError> {
         profiling::scope!("qf-game::GameHost::from_bsp");
         let entity_count = bsp.parsed_entities.len();
         let bounds = bsp.models.first().map(|m| Bounds {
@@ -80,13 +90,14 @@ impl GameHost {
         });
         let entities = bsp.parsed_entities.clone();
         let models = bsp.models.clone();
-        let host = Self::with_models(
+        let host = Self::with_models_for_gametype(
             script,
             Arc::new(OwnedBspWorld(bsp.clone())),
             bsp,
             &entities,
             &models,
             bounds,
+            gametype,
             seed,
         )?;
         tracing::info!(entity_count, "game host initialized from BSP");
@@ -101,13 +112,42 @@ impl GameHost {
         world_bounds: Option<Bounds>,
         seed: u64,
     ) -> Result<Self, GameError> {
+        Self::new_for_gametype(
+            script,
+            world,
+            entities,
+            models,
+            world_bounds,
+            &Gametype::bomb(),
+            seed,
+        )
+    }
+
+    pub fn new_for_gametype(
+        script: &str,
+        world: Arc<dyn GameWorld>,
+        entities: &[Entity],
+        models: &[Model],
+        world_bounds: Option<Bounds>,
+        gametype: &Gametype,
+        seed: u64,
+    ) -> Result<Self, GameError> {
         let brush = Arc::new(ModelBounds(
             models
                 .iter()
                 .map(|m| (Vec3::from_array(m.mins), Vec3::from_array(m.maxs)))
                 .collect(),
         ));
-        Self::with_models(script, world, brush, entities, models, world_bounds, seed)
+        Self::with_models_for_gametype(
+            script,
+            world,
+            brush,
+            entities,
+            models,
+            world_bounds,
+            gametype,
+            seed,
+        )
     }
 
     /// Like [`Self::new`] with explicit brush-model queries for the map entity world.
@@ -120,12 +160,35 @@ impl GameHost {
         world_bounds: Option<Bounds>,
         seed: u64,
     ) -> Result<Self, GameError> {
+        Self::with_models_for_gametype(
+            script,
+            world,
+            brush,
+            entities,
+            models,
+            world_bounds,
+            &Gametype::bomb(),
+            seed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_models_for_gametype(
+        script: &str,
+        world: Arc<dyn GameWorld>,
+        brush: Arc<dyn GameModels>,
+        entities: &[Entity],
+        models: &[Model],
+        world_bounds: Option<Bounds>,
+        gametype: &Gametype,
+        seed: u64,
+    ) -> Result<Self, GameError> {
         let mut engine = sandboxed_engine();
         register_api(&mut engine);
         let ast = engine.compile(script).map_err(script_error)?;
         let hooks = ast.iter_functions().map(|f| f.name.to_string()).collect();
         let mut sim = Sim::new(
-            MapEntities::spawn_for_gametype(entities, &*brush, &Gametype::bomb()),
+            MapEntities::spawn_for_gametype(entities, &*brush, gametype),
             seed,
         );
         sim.map_mut().init_roster();
@@ -250,6 +313,13 @@ impl GameHost {
     }
 
     fn sync_bomb_world_model(&mut self) {
+        let has_bomb = match self.state.read_lock::<Map>() {
+            Some(state) => state.contains_key("bomb"),
+            None => false,
+        };
+        if !has_bomb {
+            return;
+        }
         let spec = (|| {
             let state = self.state.read_lock::<Map>()?;
             let bomb = state.get("bomb")?.read_lock::<Map>()?;
@@ -402,53 +472,77 @@ impl GameHost {
                         });
                     }
                     SimEvent::Trigger(TriggerEvent::Hurt { damage, kill, .. }) => {
-                        let amount = if *kill {
-                            core.roster()
-                                .get(0)
-                                .map_or(1.0, |player| player.health + player.armor + 1.0)
-                        } else {
-                            *damage as f32
-                        };
-                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                            victim: 0,
-                            attacker: None,
-                            amount,
-                            cause: DamageCause::Trigger,
-                        }));
+                        if !core
+                            .roster()
+                            .get(0)
+                            .is_some_and(|player| player.team.is_spectator())
+                        {
+                            let amount = if *kill {
+                                core.roster()
+                                    .get(0)
+                                    .map_or(1.0, |player| player.health + player.armor + 1.0)
+                            } else {
+                                *damage as f32
+                            };
+                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
+                                victim: 0,
+                                attacker: None,
+                                amount,
+                                cause: DamageCause::Trigger,
+                            }));
+                        }
                     }
                     SimEvent::Trigger(TriggerEvent::Crush { damage, .. }) => {
-                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                            victim: 0,
-                            attacker: None,
-                            amount: *damage as f32,
-                            cause: DamageCause::Crush,
-                        }));
+                        if !core
+                            .roster()
+                            .get(0)
+                            .is_some_and(|player| player.team.is_spectator())
+                        {
+                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
+                                victim: 0,
+                                attacker: None,
+                                amount: *damage as f32,
+                                cause: DamageCause::Crush,
+                            }));
+                        }
                     }
                     SimEvent::Trigger(TriggerEvent::Kill { .. }) => {
-                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                            victim: 0,
-                            attacker: None,
-                            amount: core
-                                .roster()
-                                .get(0)
-                                .map_or(1.0, |player| player.health + player.armor + 1.0),
-                            cause: DamageCause::World,
-                        }));
+                        if !core
+                            .roster()
+                            .get(0)
+                            .is_some_and(|player| player.team.is_spectator())
+                        {
+                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
+                                victim: 0,
+                                attacker: None,
+                                amount: core
+                                    .roster()
+                                    .get(0)
+                                    .map_or(1.0, |player| player.health + player.armor + 1.0),
+                                cause: DamageCause::World,
+                            }));
+                        }
                     }
                     SimEvent::Trigger(TriggerEvent::Telefrag { victim, .. }) => {
                         let victim = match victim {
                             Victim::Player => 0,
                             Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
                         };
-                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                            victim,
-                            attacker: None,
-                            amount: core
-                                .roster()
-                                .get(victim)
-                                .map_or(1.0, |player| player.health + player.armor + 1.0),
-                            cause: DamageCause::Telefrag,
-                        }));
+                        if !core
+                            .roster()
+                            .get(victim)
+                            .is_some_and(|player| player.team.is_spectator())
+                        {
+                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
+                                victim,
+                                attacker: None,
+                                amount: core
+                                    .roster()
+                                    .get(victim)
+                                    .map_or(1.0, |player| player.health + player.armor + 1.0),
+                                cause: DamageCause::Telefrag,
+                            }));
+                        }
                     }
                     _ => {}
                 }
@@ -488,6 +582,10 @@ impl GameHost {
                     view_angles: qf_math::ViewAngles::ZERO,
                 }),
             );
+
+            let slot = u8::try_from(id).expect("maximum player slot count exceeded");
+            core.sim.set_noclip(slot, team.is_spectator());
+            core.sim.set_alive(slot, false);
             id
         };
         let result = self
@@ -802,12 +900,27 @@ impl GameHost {
         }
     }
 
+    pub fn last_outcome(&self, id: usize) -> Option<qf_sim::movement::walk::TickOutcome> {
+        let slot = u8::try_from(id).ok()?;
+        let mut core = self.game.core();
+        core.sim.map_mut().last_outcome(slot).cloned()
+    }
+
     pub fn walk(&self, id: usize) -> Option<WalkPlayer> {
         let slot = u8::try_from(id).ok()?;
         let mut core = self.game.core();
         core.sim.map_mut().player(slot).cloned()
     }
 
+    pub fn select_weapon(&mut self, id: usize, name: &str) -> Result<bool, GameError> {
+        let weapon = WeaponId::from_name(name)
+            .ok_or_else(|| script_error(format!("no such weapon {name}")))?;
+        let mut core = self.game.core();
+        Ok(core
+            .roster()
+            .with_player_mut(id, |player| player.inventory.request_select(weapon))
+            .unwrap_or(false))
+    }
     pub fn inventory(&self, id: usize) -> Option<qf_sim::combat::inventory::Inventory> {
         let slot = u8::try_from(id).ok()?;
         let mut core = self.game.core();

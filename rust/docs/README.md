@@ -7,6 +7,9 @@ The existing C/C++ codebase under `source/` serves as the behavioral and physics
 ## Documentation Index
 
 - **[Architecture, Seams, and Roadmap](./architecture.md)** — Design principles, crate boundaries, the nine high-level architectural seams, and the phased engineering plan.
+- **[Base Client Launch-to-Game UX](../../docs/launch-to-game-ux.md)** — The reference C/C++/QML launch, menu, connection, loading, join, and ready flow, plus the current Rust-client differences.
+- **[Menu and UI Surface Inventory](../../docs/menu-ui-inventory.md)** — Complete base-client menu inventory, current Rust coverage, Bomb option semantics, and the staged porting plan.
+- **[Bomb and Defuse Match UX](../../docs/bomb-match-ux.md)** — Warmup, loadouts, ready-up, round states, carrier/plant/arm/defuse flow, outcomes, postmatch, and current Rust-client differences.
 - **[Simulation, ECS, and Gameplay](./simulation-and-gameplay.md)** — The fixed 125 Hz `bevy_ecs` schedule, map triggers and movers, weapons, pickups, sandboxed Rhai scripting, Bomb and Defuse rules, and the remaining ECS unification plan.
 - **[Movement and Collision](./movement-and-collision.md)** — The `pmove` physics port, brush/patch/submodel collision, `.qfrec` movement recording, and C++ parity verification (`pmove_trace`, `pmove_replay`, `qf-movecmp`).
 - **[Content Pipeline and Map IR](./content-and-map-ir.md)** — Virtual filesystem (`Vfs`), `FBSP`/`IBSP` parsing, Quake shaders, images/KTX1, lightmaps, lightgrids, MD3 models, content auditing, and the planned format-agnostic `MapIr`.
@@ -115,6 +118,7 @@ match rules.
 | `--game-dir <dir>` | Repeatable `basewsw` directory to mount for textures, shaders, models, and sounds. |
 | `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |`n| `--hud <name>` | Override `hud.toml` and load a Warsow `.hud` preset (for example `adem`, `default`, `classic`, `spec`, or `default_touch`). With `--screenshot`, renders the scripted HUD into the PNG. |
 | `--team <alpha\|beta>` | Initial team in Bomb and Defuse mode (default: `alpha`). |
+| `--enemy` | Add one stationary opposing player to Bomb and Defuse mode. |
 | `--fullscreen` | Start in borderless fullscreen on the active monitor. |
 | `--fov <degrees>` | Horizontal field of view in `(1, 179)` degrees (default: `100`). |
 | `--sensitivity <n>` | Mouse look sensitivity multiplier (default: `3.0`, `0.022` degrees per raw count). |

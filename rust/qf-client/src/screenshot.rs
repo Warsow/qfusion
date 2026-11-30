@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use qf_math::Vec3;
 use qf_sim::combat::PlayerInput;
-use qf_sim::entities::Gametype;
+
 use qf_sim::movement::walk::WalkCommand;
 
 use crate::cli::{CliOptions, ScreenshotArgs};
 use crate::content::{LoadedMap, load_content};
 use crate::hud::runtime::HudKeyState;
 use crate::hud::{HudController, HudFrameContext, Screen};
-use crate::session::{ActiveSession, BombSession, ClientSession, FreeplaySession};
+use crate::session::{ActiveSession, ClientSession, LocalGameSession};
 
 pub fn run_screenshot(
     options: &CliOptions,
@@ -30,27 +30,32 @@ pub fn run_screenshot(
             shot.angles.unwrap_or(angles),
             shot.size,
             options.fov,
-            options.freeplay,
+            options.gametype == crate::session::GametypeKind::Freeplay,
         );
     }
 
-    let mut session = if options.freeplay {
-        ActiveSession::Freeplay(Box::new(FreeplaySession::new(
-            map.initial_spawn(),
-            map.spawn_gametype_entities(&Gametype::free_for_all()),
-        )))
-    } else {
-        let mut session =
-            ActiveSession::Bomb(Box::new(BombSession::new(map.bsp_arc(), options.team, 1)?));
-        session.set_asset_manager(Arc::clone(&assets));
-        session.step(
-            map,
-            Duration::from_millis(5016),
-            WalkCommand::default(),
-            &mut || PlayerInput::default(),
-        )?;
-        session
-    };
+    let screenshot_team = options.team.or(Some(qf_sim::combat::Team::Alpha));
+    let local = LocalGameSession::new(
+        options.gametype,
+        map.bsp_arc(),
+        map.initial_spawn(),
+        screenshot_team,
+        1,
+        options.enemy,
+    )?;
+    let mut session = ActiveSession::Local(Box::new(local));
+    session.set_asset_manager(Arc::clone(&assets));
+    if options.gametype == crate::session::GametypeKind::Bomb
+        && let ActiveSession::Local(local) = &mut session
+    {
+        local.force_start_match()?;
+    }
+    session.step(
+        map,
+        Duration::from_millis(5016),
+        WalkCommand::default(),
+        &mut || PlayerInput::default(),
+    )?;
     session.set_asset_manager(Arc::clone(&assets));
 
     let (session_eye, session_angles) = session.view();

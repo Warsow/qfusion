@@ -504,3 +504,185 @@ fn script_errors_surface_as_results() {
     let missing = GameHost::new("fn tick(g) {}", Arc::new(Floor), &[], &[], None, 1);
     assert!(missing.is_err(), "init is a required hook");
 }
+
+#[test]
+fn freeplay_gametype_spawns_pickups_but_bomb_hides_them() {
+    use qf_sim::entities::Gametype;
+
+    let entities = [relay(&[
+        ("classname", "item_health_small"),
+        ("origin", "0 0 24"),
+    ])];
+    let script = "fn init(g) {} fn tick(g) {}";
+
+    let freeplay = GameHost::new_for_gametype(
+        script,
+        Arc::new(Floor),
+        &entities,
+        &[],
+        None,
+        &Gametype::freeplay(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(freeplay.entity_visibility(), vec![(0, true)]);
+
+    let bomb = GameHost::new_for_gametype(
+        script,
+        Arc::new(Floor),
+        &entities,
+        &[],
+        None,
+        &Gametype::bomb(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(bomb.entity_visibility(), vec![(0, false)]);
+}
+
+#[test]
+fn adding_a_spectator_is_dead_noclip_and_rhai_can_identify_it() {
+    let script = r#"
+    fn init(g) {}
+    fn tick(g) {}
+    fn on_command(g, id, name, args) {
+        if name == "check_spectator" {
+            g.emit("spectator_check", #{ value: g.is_spectator(id) });
+            true
+        } else {
+            false
+        }
+    }
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let id = host.add_player(Team::Spectator).unwrap();
+
+    assert!(host.noclip(id));
+    assert!(!host.player(id).alive);
+    assert!(host.command(id, "check_spectator", "").unwrap());
+    let event = host
+        .take_events()
+        .into_iter()
+        .find(|e| e.kind == "spectator_check")
+        .unwrap();
+    assert_eq!(event.fields.get("value"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn set_team_ghosts_and_clears_inventory_then_spawn_restores_playing_state() {
+    let script = r#"
+    fn init(g) {}
+    fn tick(g) {}
+    fn on_command(g, id, name, args) {
+        if name == "load" {
+            g.give_weapon(id, "rl", 10);
+            true
+        } else if name == "spectate" {
+            g.set_team(id, 2);
+            true
+        } else if name == "play" {
+            g.set_team(id, 0);
+            g.spawn_at(id, [10.0, 20.0, 24.0], 90.0);
+            true
+        } else {
+            false
+        }
+    }
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let id = host.add_player(Team::Alpha).unwrap();
+
+    assert!(host.command(id, "load", "").unwrap());
+    assert!(
+        host.inventory(id)
+            .unwrap()
+            .owns(qf_sim::combat::WeaponId::RocketLauncher)
+    );
+
+    assert!(host.command(id, "spectate", "").unwrap());
+    let spectator = host.player(id);
+    assert_eq!(spectator.team, Team::Spectator);
+    assert!(!spectator.alive);
+    assert_eq!(spectator.health, 0.0);
+    assert_eq!(spectator.armor, 0.0);
+    assert_eq!(host.inventory(id).unwrap().owned().count(), 0);
+    assert!(host.noclip(id));
+
+    assert!(host.command(id, "play", "").unwrap());
+    assert_eq!(host.player(id).team, Team::Alpha);
+    assert!(host.player(id).alive);
+    assert!(!host.noclip(id));
+}
+
+#[test]
+fn infinite_ammo_fires_repeatedly_without_consuming_ammo() {
+    use qf_sim::combat::WeaponId;
+    use qf_sim::combat::firing::PlayerInput;
+
+    let script = r#"
+    fn init(g) {}
+    fn on_player_joined(g, id) {
+        g.spawn_at(id, [0.0, 0.0, 24.0], 0.0);
+        g.give_weapon(id, "rl", 10);
+        g.set_infinite_ammo(id, true);
+    }
+    fn tick(g) {}
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let id = host.add_player(Team::Alpha).unwrap();
+
+    assert_eq!(
+        host.inventory(id).unwrap().ammo(WeaponId::RocketLauncher),
+        10
+    );
+    host.push_weapon_input(
+        id,
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    );
+    for _ in 0..20 {
+        host.tick().unwrap();
+    }
+    assert_eq!(
+        host.inventory(id).unwrap().ammo(WeaponId::RocketLauncher),
+        10
+    );
+}
+
+#[test]
+fn last_movement_outcome_distinguishes_walkers_and_noclip_spectators() {
+    use qf_sim::movement::walk::WalkCommand;
+
+    let script = r#"
+    fn init(g) {}
+    fn on_player_joined(g, id) { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+    fn tick(g) {}
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let id = host.add_player(Team::Alpha).unwrap();
+    host.push_input(
+        id,
+        WalkCommand {
+            forward: 1.0,
+            ..WalkCommand::default()
+        },
+    );
+    host.tick().unwrap();
+    assert!(host.last_outcome(id).is_some());
+
+    let spectator_script = "fn init(g) {} fn tick(g) {}";
+    let mut spectator_host =
+        GameHost::new(spectator_script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let spectator = spectator_host.add_player(Team::Spectator).unwrap();
+    spectator_host.push_input(
+        spectator,
+        WalkCommand {
+            forward: 1.0,
+            ..WalkCommand::default()
+        },
+    );
+    spectator_host.tick().unwrap();
+    assert!(spectator_host.last_outcome(spectator).is_none());
+}

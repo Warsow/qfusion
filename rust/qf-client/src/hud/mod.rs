@@ -19,7 +19,6 @@ use qf_math::Vec3;
 use qf_render::camera::view_projection;
 use qf_sim::combat::{Team, WeaponId};
 
-use crate::command::TeamChoice;
 use crate::config::paths::hud_layout_path;
 use crate::content::LoadedMap;
 use crate::session::{BombHud, SessionSnapshot, SessionStepOutput};
@@ -78,17 +77,51 @@ pub struct HudController {
     pub record: RecordIndicator,
     pub weapon_hud: WeaponHud,
     pub crosshair: Crosshair,
+    fallback_spectator_label: Option<String>,
+    fallback_free_fly: bool,
     last_selected_weapon: Option<WeaponId>,
     minimap_sites: Vec<HudMiniMapIcon>,
     pub canvas: Canvas,
 }
 
-fn bomb_team(team_choice: TeamChoice, local_team: Team) -> Option<Team> {
-    match team_choice {
-        TeamChoice::Alpha => Some(Team::Alpha),
-        TeamChoice::Beta => Some(Team::Beta),
-        TeamChoice::Spectator => Some(local_team),
+#[allow(clippy::too_many_arguments)]
+fn sync_spectator_presentation(
+    env: &mut HudEnv,
+    is_spectating: bool,
+    chase_target: Option<usize>,
+    local_team: Team,
+    chase_team: Option<Team>,
+    alive: bool,
+    health: i32,
+    armor: i32,
+) -> Option<Team> {
+    use qf_content::hud::constants::*;
+    env.pmove_type = if is_spectating {
+        if chase_target.is_some() { PMOVE_TYPE_CHASECAM } else { PMOVE_TYPE_SPECTATOR }
+    } else {
+        PMOVE_TYPE_NORMAL
+    };
+    env.chasing = chase_target.map_or(NOTSET, |slot| slot as i32 + 1);
+    env.team_based = 1;
+    env.individual = 0;
+    env.real_team = match local_team {
+        Team::Alpha => TEAM_ALPHA,
+        Team::Beta => TEAM_BETA,
+        Team::Spectator => TEAM_SPECTATOR,
+    };
+    let view_team = if is_spectating { chase_team } else { Some(local_team) };
+    match view_team {
+        Some(Team::Alpha) => { env.team = TEAM_ALPHA; env.team_enemy = TEAM_BETA; }
+        Some(Team::Beta) => { env.team = TEAM_BETA; env.team_enemy = TEAM_ALPHA; }
+        None | Some(Team::Spectator) => { env.team = TEAM_SPECTATOR; env.team_enemy = TEAM_SPECTATOR; }
     }
+    if is_spectating {
+        env.real_team = TEAM_SPECTATOR;
+        if chase_target.is_some() { env.set_vitals(alive, health, armor); } else { env.set_vitals(false, 0, 0); }
+    } else {
+        env.set_vitals(alive, health, armor);
+    }
+    view_team
 }
 
 impl HudController {
@@ -154,6 +187,8 @@ impl HudController {
             record,
             weapon_hud,
             crosshair,
+            fallback_spectator_label: None,
+            fallback_free_fly: false,
             last_selected_weapon: None,
             minimap_sites,
             canvas: Canvas::default(),
@@ -291,11 +326,26 @@ impl HudController {
         self.env.scoreboard = frame.scoreboard;
         self.env.hide_crosshair = frame.ui_active;
         self.env.mouse = frame.cursor;
-        self.env.set_vitals(
-            snapshot.alive && !snapshot.is_spectating,
+        let view_team = sync_spectator_presentation(
+            &mut self.env,
+            snapshot.is_spectating,
+            snapshot.chase_target,
+            snapshot.local_team,
+            snapshot.chase_team,
+            snapshot.alive,
             snapshot.health,
             snapshot.armor,
         );
+        self.fallback_free_fly = snapshot.is_spectating && snapshot.chase_target.is_none();
+        self.fallback_spectator_label = if snapshot.is_spectating {
+            if let (Some(_slot), Some(name)) = (snapshot.chase_target, snapshot.chase_target_name.as_deref()) {
+                Some(format!("CHASING {} (LMB: NEXT, RMB: FREE FLY, ESC: MENU)", name))
+            } else {
+                Some("SPECTATING - FREE FLY (LMB: CHASE, ESC: MENU)".to_owned())
+            }
+        } else {
+            None
+        };
         self.env.players = snapshot
             .players
             .iter()
@@ -305,6 +355,7 @@ impl HudController {
                 team: match p.team {
                     Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
                     Team::Beta => qf_content::hud::constants::TEAM_BETA,
+                    Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
                 },
                 origin: p.origin,
                 alive: p.alive,
@@ -316,7 +367,8 @@ impl HudController {
             .players
             .iter()
             .filter(|p| !p.is_local && p.alive)
-            .filter(|p| p.team == snapshot.local_team)
+            .filter(|p| snapshot.chase_target != Some(p.slot))
+            .filter(|p| view_team.is_some_and(Team::is_playing) && p.team == view_team.unwrap())
             .map(|p| world_overlays::TeammateMarker {
                 origin: p.origin,
                 is_carrier: false,
@@ -335,7 +387,7 @@ impl HudController {
             .collect();
         self.env.minimap_icons = self.minimap_sites.clone();
         if let Some(bomb) = &snapshot.bomb_hud {
-            let team = bomb_team(snapshot.team_choice, snapshot.local_team);
+            let team = view_team;
             self.env.apply_bomb_state(&BombState {
                 match_state: bomb.match_state.clone(),
                 team,
@@ -350,11 +402,16 @@ impl HudController {
                 bomb: bomb.bomb.clone(),
                 progress: bomb.progress,
             });
-            self.env.set_vitals(
-                bomb.alive && !snapshot.is_spectating,
-                bomb.health as i32,
-                bomb.armor as i32,
-            );
+            if snapshot.is_spectating {
+                if snapshot.chase_target.is_some() {
+                    self.env.set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
+                } else {
+                    self.env.set_vitals(false, 0, 0);
+                }
+                self.env.real_team = qf_content::hud::constants::TEAM_SPECTATOR;
+            } else {
+                self.env.set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
+            }
             if let Some(origin) = bomb.bomb_origin {
                 self.env.minimap_icons.push(HudMiniMapIcon {
                     origin,
@@ -425,6 +482,7 @@ impl HudController {
                     .map_or(0, |p| match p.team {
                         Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
                         Team::Beta => qf_content::hud::constants::TEAM_BETA,
+                        Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
                     });
                 let victim = snapshot
                     .players
@@ -439,6 +497,7 @@ impl HudController {
                     .map_or(0, |p| match p.team {
                         Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
                         Team::Beta => qf_content::hud::constants::TEAM_BETA,
+                        Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
                     });
                 self.env.tracker.record_kill(
                     attacker,
@@ -475,12 +534,20 @@ impl HudController {
             self.ups.draw(screen, &mut self.canvas);
             self.fps.draw(screen, &mut self.canvas);
             self.record.draw(screen, &mut self.canvas);
-            self.weapon_hud.draw(screen, &mut self.canvas);
-            if !ui_active {
-                self.crosshair.draw(screen, &mut self.canvas);
+            if !self.fallback_free_fly {
+                self.weapon_hud.draw(screen, &mut self.canvas);
+                if !ui_active {
+                    self.crosshair.draw(screen, &mut self.canvas);
+                }
             }
             if let Some(hud) = bomb_hud {
                 bomb::draw_bomb_hud(hud, screen, &mut self.canvas);
+            }
+            if let Some(label) = &self.fallback_spectator_label {
+                let pixel = 2.0 * screen.scale;
+                let size = text_size(label.chars().count(), pixel);
+                let x = (screen.width - size[0]) * 0.5;
+                self.canvas.shadowed_text(label, [x, 180.0 * screen.scale], pixel, [1.0, 0.9, 0.3, 1.0]);
             }
         }
         draw_overlays(screen, &mut self.canvas);
@@ -493,11 +560,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn beta_spectator_keeps_beta_team_in_bomb_state() {
-        assert_eq!(
-            bomb_team(TeamChoice::Spectator, Team::Beta),
-            Some(Team::Beta)
-        );
+    fn beta_spectator_keeps_spectator_real_team_in_bomb_state() {
+        let mut env = HudEnv::default();
+        let view_team = sync_spectator_presentation(&mut env, true, Some(1), Team::Beta, Some(Team::Beta), true, 100, 50);
+        assert_eq!(view_team, Some(Team::Beta));
+        assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
+        assert_eq!(env.team, qf_content::hud::constants::TEAM_BETA);
+    }
+
+    #[test]
+    fn spectator_pmove_and_real_team_presentation() {
+        let mut env = HudEnv::default();
+        let view_team = sync_spectator_presentation(&mut env, true, None, Team::Beta, None, false, 0, 0);
+        assert_eq!(view_team, None);
+        assert_eq!(env.pmove_type, qf_content::hud::constants::PMOVE_TYPE_SPECTATOR);
+        assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
+        assert_eq!(env.team, qf_content::hud::constants::TEAM_SPECTATOR);
+
+        let view_team = sync_spectator_presentation(&mut env, true, Some(2), Team::Beta, Some(Team::Alpha), true, 80, 30);
+        assert_eq!(view_team, Some(Team::Alpha));
+        assert_eq!(env.pmove_type, qf_content::hud::constants::PMOVE_TYPE_CHASECAM);
+        assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
+        assert_eq!(env.team, qf_content::hud::constants::TEAM_ALPHA);
+        assert_eq!(env.team_enemy, qf_content::hud::constants::TEAM_BETA);
+        assert_eq!(env.chasing, 3);
     }
 
     #[test]

@@ -170,9 +170,28 @@ pub(super) fn clip_velocity(velocity: Vec3, normal: Vec3, overbounce: f32) -> Ve
     } else {
         backoff /= overbounce;
     }
-    Vec3::from_fn(|i| velocity[i] - normal[i] * backoff)
+    let mut clipped = Vec3::from_fn(|i| velocity[i] - normal[i] * backoff);
+    let old_speed = velocity.length();
+    let new_speed = clipped.length();
+    if new_speed > old_speed {
+        clipped.normalize();
+        clipped *= old_speed;
+    }
+    clipped
 }
 
 pub(super) fn is_walkable(normal: Vec3) -> bool {
     f64::from(normal[2]) >= 0.7
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_never_increases_speed() {
+        let velocity = Vec3::new(-10.0, 5.0, 0.0);
+        let clipped = clip_velocity(velocity, Vec3::X * 1.5, 1.01);
+        assert!(clipped.length() <= velocity.length());
+    }
 }

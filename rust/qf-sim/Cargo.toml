@@ -5,6 +5,7 @@ edition = "2024"
 description = "qfusion simulation: movement, map entities, combat and device-free sound events"
 
 [dependencies]
+clap = { workspace = true }
 qf-content = { path = "../qf-content" }
 qf-math = { path = "../qf-math" }
 profiling = { workspace = true }

@@ -53,6 +53,8 @@ Rather than adopting a generic rigid-body library whose contact margins would al
    - `Bsp::trace_model` ports `CM_TransformedBoxTrace` for inline models `*1..*N` at an arbitrary `ModelPose` (translation + rotation), transforming sweep endpoints into model space, clipping both brushes and solid patch facets of the submodel, and rotating hit normals back to world space.
    - `Bsp::box_touches_model` executes a zero-length overlap check used by trigger volumes (`trigger_*`).
    - `MoverWorld` combines `BspWorld` (model `0`) with all live ECS `MoverPose`s so moving doors, platforms, buttons, and rotating brushes participate seamlessly in `pmove`, weapon traces, and script line-of-sight checks.
+4. **Other players (`PlayerWorld`)**:
+   - Living, non-noclip players use the legacy `CM_OctagonModelForBBox` hull and participate in `MASK_PLAYERSOLID` / `CONTENTS_BODY` traces. The wrapper preserves start-solid merging and excludes other-player hits from mover-touch handling.
 
 ---
 
@@ -123,5 +125,5 @@ cargo run -p qf-engine --release --bin qf-movecmp -- compare \
   - **Collision mismatch**: identical trace queries returned different fractions/planes/contents.
   - **Control-flow mismatch**: trace query sequences diverged.
   - **Movement-integration mismatch**: identical trace queries and results produced different post-tick player states.
-- **`--per-step` mode & known `rsqrtss` variance**: Legacy `PM_DashJump` normalizes horizontal dash direction with x86 `_mm_rsqrt_ss` (~12-bit precision), whereas Rust uses exact `f32::sqrt`, producing a single-tick velocity delta of ~`0.10–0.19` u/s (~`3e-4` relative) on dash ticks that can chaotically amplify over thousands of continuous ticks. `--per-step` resets each tick from the recorded prior state to isolate true single-step discrepancies from accumulated drift.
-- **Automated sample check**: `tests/movement_compare.rs` replays the 876-tick `wbomb1_sample.qfrec` against `wbomb1_sample.legacy.qfrec` (`0.0000` max position error, `0.0002` max velocity error).
+- **`--per-step` mode & legacy `rsqrtss` parity**: Rust mirrors the legacy `_mm_rsqrt_ss` (~12-bit) path for dash normalization, acceleration speed, wall-jump speed, and crouch-slide threshold checks. Targets without SSE use the scalar `f32::sqrt` fallback. `--per-step` resets each tick from the recorded prior state to isolate true single-step discrepancies from accumulated drift.
+- **Automated sample check**: `tests/movement_compare.rs` replays the 876-tick `wbomb1_sample.qfrec` against `wbomb1_sample.legacy.qfrec` (`0.0000` max position and velocity error).

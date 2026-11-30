@@ -64,6 +64,7 @@ pub fn apply_damage_amount(alive: bool, health: f32, armor: f32, damage: f32) ->
 pub enum Team {
     Alpha,
     Beta,
+    Spectator,
 }
 
 impl Team {
@@ -71,6 +72,7 @@ impl Team {
         match self {
             Self::Alpha => Self::Beta,
             Self::Beta => Self::Alpha,
+            Self::Spectator => Self::Spectator,
         }
     }
 
@@ -78,6 +80,7 @@ impl Team {
         match self {
             Self::Alpha => 0,
             Self::Beta => 1,
+            Self::Spectator => 2,
         }
     }
 
@@ -85,8 +88,16 @@ impl Team {
         match index {
             0 => Some(Self::Alpha),
             1 => Some(Self::Beta),
+            2 => Some(Self::Spectator),
             _ => None,
         }
+    }
+    pub fn is_spectator(self) -> bool {
+        matches!(self, Self::Spectator)
+    }
+
+    pub fn is_playing(self) -> bool {
+        !self.is_spectator()
     }
 }
 
@@ -173,6 +184,20 @@ mod tests {
         assert!(!player.take_damage(500.0));
     }
 
+    #[test]
+    fn spectator_team_metadata() {
+        assert_eq!(Team::Alpha.index(), 0);
+        assert_eq!(Team::Beta.index(), 1);
+        assert_eq!(Team::Spectator.index(), 2);
+        assert_eq!(Team::from_index(0), Some(Team::Alpha));
+        assert_eq!(Team::from_index(1), Some(Team::Beta));
+        assert_eq!(Team::from_index(2), Some(Team::Spectator));
+        assert_eq!(Team::from_index(3), None);
+        assert!(Team::Spectator.is_spectator());
+        assert!(!Team::Spectator.is_playing());
+        assert!(Team::Alpha.is_playing());
+        assert_eq!(Team::Spectator.other(), Team::Spectator);
+    }
     #[test]
     fn forward_follows_yaw_and_pitch() {
         let mut player = Player::new(Team::Alpha);

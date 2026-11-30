@@ -484,8 +484,43 @@ pub(super) fn register_api(engine: &mut Engine) {
     engine.register_fn(
         "set_team",
         |g: &mut Game, id: i64, team: i64| -> ScriptResult<()> {
-            let team = Team::from_index(team).ok_or("team must be 0 or 1")?;
-            g.player_mut(id, |p| p.team = team)
+            let team = Team::from_index(team).ok_or("team must be 0, 1, or 2")?;
+            g.player_mut(id, |p| {
+                p.team = team;
+                if team.is_spectator() {
+                    p.alive = false;
+                    p.health = 0.0;
+                    p.armor = 0.0;
+                    p.inventory.clear();
+                }
+            })?;
+            if let Ok(slot) = u8::try_from(id) {
+                let mut core = g.core();
+                core.sim.set_noclip(slot, team.is_spectator());
+                if team.is_spectator() {
+                    core.sim.set_alive(slot, false);
+                }
+            }
+            Ok(())
+        },
+    );
+    engine.register_fn("is_spectator", |g: &mut Game, id: i64| {
+        g.player_mut(id, |p| p.team.is_spectator())
+    });
+    engine.register_fn(
+        "set_noclip",
+        |g: &mut Game, id: i64, enabled: bool| -> ScriptResult<()> {
+            g.player_mut(id, |_| {})?;
+            if let Ok(slot) = u8::try_from(id) {
+                g.core().sim.set_noclip(slot, enabled);
+            }
+            Ok(())
+        },
+    );
+    engine.register_fn(
+        "set_infinite_ammo",
+        |g: &mut Game, id: i64, enabled: bool| -> ScriptResult<()> {
+            g.player_mut(id, |p| p.inventory.set_infinite_ammo(enabled))
         },
     );
     engine.register_fn(
@@ -502,6 +537,7 @@ pub(super) fn register_api(engine: &mut Engine) {
                 p.pitch = 0.0;
             })?;
             if let Ok(slot) = u8::try_from(id) {
+                g.core().sim.set_noclip(slot, false);
                 g.core()
                     .sim
                     .map_mut()

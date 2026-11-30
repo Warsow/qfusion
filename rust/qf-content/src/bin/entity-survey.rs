@@ -4,20 +4,28 @@
 //! `--dump` also prints every `func_*` brush entity with its keys.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
+use clap::Parser;
 use qf_content::bsp::{Bsp, read_pk3_entry};
 
+#[derive(Debug, Parser)]
+#[command(name = "entity-survey")]
+struct Cli {
+    #[arg(long)]
+    dump: bool,
+    #[arg(value_name = "BASEWSW")]
+    base: Option<PathBuf>,
+}
+
 fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let dump = args.iter().any(|arg| arg == "--dump");
-    args.retain(|arg| arg != "--dump");
-    let base = args
-        .first()
-        .cloned()
-        .or_else(|| std::env::var("WARSOW_BASEWSW").ok())
-        .unwrap_or_else(|| r"C:\Program Files (x86)\Warsow 2.1\basewsw".into());
+    let cli = Cli::parse();
+    let base = cli
+        .base
+        .or_else(|| std::env::var_os("WARSOW_BASEWSW").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Warsow 2.1\basewsw"));
     let Ok(dir) = std::fs::read_dir(&base) else {
-        eprintln!("cannot read {base}");
+        eprintln!("cannot read {}", base.display());
         return;
     };
     let mut brush: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -44,7 +52,7 @@ fn main() {
                 continue;
             }
             let classname = entity.get("classname").unwrap_or("?").to_ascii_lowercase();
-            if dump && classname.starts_with("func_") {
+            if cli.dump && classname.starts_with("func_") {
                 println!("{map}: {:?}", entity.properties);
             }
             let entry = brush.entry(classname.clone()).or_default();

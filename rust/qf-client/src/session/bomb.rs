@@ -1,48 +1,56 @@
-//! Local Bomb and Defuse session runner.
+//! Unified local GameHost-backed session for Bomb and Freeplay.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use qf_content::assets::{AssetManager, AssetReference};
-use qf_game::{BOMB_SCRIPT, GameError, GameHost};
+use qf_game::{BOMB_SCRIPT, FREEPLAY_SCRIPT, GameError, GameHost};
 use qf_math::{Vec3, ViewAngles};
-use qf_sim::combat::{PlayerInput, Projectile, Team, WeaponEvent};
+use qf_sim::combat::{Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId};
 use qf_sim::entities::{
-    DynamicModelView, EnemyView, EntityAssetRequirements, MoverPose, TriggerEvent,
+    DynamicModelView, EnemyView, EntityAssetRequirements, Gametype, MoverPose, TriggerEvent,
 };
 use qf_sim::movement::player::NoclipPlayer;
 use qf_sim::movement::pmove::{
     PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmoveState, PredictedEvent,
 };
 use qf_sim::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
+use qf_sim::sim::SimEvent;
 
 use crate::command::TeamChoice;
 use crate::content::LoadedMap;
 use crate::input::weapon::WeaponInput;
 use crate::session::types::{
-    AudioInitData, BombHud, ClientSession, FixedTickAccumulator, Loadout, SessionError,
-    SessionEvents, SessionPlayer, SessionSnapshot, SessionStepOutput,
+    AudioInitData, BombHud, ClientSession, FixedTickAccumulator, GametypeKind, Loadout,
+    SessionError, SessionEvents, SessionPlayer, SessionSnapshot, SessionStepOutput, SpectatorMode,
 };
 
-pub use crate::session::types::BombHud as Hud;
-
 const LOCKED_SPEED: i32 = 100;
+const NOCLIP_EYE_HEIGHT: f32 = 30.0;
 
-pub struct BombSession {
+pub struct LocalGameSession {
     host: GameHost,
+    gametype: GametypeKind,
     player: usize,
-    unlocked_stats: Option<qf_sim::movement::pmove::PmoveStats>,
-    spectating: bool,
+    enemy_slot: Option<usize>,
+    spectator_mode: SpectatorMode,
     accumulator: FixedTickAccumulator,
     walk: WalkPlayer,
+    unlocked_stats: Option<qf_sim::movement::pmove::PmoveStats>,
+    tick_log: Option<Vec<TickLogEntry>>,
     pub loadout: Loadout,
     pub hud: BombHud,
+    freeplay_can_shoot: bool,
     pub explosions: Vec<Vec3>,
-    pub hud_kills: Vec<(Option<usize>, usize, qf_sim::combat::WeaponId)>,
+    pub hud_kills: Vec<(Option<usize>, usize, WeaponId)>,
     pub hud_announcements: Vec<String>,
-    last_fired_weapon: BTreeMap<usize, qf_sim::combat::WeaponId>,
+    last_fired_weapon: BTreeMap<usize, WeaponId>,
 }
+
+pub type BombSession = LocalGameSession;
+pub type FreeplaySession = LocalGameSession;
+pub use crate::session::types::BombHud as Hud;
 
 #[derive(Debug, Default)]
 pub struct BombFrameEvents {
@@ -56,34 +64,124 @@ pub struct BombFrameEvents {
     pub sounds: Vec<qf_sim::sound::SoundEvent>,
 }
 
-impl BombSession {
-    pub fn new(bsp: Arc<qf_content::bsp::Bsp>, team: Team, seed: u64) -> Result<Self, GameError> {
-        let mut host = GameHost::from_bsp(BOMB_SCRIPT, bsp, seed)?;
-        let player = host.add_player(team)?;
-        host.start_match()?;
-        let hud = host.with_hud(player, BombHud::from_values)?;
-        let walk = host.walk(player).unwrap_or_else(|| {
-            WalkPlayer::from_noclip(&NoclipPlayer {
-                position: Vec3::ZERO,
-                view_angles: ViewAngles::ZERO,
-            })
-        });
-        Ok(Self {
+impl LocalGameSession {
+    pub fn new(
+        gametype: GametypeKind,
+        bsp: Arc<qf_content::bsp::Bsp>,
+        initial_spawn: &NoclipPlayer,
+        initial_team: Option<Team>,
+        seed: u64,
+        enemy: bool,
+    ) -> Result<Self, GameError> {
+        let (script, gametype_rule) = match gametype {
+            GametypeKind::Bomb => (BOMB_SCRIPT, Gametype::bomb()),
+            GametypeKind::Freeplay => (FREEPLAY_SCRIPT, Gametype::freeplay()),
+        };
+        let mut host = GameHost::from_bsp_for_gametype(script, bsp, &gametype_rule, seed)?;
+        let local_team = initial_team.unwrap_or(Team::Spectator);
+        let player = host.add_player(local_team)?;
+        if local_team.is_spectator() {
+            host.set_noclip(player, true);
+            host.set_alive(player, false);
+            host.edit_walk(player, |walk| {
+                walk.state.origin = initial_spawn.position;
+                walk.state.velocity = Vec3::ZERO;
+                walk.adopt_view_angles(initial_spawn.view_angles);
+                true
+            });
+            host.set_player_motion(
+                player,
+                initial_spawn.position,
+                Vec3::ZERO,
+                initial_spawn.view_angles.yaw,
+                initial_spawn.view_angles.pitch,
+            );
+        }
+        let enemy_team = match local_team {
+            Team::Alpha => Team::Beta,
+            Team::Beta => Team::Alpha,
+            Team::Spectator => Team::Beta,
+        };
+        let enemy_slot = if enemy {
+            let slot = host.add_player(enemy_team)?;
+            if gametype == GametypeKind::Bomb {
+                let _ = host.command(slot, "ready", "");
+            }
+            Some(slot)
+        } else {
+            None
+        };
+        let walk = host
+            .walk(player)
+            .unwrap_or_else(|| WalkPlayer::from_noclip(initial_spawn));
+        let mut session = Self {
             host,
+            gametype,
             player,
-            unlocked_stats: None,
-            spectating: false,
+            enemy_slot,
+            spectator_mode: SpectatorMode::FreeFly,
             accumulator: FixedTickAccumulator::default(),
             walk,
+            unlocked_stats: None,
+            tick_log: None,
             loadout: Loadout::default(),
-            hud,
+            hud: BombHud::default(),
+            freeplay_can_shoot: false,
             explosions: Vec::new(),
             hud_kills: Vec::new(),
             hud_announcements: Vec::new(),
             last_fired_weapon: BTreeMap::new(),
-        })
+        };
+        session.refresh_hud();
+        Ok(session)
     }
 
+    pub fn new_with_enemy(
+        bsp: Arc<qf_content::bsp::Bsp>,
+        team: Team,
+        seed: u64,
+        enemy: bool,
+    ) -> Result<Self, GameError> {
+        let spawn = NoclipPlayer {
+            position: Vec3::ZERO,
+            view_angles: ViewAngles::ZERO,
+        };
+        Self::new(GametypeKind::Bomb, bsp, &spawn, Some(team), seed, enemy)
+    }
+
+    pub fn new_bomb(
+        bsp: Arc<qf_content::bsp::Bsp>,
+        team: Team,
+        seed: u64,
+    ) -> Result<Self, GameError> {
+        Self::new_with_enemy(bsp, team, seed, false)
+    }
+
+    pub fn force_start_match(&mut self) -> Result<(), GameError> {
+        if self.gametype == GametypeKind::Bomb {
+            self.host.start_match()?;
+            self.refresh_hud();
+        }
+        Ok(())
+    }
+
+    fn refresh_hud(&mut self) {
+        if self.gametype == GametypeKind::Bomb {
+            if let Ok(hud) = self.host.with_hud(self.player, BombHud::from_values) {
+                self.loadout.carrier_pref = hud.carrier_pref;
+                self.hud = hud;
+            }
+        } else if let Ok(values) = self.host.hud(self.player) {
+            self.freeplay_can_shoot = matches!(
+                values.get("can_shoot"),
+                Some(qf_sim::value::Value::Bool(true))
+            );
+        }
+    }
+
+    pub fn gametype(&self) -> GametypeKind {
+        self.gametype
+    }
     pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
         self.host.set_asset_manager(assets);
     }
@@ -114,51 +212,49 @@ impl BombSession {
     pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
         self.host.mover_sound_specs()
     }
-
-    pub fn team_alive_counts(&self) -> (i32, i32) {
-        let mut counts = (0, 0);
-        for id in 0..self.host.player_count() {
-            let player = self.host.player(id);
-            if player.alive {
-                match player.team {
-                    Team::Alpha => counts.0 += 1,
-                    Team::Beta => counts.1 += 1,
-                }
-            }
-        }
-        counts
-    }
-
     pub fn is_spectating(&self) -> bool {
-        self.spectating
+        self.host.player(self.player).team.is_spectator()
     }
     pub fn player_id(&self) -> usize {
         self.player
+    }
+    pub fn is_walking(&self) -> bool {
+        !self.is_spectating() && !self.host.noclip(self.player)
     }
     pub fn walk(&self) -> Option<&WalkPlayer> {
         self.is_walking().then_some(&self.walk)
     }
 
     pub fn view(&self) -> ([f32; 3], [f32; 3]) {
-        if self.is_walking() {
-            (
-                self.walk.eye_position().to_array(),
-                self.walk.view_angles.to_array(),
-            )
-        } else {
+        if self.is_spectating() {
+            if let SpectatorMode::Chase { target } = self.spectator_mode
+                && let Some(walk) = self.host.walk(target)
+                && self.living_chase_targets().contains(&target)
+            {
+                return (walk.eye_position().to_array(), walk.view_angles.to_array());
+            }
             let mut eye = self.walk.state.origin;
-            eye[2] += 30.0;
-            (eye.to_array(), self.walk.view_angles.to_array())
+            eye[2] += NOCLIP_EYE_HEIGHT;
+            return (eye.to_array(), self.walk.view_angles.to_array());
         }
+        (
+            self.walk.eye_position().to_array(),
+            self.walk.view_angles.to_array(),
+        )
     }
 
     pub fn velocity(&self) -> Vec3 {
-        if self.is_walking() {
-            self.walk.state.velocity
-        } else {
-            Vec3::ZERO
+        if self.is_spectating() {
+            if let SpectatorMode::Chase { target } = self.spectator_mode
+                && let Some(walk) = self.host.walk(target)
+            {
+                return walk.state.velocity;
+            }
+            return Vec3::ZERO;
         }
+        self.walk.state.velocity
     }
+
     pub fn zoom_time(&self) -> i32 {
         if self.is_walking() {
             self.walk.state.stats.zoom_time
@@ -166,7 +262,15 @@ impl BombSession {
             0
         }
     }
-    pub fn inventory(&self) -> Option<qf_sim::combat::Inventory> {
+    pub fn inventory(&self) -> Option<Inventory> {
+        if self.is_spectating() {
+            if let SpectatorMode::Chase { target } = self.spectator_mode
+                && self.living_chase_targets().contains(&target)
+            {
+                return self.host.inventory(target);
+            }
+            return None;
+        }
         self.host.inventory(self.player)
     }
     pub fn projectiles(&self) -> Vec<Projectile> {
@@ -181,24 +285,265 @@ impl BombSession {
     pub fn set_alive(&mut self, alive: bool) {
         self.host.set_alive(self.player, alive);
     }
-
-    pub fn is_walking(&self) -> bool {
-        !self.host.noclip(self.player)
+    pub fn set_tick_logging(&mut self, enabled: bool) {
+        self.tick_log = enabled.then(Vec::new);
+    }
+    pub fn take_tick_log(&mut self) -> Vec<TickLogEntry> {
+        self.tick_log
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
-    pub fn edit_walk(&mut self, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
-        if !self.is_walking() {
+    pub fn living_chase_targets(&self) -> Vec<usize> {
+        (0..self.host.player_count())
+            .filter(|&id| id != self.player)
+            .filter(|&id| {
+                let player = self.host.player(id);
+                player.team.is_playing() && player.alive
+            })
+            .collect()
+    }
+
+    pub fn cycle_chase_target(&mut self) {
+        if !self.is_spectating() {
             return;
         }
-        let mut walk = self.walk.clone();
-        if edit(&mut walk) {
-            let replacement = walk.clone();
-            self.host.edit_walk(self.player, |host_walk| {
-                *host_walk = replacement;
+        let targets = self.living_chase_targets();
+        if targets.is_empty() {
+            self.spectator_mode = SpectatorMode::FreeFly;
+            return;
+        }
+        let next = match self.spectator_mode {
+            SpectatorMode::Chase { target } => {
+                let index = targets.iter().position(|&id| id == target).unwrap_or(0);
+                targets[(index + 1) % targets.len()]
+            }
+            SpectatorMode::FreeFly => targets[0],
+        };
+        self.spectator_mode = SpectatorMode::Chase { target: next };
+    }
+
+    pub fn toggle_spectator_mode(&mut self) {
+        if !self.is_spectating() {
+            return;
+        }
+        match self.spectator_mode {
+            SpectatorMode::Chase { target } => {
+                if let Some(walk) = self.host.walk(target) {
+                    let origin = walk.state.origin;
+                    let yaw = walk.view_angles.yaw;
+                    let pitch = walk.view_angles.pitch;
+                    self.host.edit_walk(self.player, |local| {
+                        local.state.origin = origin;
+                        local.state.velocity = Vec3::ZERO;
+                        local.adopt_view_angles(ViewAngles::new(pitch, yaw, 0.0));
+                        true
+                    });
+                    self.host
+                        .set_player_motion(self.player, origin, Vec3::ZERO, yaw, pitch);
+                }
+                self.spectator_mode = SpectatorMode::FreeFly;
+            }
+            SpectatorMode::FreeFly => {
+                if let Some(&target) = self.living_chase_targets().first() {
+                    self.spectator_mode = SpectatorMode::Chase { target };
+                }
+            }
+        }
+    }
+
+    fn advance_chase_target(&mut self) {
+        if !self.is_spectating() {
+            return;
+        }
+        if let SpectatorMode::Chase { target } = self.spectator_mode {
+            let targets = self.living_chase_targets();
+            if targets.contains(&target) {
+                return;
+            }
+            self.spectator_mode = targets
+                .first()
+                .copied()
+                .map(|target| SpectatorMode::Chase { target })
+                .unwrap_or(SpectatorMode::FreeFly);
+        }
+    }
+
+    pub fn team_choice(&self) -> TeamChoice {
+        match self.host.player(self.player).team {
+            Team::Alpha => TeamChoice::Alpha,
+            Team::Beta => TeamChoice::Beta,
+            Team::Spectator => TeamChoice::Spectator,
+        }
+    }
+
+    pub fn set_team(&mut self, choice: TeamChoice) -> Result<(), SessionError> {
+        let target = match choice {
+            TeamChoice::Alpha => Team::Alpha,
+            TeamChoice::Beta => Team::Beta,
+            TeamChoice::AnyTeam => {
+                let mut alpha = 0;
+                let mut beta = 0;
+                for id in 0..self.host.player_count() {
+                    if id == self.player {
+                        continue;
+                    }
+                    match self.host.player(id).team {
+                        Team::Alpha => alpha += 1,
+                        Team::Beta => beta += 1,
+                        Team::Spectator => {}
+                    }
+                }
+                if alpha <= beta {
+                    Team::Alpha
+                } else {
+                    Team::Beta
+                }
+            }
+            TeamChoice::Spectator => Team::Spectator,
+        };
+        self.host.change_team(self.player, target)?;
+        if target.is_spectator() {
+            self.spectator_mode = SpectatorMode::FreeFly;
+            self.host.set_noclip(self.player, true);
+            self.host.set_alive(self.player, false);
+        } else {
+            self.spectator_mode = SpectatorMode::FreeFly;
+            self.host.set_noclip(self.player, false);
+            if let Some(enemy) = self.enemy_slot {
+                self.host.change_team(enemy, target.other())?;
+                if self.gametype == GametypeKind::Bomb
+                    && matches!(self.hud.match_state.as_str(), "warmup" | "countdown")
+                {
+                    let _ = self.host.command(enemy, "ready", "");
+                }
+            }
+        }
+        self.refresh_hud();
+        Ok(())
+    }
+
+    pub fn set_primary(&mut self, pair: [&'static str; 2]) -> Result<(), SessionError> {
+        if self.gametype == GametypeKind::Bomb
+            && let Some(args) = Loadout::primary_args(pair)
+            && self.host.command(self.player, "primary", &args)?
+        {
+            self.loadout.primary = pair;
+        }
+        self.refresh_hud();
+        Ok(())
+    }
+
+    pub fn set_secondary(&mut self, weapon: &'static str) -> Result<(), SessionError> {
+        if self.gametype == GametypeKind::Bomb
+            && Loadout::is_valid_secondary(weapon)
+            && self.host.command(self.player, "secondary", weapon)?
+        {
+            self.loadout.secondary = weapon;
+        }
+        self.refresh_hud();
+        Ok(())
+    }
+
+    pub fn set_carrier_pref(&mut self, enabled: bool) -> Result<(), SessionError> {
+        if self.gametype == GametypeKind::Bomb {
+            self.host
+                .command(self.player, "carrier", if enabled { "on" } else { "off" })?;
+            self.loadout.carrier_pref = enabled;
+            self.refresh_hud();
+        }
+        Ok(())
+    }
+
+    pub fn toggle_ready(&mut self) -> Result<(), SessionError> {
+        if self.gametype == GametypeKind::Bomb
+            && !self.is_spectating()
+            && matches!(self.hud.match_state.as_str(), "warmup" | "countdown")
+        {
+            self.host.command(self.player, "toggleready", "")?;
+            self.refresh_hud();
+        }
+        Ok(())
+    }
+
+    pub fn command(&mut self, name: &str, args: &str) -> bool {
+        match self.host.command(self.player, name, args) {
+            Ok(true) => {
+                self.refresh_hud();
                 true
-            });
+            }
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                false
+            }
+        }
+    }
+
+    pub fn apply_movement_lock(&mut self) {
+        let locked = !self.is_spectating()
+            && (self.host.movement_locked() || !self.host.player(self.player).alive);
+        self.host.edit_walk(self.player, |walk| {
+            let stats = &mut walk.state.stats;
+            match (locked, self.unlocked_stats) {
+                (true, None) => {
+                    self.unlocked_stats = Some(*stats);
+                    stats.max_speed = LOCKED_SPEED;
+                    stats.dash_speed = 0;
+                    stats.features &= !(PMFEAT_JUMP | PMFEAT_DASH | PMFEAT_WALLJUMP);
+                    true
+                }
+                (false, Some(saved)) => {
+                    *stats = saved;
+                    self.unlocked_stats = None;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if let Some(walk) = self.host.walk(self.player) {
             self.walk = walk;
         }
+    }
+
+    pub fn can_shoot(&self) -> bool {
+        if self.is_spectating() {
+            return false;
+        }
+        match self.gametype {
+            GametypeKind::Freeplay => {
+                self.freeplay_can_shoot && self.host.player(self.player).alive
+            }
+            GametypeKind::Bomb => self.hud.can_shoot && self.host.player(self.player).alive,
+        }
+    }
+
+    pub fn team_alive_counts(&self) -> (i32, i32) {
+        let mut counts = (0, 0);
+        for id in 0..self.host.player_count() {
+            let player = self.host.player(id);
+            if player.alive {
+                match player.team {
+                    Team::Alpha => counts.0 += 1,
+                    Team::Beta => counts.1 += 1,
+                    Team::Spectator => {}
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn team_counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for id in 0..self.host.player_count() {
+            match self.host.player(id).team {
+                Team::Alpha => counts.0 += 1,
+                Team::Beta => counts.1 += 1,
+                Team::Spectator => {}
+            }
+        }
+        counts
     }
 
     fn advance_core(
@@ -207,13 +552,22 @@ impl BombSession {
         command: WalkCommand,
         take_weapon_input: &mut dyn FnMut() -> PlayerInput,
     ) -> Result<(BombFrameEvents, bool, bool), SessionError> {
+        self.refresh_hud();
+        let actual_alive = self.host.player(self.player).alive && !self.is_spectating();
+        self.host.set_alive(self.player, actual_alive);
+        self.apply_movement_lock();
+
         let ticks = self.accumulator.advance_ticks(elapsed)?;
         self.host.push_input(self.player, command);
-        let weapon_input = if ticks > 0 {
+        let mut weapon_input = if ticks > 0 {
             take_weapon_input()
         } else {
             PlayerInput::default()
         };
+        if !self.can_shoot() {
+            weapon_input.fire = false;
+        }
+
         let mut frame = BombFrameEvents {
             ticks,
             ..BombFrameEvents::default()
@@ -235,22 +589,20 @@ impl BombSession {
 
             for event in self.host.take_sim_events() {
                 match event {
-                    qf_sim::sim::SimEvent::Pmove { slot, event }
-                        if slot as usize == self.player =>
-                    {
+                    SimEvent::Pmove { slot, event } if slot as usize == self.player => {
                         frame.movement.push(event)
                     }
-                    qf_sim::sim::SimEvent::Trigger(trigger) => {
+                    SimEvent::Trigger(trigger) => {
                         teleported |= matches!(trigger, TriggerEvent::Teleport { .. });
                         frame.triggers.push(trigger);
                     }
-                    qf_sim::sim::SimEvent::Weapon(event) => {
+                    SimEvent::Weapon(event) => {
                         if let WeaponEvent::Fired { player, weapon, .. } = &event {
                             self.last_fired_weapon.insert(*player, *weapon);
                         }
                         frame.weapons.push(event);
                     }
-                    qf_sim::sim::SimEvent::Pickup { event, origin } => {
+                    SimEvent::Pickup { event, origin } => {
                         frame.pickup_events.push(event);
                         let (pickup, visible) = match event {
                             qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => {
@@ -269,8 +621,8 @@ impl BombSession {
                                 self.player,
                             ));
                     }
-                    qf_sim::sim::SimEvent::Sound(sound) => frame.sounds.push(sound),
-                    qf_sim::sim::SimEvent::Pmove { .. } => {}
+                    SimEvent::Sound(sound) => frame.sounds.push(sound),
+                    SimEvent::Pmove { .. } => {}
                 }
             }
 
@@ -279,13 +631,15 @@ impl BombSession {
                     "spawn" if event.int("player") == Some(self.player as i64) => {
                         if let Some(origin) = event.vec3("origin") {
                             let yaw = event.float("yaw").unwrap_or(0.0) as f32;
-                            self.edit_walk(|walk| {
+                            self.host.edit_walk(self.player, |walk| {
                                 walk.state.origin = origin;
                                 walk.state.velocity = Vec3::ZERO;
                                 walk.adopt_view_angles(ViewAngles::new(0.0, yaw, 0.0));
-                                respawned = true;
                                 true
                             });
+                            self.host
+                                .set_player_motion(self.player, origin, Vec3::ZERO, yaw, 0.0);
+                            respawned = true;
                         }
                     }
                     "explosion" => {
@@ -302,7 +656,7 @@ impl BombSession {
                                 .and_then(|id| usize::try_from(id).ok());
                             let weapon = attacker
                                 .and_then(|id| self.last_fired_weapon.get(&id).copied())
-                                .unwrap_or(qf_sim::combat::WeaponId::Gunblade);
+                                .unwrap_or(WeaponId::Gunblade);
                             self.hud_kills.push((attacker, victim, weapon));
                         }
                     }
@@ -324,23 +678,33 @@ impl BombSession {
             }
 
             if let Some(walk) = self.host.walk(self.player) {
-                self.walk = walk.clone();
+                self.walk = walk;
+            }
+            let record_tick = !self.is_spectating() && self.is_walking();
+            let outcome = if record_tick {
+                self.host.last_outcome(self.player)
+            } else {
+                None
+            };
+            if let (Some(log), Some(outcome)) = (&mut self.tick_log, outcome) {
+                log.push(TickLogEntry {
+                    outcome,
+                    state: self.walk.state,
+                    trigger_events: frame.triggers.len(),
+                });
             }
         }
+
         if teleported {
             let view_angles = self.walk.view_angles;
-            self.edit_walk(|walk| {
+            self.host.edit_walk(self.player, |walk| {
                 walk.adopt_view_angles(view_angles);
                 true
             });
         }
+        self.advance_chase_target();
         self.accumulator.commit_remainder();
-        if ticks > 0 {
-            self.hud = self.host.with_hud(self.player, BombHud::from_values)?;
-        }
-        if self.spectating && self.hud.alive {
-            self.command("suicide", "");
-        }
+        self.refresh_hud();
         Ok((frame, respawned, teleported))
     }
 
@@ -357,116 +721,20 @@ impl BombSession {
             Err(SessionError::Step(error)) => Err(GameError::Script(error.to_string())),
         }
     }
-
-    pub fn apply_movement_lock(&mut self) {
-        let locked = self.host.movement_locked() || !self.hud.alive;
-        let unlocked_stats = &mut self.unlocked_stats;
-        self.host.edit_walk(self.player, |walk| {
-            let stats = &mut walk.state.stats;
-            match (locked, *unlocked_stats) {
-                (true, None) => {
-                    *unlocked_stats = Some(*stats);
-                    stats.max_speed = LOCKED_SPEED;
-                    stats.dash_speed = 0;
-                    stats.features &= !(PMFEAT_JUMP | PMFEAT_DASH | PMFEAT_WALLJUMP);
-                    true
-                }
-                (false, Some(saved)) => {
-                    *stats = saved;
-                    *unlocked_stats = None;
-                    true
-                }
-                _ => false,
-            }
-        });
-        if let Some(walk) = self.host.walk(self.player) {
-            self.walk = walk.clone();
-        }
-    }
-
-    pub fn can_shoot(&self) -> bool {
-        self.hud.alive && !self.spectating
-    }
-
-    pub fn command(&mut self, name: &str, args: &str) -> bool {
-        match self.host.command(self.player, name, args) {
-            Ok(true) => {
-                if let Ok(hud) = self.host.with_hud(self.player, BombHud::from_values) {
-                    self.hud = hud;
-                }
-                true
-            }
-            Ok(false) => {
-                println!("{name}: not allowed right now");
-                false
-            }
-            Err(error) => {
-                eprintln!("{name}: {error}");
-                false
-            }
-        }
-    }
-
-    pub fn set_primary(&mut self, pair: [&'static str; 2]) {
-        if let Some(args) = Loadout::primary_args(pair)
-            && self.command("primary", &args)
-        {
-            self.loadout.primary = pair;
-        }
-    }
-
-    pub fn set_secondary(&mut self, weapon: &'static str) {
-        if Loadout::is_valid_secondary(weapon) && self.command("secondary", weapon) {
-            self.loadout.secondary = weapon;
-        }
-    }
-
-    pub fn team_choice(&self) -> TeamChoice {
-        if self.spectating {
-            return TeamChoice::Spectator;
-        }
-        match self.host.player(self.player).team {
-            Team::Alpha => TeamChoice::Alpha,
-            Team::Beta => TeamChoice::Beta,
-        }
-    }
-
-    pub fn set_team(&mut self, choice: TeamChoice) {
-        if choice == self.team_choice() {
-            return;
-        }
-        let team = match choice {
-            TeamChoice::Alpha => Team::Alpha,
-            TeamChoice::Beta => Team::Beta,
-            TeamChoice::Spectator => {
-                self.spectating = true;
-                self.set_noclip(true);
-                return;
-            }
-        };
-        self.spectating = false;
-        self.set_noclip(false);
-        if let Err(error) = self.host.change_team(self.player, team) {
-            eprintln!("team change: {error}");
-        }
-        if let Ok(hud) = self.host.with_hud(self.player, BombHud::from_values) {
-            self.hud = hud;
-        }
-    }
 }
 
-impl ClientSession for BombSession {
+impl ClientSession for LocalGameSession {
     fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
-        BombSession::set_asset_manager(self, assets);
+        LocalGameSession::set_asset_manager(self, assets);
     }
     fn asset_manager(&self) -> Option<Arc<AssetManager>> {
-        BombSession::asset_manager(self)
+        LocalGameSession::asset_manager(self)
     }
     fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
-        BombSession::static_asset_references(self)
+        LocalGameSession::static_asset_references(self)
     }
     fn entity_asset_requirements(&self) -> Vec<EntityAssetRequirements> {
-        BombSession::entity_asset_requirements(self)
+        LocalGameSession::entity_asset_requirements(self)
     }
     fn audio_init_data(&self) -> Option<AudioInitData> {
         Some(AudioInitData {
@@ -479,7 +747,7 @@ impl ClientSession for BombSession {
         })
     }
     fn movers(&self) -> Vec<MoverPose> {
-        BombSession::movers(self)
+        LocalGameSession::movers(self)
     }
     fn step(
         &mut self,
@@ -488,8 +756,6 @@ impl ClientSession for BombSession {
         walk: WalkCommand,
         take_weapon_input: &mut dyn FnMut() -> PlayerInput,
     ) -> Result<SessionStepOutput, SessionError> {
-        self.set_alive(self.can_shoot());
-        self.apply_movement_lock();
         let (frame, respawned, teleported) = self.advance_core(elapsed, walk, take_weapon_input)?;
         let events = SessionEvents {
             ticks: frame.ticks,
@@ -513,31 +779,95 @@ impl ClientSession for BombSession {
             .collect();
         let announcements = std::mem::take(&mut self.hud_announcements);
         let explosions = std::mem::take(&mut self.explosions);
+        let chasing = matches!(self.spectator_mode(), Some(SpectatorMode::Chase { .. }));
         Ok(SessionStepOutput {
             events,
-            view_rewritten: teleported || respawned,
+            view_rewritten: teleported || respawned || chasing,
             explosions,
             kills,
             announcements,
         })
     }
     fn snapshot(&mut self) -> SessionSnapshot {
+        self.refresh_hud();
+        self.advance_chase_target();
+        let spectating = self.is_spectating();
+        let mut chase_target = None;
+        let mut chase_target_name = None;
+        let mut chase_team = None;
         let (eye, sim_angles) = self.view();
+        let (health, armor, alive, inventory) = if spectating {
+            match self.spectator_mode {
+                SpectatorMode::Chase { target }
+                    if self.living_chase_targets().contains(&target) =>
+                {
+                    let player = self.host.player(target);
+                    chase_target = Some(target);
+                    chase_target_name = Some(format!("PLAYER {}", target + 1));
+                    chase_team = Some(player.team);
+                    (
+                        player.health.round() as i32,
+                        player.armor.round() as i32,
+                        player.alive,
+                        self.host.inventory(target),
+                    )
+                }
+                _ => (0, 0, false, None),
+            }
+        } else {
+            let player = self.host.player(self.player);
+            (
+                player.health.round() as i32,
+                player.armor.round() as i32,
+                player.alive,
+                self.host.inventory(self.player),
+            )
+        };
+
         let mut players = Vec::new();
         for id in 0..self.host.player_count() {
             let player = self.host.player(id);
             players.push(SessionPlayer {
                 slot: id,
-                name: format!("PLAYER {}", id + 1),
+                name: if self.enemy_slot == Some(id) {
+                    "ENEMY".to_owned()
+                } else {
+                    format!("PLAYER {}", id + 1)
+                },
                 team: player.team,
                 origin: player.origin,
+                yaw: player.yaw,
+                pitch: player.pitch,
                 alive: player.alive,
                 is_local: id == self.player,
             });
         }
-        let health = self.hud.health as i32;
-        let armor = self.hud.armor as i32;
+
+        let spectator_mode = if spectating {
+            Some(self.spectator_mode)
+        } else {
+            None
+        };
+        let match_state = if self.gametype == GametypeKind::Bomb {
+            self.hud.match_state.clone()
+        } else {
+            "playing".to_owned()
+        };
+        let is_ready = self.gametype == GametypeKind::Bomb && self.hud.ready;
+        let can_ready = self.gametype == GametypeKind::Bomb
+            && !spectating
+            && matches!(match_state.as_str(), "warmup" | "countdown");
+
         SessionSnapshot {
+            gametype: self.gametype,
+            match_state,
+            is_ready,
+            can_ready,
+            spectator_mode,
+            chase_target,
+            chase_target_name,
+            chase_team,
+            team_counts: self.team_counts(),
             local_slot: self.player,
             local_team: self.host.player(self.player).team,
             eye,
@@ -546,11 +876,11 @@ impl ClientSession for BombSession {
             zoom_time: self.zoom_time(),
             health,
             armor,
-            alive: self.hud.alive,
+            alive,
             is_walking: self.is_walking(),
-            is_spectating: self.spectating,
+            is_spectating: spectating,
             can_shoot: self.can_shoot(),
-            inventory: self.inventory(),
+            inventory,
             projectiles: self.projectiles(),
             movers: self.movers(),
             dynamic_models: self.dynamic_models(),
@@ -559,95 +889,77 @@ impl ClientSession for BombSession {
             players,
             team_alive_counts: self.team_alive_counts(),
             team_choice: self.team_choice(),
-            bomb_hud: Some(self.hud.clone()),
-            loadout: Some(self.loadout.clone()),
+            bomb_hud: (self.gametype == GametypeKind::Bomb).then(|| self.hud.clone()),
+            loadout: (self.gametype == GametypeKind::Bomb).then(|| self.loadout.clone()),
         }
     }
     fn walk_state(&mut self) -> Option<PmoveState> {
-        self.walk().map(|walk| walk.state)
+        if self.is_walking() {
+            Some(self.walk.state)
+        } else {
+            None
+        }
     }
     fn is_walking(&mut self) -> bool {
-        BombSession::is_walking(self)
+        LocalGameSession::is_walking(self)
     }
     fn can_shoot(&self) -> bool {
-        BombSession::can_shoot(self)
+        LocalGameSession::can_shoot(self)
     }
     fn zoom_time(&mut self) -> i32 {
-        BombSession::zoom_time(self)
+        LocalGameSession::zoom_time(self)
     }
     fn view(&mut self) -> ([f32; 3], [f32; 3]) {
-        BombSession::view(self)
+        LocalGameSession::view(self)
     }
     fn set_team(&mut self, choice: TeamChoice) -> Result<(), SessionError> {
-        self.set_team(choice);
-        Ok(())
+        LocalGameSession::set_team(self, choice)
+    }
+    fn gametype(&self) -> GametypeKind {
+        LocalGameSession::gametype(self)
+    }
+    fn set_carrier_pref(&mut self, enabled: bool) -> Result<(), SessionError> {
+        LocalGameSession::set_carrier_pref(self, enabled)
+    }
+    fn toggle_ready(&mut self) -> Result<(), SessionError> {
+        LocalGameSession::toggle_ready(self)
+    }
+    fn cycle_chase_target(&mut self) {
+        LocalGameSession::cycle_chase_target(self)
+    }
+    fn toggle_spectator_mode(&mut self) {
+        LocalGameSession::toggle_spectator_mode(self)
+    }
+    fn spectator_mode(&self) -> Option<SpectatorMode> {
+        if self.is_spectating() {
+            Some(self.spectator_mode)
+        } else {
+            None
+        }
     }
     fn set_primary(&mut self, primary: [&'static str; 2]) -> Result<(), SessionError> {
-        self.set_primary(primary);
-        Ok(())
+        LocalGameSession::set_primary(self, primary)
     }
     fn set_secondary(&mut self, secondary: &'static str) -> Result<(), SessionError> {
-        self.set_secondary(secondary);
-        Ok(())
+        LocalGameSession::set_secondary(self, secondary)
     }
     fn game_command(&mut self, name: &str, args: &str) -> Result<(), SessionError> {
         self.command(name, args);
         Ok(())
     }
     fn loadout(&self) -> Option<Loadout> {
-        Some(self.loadout.clone())
+        (self.gametype == GametypeKind::Bomb).then(|| self.loadout.clone())
     }
     fn team_choice(&self) -> TeamChoice {
-        BombSession::team_choice(self)
+        LocalGameSession::team_choice(self)
     }
     fn is_spectating(&self) -> bool {
-        BombSession::is_spectating(self)
+        LocalGameSession::is_spectating(self)
     }
-    fn set_tick_logging(&mut self, _enabled: bool) {}
+    fn set_tick_logging(&mut self, enabled: bool) {
+        LocalGameSession::set_tick_logging(self, enabled)
+    }
     fn take_tick_log(&mut self) -> Vec<TickLogEntry> {
-        Vec::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use qf_sim::value::Value;
-    use std::collections::BTreeMap;
-
-    fn values(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-        pairs
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect()
-    }
-
-    #[test]
-    fn parses_script_values() {
-        let hud = BombHud::from_values(&values(&[
-            ("round_state", Value::Str("round".into())),
-            ("clock_ms", Value::Int(59001)),
-            ("health", Value::Float(99.6)),
-            ("alive", Value::Bool(true)),
-            ("progress", Value::Float(0.5)),
-        ]));
-        assert_eq!(hud.clock_text(), "1:00");
-        assert_eq!(hud.health, 100);
-        assert!(hud.alive);
-        assert_eq!(hud.progress, 0.5);
-    }
-
-    #[test]
-    fn bomb_status_text() {
-        let mut hud = BombHud::default();
-        assert_eq!(hud.bomb_text(), None);
-        hud.bomb = "carried".into();
-        hud.carrying = true;
-        assert_eq!(hud.bomb_text().unwrap(), "YOU HAVE THE BOMB - G TO DROP");
-        hud.plant_site = "B".into();
-        assert!(hud.bomb_text().unwrap().starts_with("IN SITE B"));
-        hud.bomb = "armed".into();
-        hud.site = "A".into();
-        assert_eq!(hud.bomb_text().unwrap(), "BOMB ARMED SITE A");
+        LocalGameSession::take_tick_log(self)
     }
 }

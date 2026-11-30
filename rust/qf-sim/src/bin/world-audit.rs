@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use clap::Parser;
 use qf_content::bsp::Bsp;
 use qf_content::image::load_image;
 use qf_content::shader::{MapSource, ShaderLib};
@@ -20,8 +21,20 @@ use qf_sim::sound::{
 const USAGE: &str = "usage: world-audit <game-dir> [--map <pack.pk3>]... [--verbose]\n\
     Without --map every map_*.pk3 in the game directory is audited.";
 
+#[derive(Debug, Parser)]
+#[command(name = "world-audit")]
+struct Cli {
+    #[arg(value_name = "GAME_DIR")]
+    game_dir: PathBuf,
+    #[arg(long = "map", value_name = "PACK")]
+    maps: Vec<PathBuf>,
+    #[arg(long)]
+    verbose: bool,
+}
+
 fn main() {
-    if let Err(e) = run() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
         eprintln!("error: {e}\n{USAGE}");
         std::process::exit(1);
     }
@@ -36,17 +49,10 @@ fn sound_exists(vfs: &Vfs, name: &str) -> bool {
     vfs.exists(&format!("{stem}.ogg")) || vfs.exists(&format!("{stem}.wav"))
 }
 
-fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().ok_or("missing game dir")?);
-    let (mut maps, mut verbose) = (Vec::<PathBuf>::new(), false);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--map" => maps.push(args.next().ok_or("--map requires a value")?.into()),
-            "--verbose" => verbose = true,
-            _ => return Err(format!("unknown argument {a}")),
-        }
-    }
+fn run(cli: Cli) -> Result<(), String> {
+    let dir = cli.game_dir;
+    let mut maps = cli.maps;
+    let verbose = cli.verbose;
     if maps.is_empty() {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|e| e.to_string())?

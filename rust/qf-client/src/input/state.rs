@@ -93,9 +93,15 @@ impl InputState {
         self.mouse_delta = [0.0; 2];
     }
 
-    pub fn on_focus_lost(&mut self) {
+    pub fn clear_gameplay_inputs(&mut self) {
         self.pressed_keys.clear();
         self.right_mouse_down = false;
+        self.weapon_input.clear();
+        self.mouse_delta = [0.0; 2];
+    }
+
+    pub fn on_focus_lost(&mut self) {
+        self.clear_gameplay_inputs();
         self.set_grab_state(false);
     }
 
@@ -129,7 +135,9 @@ impl InputState {
         let up = if is_walking {
             self.key_axis(KeyCode::Space, KeyCode::KeyC)
         } else {
-            self.key_axis(KeyCode::KeyR, KeyCode::KeyF)
+            (self.key_axis(KeyCode::Space, KeyCode::KeyC)
+                + self.key_axis(KeyCode::KeyR, KeyCode::KeyF))
+                .clamp(-1.0, 1.0)
         };
         let command = WalkCommand {
             forward: if in_game {
@@ -178,6 +186,26 @@ mod tests {
             assert_eq!(command.view_angles.to_array()[1], state.view_angles[1]);
         }
         assert!((state.view_angles[1] - (10.0 - 99.0 * 0.033)).abs() < 0.001);
+    }
+
+    #[test]
+    fn free_fly_vertical_axes_support_space_c_and_r_f() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.pressed_keys.insert(KeyCode::Space);
+        let command = state.step_frame_input(Duration::ZERO, 0, false, true);
+        assert_eq!(command.up, 1.0);
+        state.pressed_keys.clear();
+        state.pressed_keys.insert(KeyCode::KeyC);
+        let command = state.step_frame_input(Duration::ZERO, 0, false, true);
+        assert_eq!(command.up, -1.0);
+        state.pressed_keys.clear();
+        state.pressed_keys.insert(KeyCode::KeyR);
+        let command = state.step_frame_input(Duration::ZERO, 0, false, true);
+        assert_eq!(command.up, 1.0);
+        state.pressed_keys.clear();
+        state.pressed_keys.insert(KeyCode::KeyF);
+        let command = state.step_frame_input(Duration::ZERO, 0, false, true);
+        assert_eq!(command.up, -1.0);
     }
 
     #[test]

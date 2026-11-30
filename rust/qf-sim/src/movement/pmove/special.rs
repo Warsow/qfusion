@@ -172,7 +172,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
             if dash_dir.length() < 0.01 {
                 dash_dir = self.flat_forward;
             }
-            dash_dir.normalize();
+            dash_dir.normalize_fast();
 
             let actual_velocity = self.velocity.normalize2d();
             dash_dir = if actual_velocity <= self.dash_player_speed {
@@ -226,7 +226,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
             && !self.rules.skip_collision
         {
             let point = Vec3::new(self.origin[0], self.origin[1], self.origin[2] - STEP_SIZE);
-            let h_speed = Vec3::new(self.velocity[0], self.velocity[1], 0.0).length();
+            let h_speed = self.velocity.length_xy_fast();
             let trace = self.trace(self.origin, self.ps.mins, self.ps.maxs, point);
 
             // Not within a step of the ground, unless jumping or moving fast upwards.
@@ -295,7 +295,7 @@ impl<'a, W: PmoveWorld + ?Sized> Mover<'a, W> {
         if !self.feature(PMFEAT_CROUCHSLIDING) {
             return;
         }
-        let h_speed = self.velocity.length_xy();
+        let h_speed = self.velocity.length_xy_fast();
         if self.up_push < 0.0 && h_speed > self.max_walk_speed {
             if self.ps.stats.crouch_slide_time > 0 || self.ground_entity != -1 {
                 return;

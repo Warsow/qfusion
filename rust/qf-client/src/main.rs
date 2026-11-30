@@ -2,7 +2,7 @@ use qf_client::app::App;
 use qf_client::cli::{self, CliAction};
 use qf_client::content::LoadedMap;
 use qf_client::screenshot::run_screenshot;
-use qf_client::session::{ActiveSession, BombSession, FreeplaySession};
+use qf_client::session::{ActiveSession, LocalGameSession};
 use qf_client::telemetry::{Telemetry, TraceOptions};
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -23,7 +23,7 @@ fn main() {
     };
     let options = match cli::parse_args() {
         Ok(CliAction::Help) => {
-            println!("{}", cli::USAGE);
+            print!("{}", cli::help_text());
             return;
         }
         Ok(CliAction::Run(options)) => options,
@@ -49,18 +49,18 @@ fn main() {
         }
         return;
     }
-    let session = if options.freeplay {
-        ActiveSession::Freeplay(Box::new(FreeplaySession::new(
-            map.initial_spawn(),
-            map.spawn_freeplay_entities(),
-        )))
-    } else {
-        match BombSession::new(map.bsp_arc(), options.team, 1) {
-            Ok(session) => ActiveSession::Bomb(Box::new(session)),
-            Err(error) => {
-                eprintln!("error: {error}");
-                std::process::exit(1);
-            }
+    let session = match LocalGameSession::new(
+        options.gametype,
+        map.bsp_arc(),
+        map.initial_spawn(),
+        options.team,
+        1,
+        options.enemy,
+    ) {
+        Ok(session) => ActiveSession::Local(Box::new(session)),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
         }
     };
     let event_loop = match EventLoop::new() {

@@ -11,6 +11,7 @@ use qf_game::{BOMB_SCRIPT, GameHost};
 use qf_math::Vec3;
 use qf_sim::combat::Team;
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
+use qf_sim::value::Value;
 
 /// Infinite floor at z = 0.
 struct Floor;
@@ -86,6 +87,119 @@ fn harness(entities: &[Entity]) -> Harness {
     Harness::new(host, 2)
 }
 
+fn hud_bool(host: &mut GameHost, id: usize, key: &str) -> bool {
+    match host.hud(id).unwrap().get(key) {
+        Some(Value::Bool(value)) => *value,
+        other => panic!("HUD {key} is {other:?}"),
+    }
+}
+
+#[test]
+fn host_starts_unlocked_in_warmup() {
+    let mut host = host(&map());
+    let alpha = host.add_player(Team::Alpha).unwrap();
+    assert!(
+        !host.movement_locked(),
+        "warmup movement must remain unlocked"
+    );
+    assert_eq!(
+        host.hud(alpha).unwrap().get("match_state"),
+        Some(&Value::Str("warmup".into()))
+    );
+}
+
+#[test]
+fn spectator_join_is_ghosted_and_warmup_alpha_spawns_with_practice_and_suicide() {
+    let mut host = host(&map());
+    let spectator = host.add_player(Team::Spectator).unwrap();
+    assert!(!host.player(spectator).alive);
+    assert!(host.noclip(spectator));
+    assert!(hud_bool(&mut host, spectator, "spectating"));
+    assert!(!hud_bool(&mut host, spectator, "can_shoot"));
+
+    let alpha = host.add_player(Team::Alpha).unwrap();
+    assert!(host.player(alpha).alive);
+    assert!(!host.noclip(alpha));
+    assert!(hud_bool(&mut host, alpha, "can_shoot"));
+
+    assert!(host.command(alpha, "primary", "lg eb").unwrap());
+    let names: Vec<_> = host
+        .player(alpha)
+        .inventory
+        .owned()
+        .map(|(weapon, _)| weapon.def().name)
+        .collect();
+    assert!(names.contains(&"lasergun"));
+
+    assert!(host.command(alpha, "suicide", "").unwrap());
+    assert!(host.player(alpha).alive);
+    assert_eq!(host.player(alpha).health, 100.0);
+}
+
+#[test]
+fn ready_moves_to_countdown_pre_and_round_and_notready_aborts() {
+    let mut host = host(&map());
+    let alpha = host.add_player(Team::Alpha).unwrap();
+    assert!(hud_bool(&mut host, alpha, "can_shoot"));
+
+    assert!(host.command(alpha, "ready", "").unwrap());
+    assert_eq!(
+        host.hud(alpha).unwrap().get("match_state"),
+        Some(&Value::Str("countdown".into()))
+    );
+    assert!(!hud_bool(&mut host, alpha, "can_shoot"));
+
+    assert!(host.command(alpha, "notready", "").unwrap());
+    assert_eq!(
+        host.hud(alpha).unwrap().get("match_state"),
+        Some(&Value::Str("warmup".into()))
+    );
+    assert!(!host.movement_locked());
+
+    assert!(host.command(alpha, "ready", "").unwrap());
+    let mut h = Harness::new(host, 1);
+    h.run_until(20_000, |h| h.hud_text(alpha, "match_state") == "playing");
+    assert_eq!(h.hud_text(alpha, "match_state"), "playing");
+    assert_eq!(h.round_state(), "pre");
+    assert!(!hud_bool(&mut h.host, alpha, "can_shoot"));
+
+    h.run_until(20_000, |h| h.round_state() == "round");
+    assert!(hud_bool(&mut h.host, alpha, "can_shoot"));
+}
+
+#[test]
+fn switching_to_spectator_drops_a_live_round_bomb() {
+    let mut h = harness(&map());
+    h.start_round();
+    assert!(h.host.hud(0).unwrap().get("carrying") == Some(&Value::Bool(true)));
+
+    h.host.change_team(0, Team::Spectator).unwrap();
+    assert_eq!(h.bomb_state(), "dropped");
+    assert!(h.host.noclip(0));
+    assert!(!h.host.player(0).alive);
+    assert!(hud_bool(&mut h.host, 0, "spectating"));
+}
+
+#[test]
+fn carrier_preference_updates_hud_and_bomb_selection() {
+    let mut host = host(&map());
+    let alpha_off = host.add_player(Team::Alpha).unwrap();
+    let alpha_on = host.add_player(Team::Alpha).unwrap();
+    let _beta = host.add_player(Team::Beta).unwrap();
+
+    assert!(host.command(alpha_off, "carrier", "off").unwrap());
+    assert!(!hud_bool(&mut host, alpha_off, "carrier_pref"));
+    assert!(host.command(alpha_off, "carrier", "on").unwrap());
+    assert!(hud_bool(&mut host, alpha_off, "carrier_pref"));
+
+    assert!(host.command(alpha_off, "carrier", "0").unwrap());
+    assert!(!hud_bool(&mut host, alpha_off, "carrier_pref"));
+
+    host.start_match().unwrap();
+    let mut h = Harness::new(host, 3);
+    h.start_round();
+    assert!(h.host.hud(alpha_on).unwrap().get("carrying") == Some(&Value::Bool(true)));
+}
 #[test]
 fn plants_by_proximity_and_the_bomb_wins_the_round() {
     let mut h = harness(&map());
@@ -207,6 +321,7 @@ fn team_damage_in_spawn_protection_is_reflected() {
 #[test]
 fn loadout_commands_validate_choices() {
     let mut h = harness(&map());
+    h.run_until(20_000, |h| h.hud_text(0, "match_state") == "playing");
     assert!(h.host.command(0, "primary", "lg eb").unwrap());
     assert!(!h.host.command(0, "primary", "lg lg").unwrap());
     assert!(!h.host.command(0, "primary", "lg pg").unwrap());
@@ -316,9 +431,14 @@ mod replay {
 #[test]
 fn golden_checkpoint_hashes_are_platform_independent() {
     let log = replay::record();
+    let identical = replay::record();
+    assert_eq!(
+        log.checkpoints, identical.checkpoints,
+        "identical runs must have identical checkpoints"
+    );
     let sample: Vec<u64> = [0, 59, 119].iter().map(|&i| log.checkpoints[i].1).collect();
     assert_eq!(sample, GOLDEN);
 }
 
 // ECS-unified clock/RNG and canonical state hash.
-const GOLDEN: [u64; 3] = [0xce5232be3ecc78a0, 0xf207db077a83b734, 0x141ebca38022bc42];
+const GOLDEN: [u64; 3] = [0xcf7353e0a0a4b2ca, 0xaf89d5c613daeed3, 0x509b56e3160383e2];

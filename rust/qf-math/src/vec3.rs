@@ -3,7 +3,7 @@ use std::ops::{
     Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign,
 };
 
-use crate::Vec2;
+use crate::{Vec2, f32_rsqrt, f32_sqrt};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -101,6 +101,11 @@ impl Vec3 {
     }
 
     #[inline]
+    pub fn length_fast(self) -> f32 {
+        f32_sqrt(self.dot(self))
+    }
+
+    #[inline]
     pub fn length_squared(self) -> f32 {
         self.dot(self)
     }
@@ -108,6 +113,11 @@ impl Vec3 {
     #[inline]
     pub fn length_xy(self) -> f32 {
         self.dot2(self).sqrt()
+    }
+
+    #[inline]
+    pub fn length_xy_fast(self) -> f32 {
+        f32_sqrt(self.dot2(self))
     }
 
     #[inline]
@@ -159,6 +169,14 @@ impl Vec3 {
             self.z *= inverse;
         }
         len
+    }
+
+    #[inline]
+    pub fn normalize_fast(&mut self) {
+        let inverse_length = f32_rsqrt(self.dot(*self));
+        self.x *= inverse_length;
+        self.y *= inverse_length;
+        self.z *= inverse_length;
     }
 
     #[inline]

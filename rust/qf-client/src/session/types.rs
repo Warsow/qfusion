@@ -22,6 +22,18 @@ use crate::content::LoadedMap;
 
 pub use crate::session::loadout::Loadout;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GametypeKind {
+    Bomb,
+    Freeplay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpectatorMode {
+    FreeFly,
+    Chase { target: usize },
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BombHud {
     pub match_state: String,
@@ -41,6 +53,10 @@ pub struct BombHud {
     pub plant_site: String,
     pub progress: f32,
     pub winner: i64,
+    pub can_shoot: bool,
+    pub ready: bool,
+    pub carrier_pref: bool,
+    pub spectating: bool,
 }
 
 impl BombHud {
@@ -82,6 +98,10 @@ impl BombHud {
                 Some(Value::Int(value)) => *value,
                 _ => -1,
             },
+            can_shoot: flag("can_shoot"),
+            ready: flag("ready"),
+            carrier_pref: flag("carrier_pref"),
+            spectating: flag("spectating"),
         }
     }
 
@@ -92,9 +112,10 @@ impl BombHud {
 
     pub fn state_text(&self) -> String {
         match (self.match_state.as_str(), self.round_state.as_str()) {
+            ("warmup", _) => "WARMUP".into(),
             ("countdown", _) => "MATCH STARTING".into(),
             ("postmatch", _) => "MATCH OVER".into(),
-            (_, "pre") => format!("ROUND {} - GET READY", self.round + 1),
+            (_, "pre") => format!("ROUND {} - GET READY", self.round),
             (_, "round") => format!("ROUND {}", self.round),
             (_, "finished" | "post") => "ROUND OVER".into(),
             _ => String::new(),
@@ -237,12 +258,23 @@ pub struct SessionPlayer {
     pub name: String,
     pub team: Team,
     pub origin: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
     pub alive: bool,
     pub is_local: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct SessionSnapshot {
+    pub gametype: GametypeKind,
+    pub match_state: String,
+    pub is_ready: bool,
+    pub can_ready: bool,
+    pub spectator_mode: Option<SpectatorMode>,
+    pub chase_target: Option<usize>,
+    pub chase_target_name: Option<String>,
+    pub chase_team: Option<Team>,
+    pub team_counts: (usize, usize),
     pub local_slot: usize,
     pub local_team: Team,
     pub eye: [f32; 3],
@@ -321,6 +353,12 @@ pub trait ClientSession {
     fn zoom_time(&mut self) -> i32;
     fn view(&mut self) -> ([f32; 3], [f32; 3]);
     fn set_team(&mut self, choice: TeamChoice) -> Result<(), SessionError>;
+    fn gametype(&self) -> GametypeKind;
+    fn set_carrier_pref(&mut self, enabled: bool) -> Result<(), SessionError>;
+    fn toggle_ready(&mut self) -> Result<(), SessionError>;
+    fn cycle_chase_target(&mut self);
+    fn toggle_spectator_mode(&mut self);
+    fn spectator_mode(&self) -> Option<SpectatorMode>;
     fn set_primary(&mut self, primary: [&'static str; 2]) -> Result<(), SessionError>;
     fn set_secondary(&mut self, secondary: &'static str) -> Result<(), SessionError>;
     fn game_command(&mut self, name: &str, args: &str) -> Result<(), SessionError>;
@@ -349,6 +387,29 @@ mod tests {
         assert_eq!(hud.state_text(), "ROUND 0");
     }
 
+    #[test]
+    fn bomb_hud_parses_lobby_and_phase_fields() {
+        let values = BTreeMap::from([
+            ("match_state".into(), Value::Str("warmup".into())),
+            ("round_state".into(), Value::Str("pre".into())),
+            ("round".into(), Value::Int(1)),
+            ("can_shoot".into(), Value::Bool(false)),
+            ("ready".into(), Value::Bool(true)),
+            ("carrier_pref".into(), Value::Bool(false)),
+            ("spectating".into(), Value::Bool(true)),
+        ]);
+        let hud = BombHud::from_values(&values);
+        assert_eq!(hud.state_text(), "WARMUP");
+        assert_eq!(hud.round, 1);
+        assert!(!hud.can_shoot);
+        assert!(hud.ready);
+        assert!(!hud.carrier_pref);
+        assert!(hud.spectating);
+
+        let mut hud = hud;
+        hud.match_state = "playing".into();
+        assert_eq!(hud.state_text(), "ROUND 1 - GET READY");
+    }
     #[test]
     fn fixed_ticks_wait_until_commit() {
         let mut accumulator = FixedTickAccumulator::default();

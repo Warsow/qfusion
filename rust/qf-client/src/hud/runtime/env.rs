@@ -584,12 +584,12 @@ impl HudEnv {
         self.team = match state.team {
             Some(Team::Alpha) => TEAM_ALPHA,
             Some(Team::Beta) => TEAM_BETA,
-            None => TEAM_SPECTATOR,
+            Some(Team::Spectator) | None => TEAM_SPECTATOR,
         };
         self.team_enemy = match state.team {
             Some(Team::Alpha) => TEAM_BETA,
             Some(Team::Beta) => TEAM_ALPHA,
-            None => TEAM_SPECTATOR,
+            Some(Team::Spectator) | None => TEAM_SPECTATOR,
         };
         self.real_team = self.team;
         self.team_alpha_score = state.score_alpha;

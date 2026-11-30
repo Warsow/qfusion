@@ -1,8 +1,8 @@
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use qfusion_networking_poc::protocol::{
     decode, encode, sequence_is_newer, Message, Packet, ProtocolError, MAX_DATAGRAM,
 };
 use qfusion_networking_poc::simulation::{step, AuthoritativeState, InputFrame};
-use std::env;
 use std::error::Error;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -10,9 +10,60 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:27960";
 const CONTROL_RETRY: Duration = Duration::from_millis(250);
 const MAX_CATCH_UP_TICKS: usize = 8;
+
+#[derive(Debug, Parser)]
+#[command(name = "net-poc")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Server(ServerArgs),
+    #[command(name = "mock-client")]
+    MockClient(ClientArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+struct ServerArgs {
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:27960")]
+    bind: SocketAddr,
+    #[arg(long = "sim-hz", value_name = "HZ", value_parser = parse_rate, default_value_t = 125)]
+    sim_hz: u32,
+    #[arg(
+        long = "snapshot-hz",
+        value_name = "HZ",
+        value_parser = parse_rate,
+        default_value_t = 125
+    )]
+    snapshot_hz: u32,
+    #[arg(long = "max-runtime-ms", value_name = "MS", value_parser = parse_positive_millis)]
+    max_runtime_ms: Option<u64>,
+    #[arg(long)]
+    exit_on_disconnect: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+struct ClientArgs {
+    #[arg(value_name = "SERVER")]
+    server: SocketAddr,
+    #[arg(
+        long = "duration-ms",
+        value_name = "MS",
+        value_parser = parse_positive_millis,
+        default_value_t = 1000
+    )]
+    duration_ms: u64,
+    #[arg(long = "input-hz", value_name = "HZ", value_parser = parse_rate, default_value_t = 125)]
+    input_hz: u32,
+    #[arg(long = "move-x", value_name = "AXIS", value_parser = parse_axis, default_value_t = 1000)]
+    move_x: i16,
+    #[arg(long = "move-y", value_name = "AXIS", value_parser = parse_axis, default_value_t = 0)]
+    move_y: i16,
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -22,14 +73,22 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("server") => run_server(parse_server_options(args.collect())?),
-        Some("mock-client") => run_client(parse_client_options(args.collect())?),
-        _ => Err(invalid_input(
-            "usage: net-poc server [options] | net-poc mock-client <server-address> [options]",
-        )
-        .into()),
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Server(args) => run_server(ServerOptions {
+            bind: args.bind,
+            sim_hz: args.sim_hz,
+            snapshot_hz: args.snapshot_hz,
+            max_runtime: args.max_runtime_ms.map(Duration::from_millis),
+            exit_on_disconnect: args.exit_on_disconnect,
+        }),
+        Command::MockClient(args) => run_client(ClientOptions {
+            server: args.server,
+            duration: Duration::from_millis(args.duration_ms),
+            input_hz: args.input_hz,
+            move_x: args.move_x,
+            move_y: args.move_y,
+        }),
     }
 }
 
@@ -41,41 +100,6 @@ struct ServerOptions {
     exit_on_disconnect: bool,
 }
 
-fn parse_server_options(args: Vec<String>) -> io::Result<ServerOptions> {
-    let mut options = ServerOptions {
-        bind: DEFAULT_SERVER_ADDR.parse().expect("valid default address"),
-        sim_hz: 125,
-        snapshot_hz: 125,
-        max_runtime: None,
-        exit_on_disconnect: false,
-    };
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--bind" => options.bind = parse_value(&args, &mut index, "--bind")?,
-            "--sim-hz" => {
-                options.sim_hz = parse_rate(&args, &mut index, "--sim-hz")?;
-            }
-            "--snapshot-hz" => {
-                options.snapshot_hz = parse_rate(&args, &mut index, "--snapshot-hz")?;
-            }
-            "--max-runtime-ms" => {
-                let millis: u64 = parse_value(&args, &mut index, "--max-runtime-ms")?;
-                if millis == 0 {
-                    return Err(invalid_input("--max-runtime-ms must be positive"));
-                }
-                options.max_runtime = Some(Duration::from_millis(millis));
-            }
-            "--exit-on-disconnect" => {
-                options.exit_on_disconnect = true;
-                index += 1;
-            }
-            unknown => return Err(invalid_input(format!("unknown server option {unknown}"))),
-        }
-    }
-    Ok(options)
-}
-
 struct ClientOptions {
     server: SocketAddr,
     duration: Duration,
@@ -84,72 +108,34 @@ struct ClientOptions {
     move_y: i16,
 }
 
-fn parse_client_options(args: Vec<String>) -> io::Result<ClientOptions> {
-    let Some(address) = args.first() else {
-        return Err(invalid_input("mock-client requires a server address"));
-    };
-    let server = address
-        .parse()
-        .map_err(|_| invalid_input("invalid server address"))?;
-    let mut options = ClientOptions {
-        server,
-        duration: Duration::from_millis(1000),
-        input_hz: 125,
-        move_x: 1000,
-        move_y: 0,
-    };
-    let mut index = 1;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--duration-ms" => {
-                let millis: u64 = parse_value(&args, &mut index, "--duration-ms")?;
-                if millis == 0 {
-                    return Err(invalid_input("--duration-ms must be positive"));
-                }
-                options.duration = Duration::from_millis(millis);
-            }
-            "--input-hz" => options.input_hz = parse_rate(&args, &mut index, "--input-hz")?,
-            "--move-x" => {
-                options.move_x = parse_value(&args, &mut index, "--move-x")?;
-            }
-            "--move-y" => {
-                options.move_y = parse_value(&args, &mut index, "--move-y")?;
-            }
-            unknown => return Err(invalid_input(format!("unknown client option {unknown}"))),
-        }
-    }
-    if !(-1000..=1000).contains(&options.move_x) || !(-1000..=1000).contains(&options.move_y) {
-        return Err(invalid_input("movement axes must be in -1000..=1000"));
-    }
-    Ok(options)
-}
-
-fn parse_value<T: std::str::FromStr>(
-    args: &[String],
-    index: &mut usize,
-    option: &str,
-) -> io::Result<T> {
-    let value_index = *index + 1;
-    let value = args
-        .get(value_index)
-        .ok_or_else(|| invalid_input(format!("{option} requires a value")))?;
-    let parsed = value
-        .parse()
-        .map_err(|_| invalid_input(format!("invalid value for {option}")))?;
-    *index += 2;
-    Ok(parsed)
-}
-
-fn parse_rate(args: &[String], index: &mut usize, option: &str) -> io::Result<u32> {
-    let rate: u32 = parse_value(args, index, option)?;
+fn parse_rate(value: &str) -> Result<u32, String> {
+    let rate = value
+        .parse::<u32>()
+        .map_err(|_| "rate must be in 1..=1000".to_string())?;
     if !(1..=1000).contains(&rate) {
-        return Err(invalid_input(format!("{option} must be in 1..=1000")));
+        return Err("rate must be in 1..=1000".into());
     }
     Ok(rate)
 }
 
-fn invalid_input(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+fn parse_positive_millis(value: &str) -> Result<u64, String> {
+    let millis = value
+        .parse::<u64>()
+        .map_err(|_| "duration must be a positive number".to_string())?;
+    if millis == 0 {
+        return Err("duration must be positive".into());
+    }
+    Ok(millis)
+}
+
+fn parse_axis(value: &str) -> Result<i16, String> {
+    let axis = value
+        .parse::<i16>()
+        .map_err(|_| "movement axes must be in -1000..=1000".to_string())?;
+    if !(-1000..=1000).contains(&axis) {
+        return Err("movement axes must be in -1000..=1000".into());
+    }
+    Ok(axis)
 }
 
 #[derive(Debug)]

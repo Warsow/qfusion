@@ -6,7 +6,7 @@ pub mod menu;
 
 pub use hud_editor::{EditorKey, EditorOutcome, HudEditor};
 pub use loadout::loadout_menu;
-pub use menu::{Bounds, Menu, MenuItem, MenuKey, UiAction};
+pub use menu::{Bounds, LobbyMenuContext, Menu, MenuItem, MenuKey, UiAction};
 
 use crate::command::{InputContext, LoadoutMenuId, TeamChoice};
 use crate::hud::layout::HudLayout;
@@ -46,6 +46,12 @@ impl UiManager {
 
     pub fn open_pause(&mut self) {
         self.menu = Menu::pause();
+        self.menu.open();
+    }
+
+    pub fn open_in_game(&mut self, ctx: &LobbyMenuContext) {
+        self.hud_editor = None;
+        self.menu = Menu::in_game(ctx);
         self.menu.open();
     }
 

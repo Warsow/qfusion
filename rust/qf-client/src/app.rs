@@ -24,7 +24,7 @@ use crate::input::{
     route_mouse_wheel,
 };
 use crate::session::{ActiveSession, ClientSession, MovementRecorder, RecorderEvent};
-use crate::ui::{EditorKey, EditorOutcome, MenuKey, UiManager};
+use crate::ui::{EditorKey, EditorOutcome, LobbyMenuContext, MenuKey, UiManager};
 
 pub struct App {
     pub window: Option<Arc<Window>>,
@@ -135,6 +135,7 @@ impl App {
                 .is_ok();
         if !grab {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
+            self.input.clear_gameplay_inputs();
         }
         window.set_cursor_visible(!grabbed);
         self.input.set_grab_state(grabbed);
@@ -228,6 +229,25 @@ impl App {
         }
     }
 
+    fn lobby_menu_context(&mut self) -> LobbyMenuContext {
+        let snapshot = self.session.snapshot();
+        LobbyMenuContext {
+            gametype: snapshot.gametype,
+            match_state: snapshot.match_state,
+            team_choice: snapshot.team_choice,
+            is_spectating: snapshot.is_spectating,
+            can_ready: snapshot.can_ready,
+            is_ready: snapshot.is_ready,
+            has_loadout: snapshot.loadout.is_some(),
+        }
+    }
+
+    fn open_in_game_menu(&mut self) {
+        let ctx = self.lobby_menu_context();
+        self.ui.open_in_game(&ctx);
+        self.set_mouse_grab(false);
+    }
+
     fn refresh_hud_settings(&mut self, selected: usize) {
         self.ui
             .refresh_hud_settings(selected, &self.hud.layout, &self.hud.available_huds);
@@ -280,10 +300,11 @@ impl App {
                 }
                 ClientCommand::Quit => event_loop.exit(),
                 ClientCommand::OpenPauseMenu => {
-                    self.ui.open_pause();
-                    self.set_mouse_grab(false);
+                    self.open_in_game_menu();
                 }
-                ClientCommand::BackToPause => self.ui.open_pause(),
+                ClientCommand::BackToPause => {
+                    self.open_in_game_menu();
+                }
                 ClientCommand::OpenHudSettings => {
                     self.ui
                         .open_hud_settings(&self.hud.layout, &self.hud.available_huds);
@@ -294,10 +315,8 @@ impl App {
                     self.set_mouse_grab(false);
                 }
                 ClientCommand::OpenTeamMenu => {
-                    if matches!(&self.session, ActiveSession::Bomb(_)) {
-                        self.ui.open_team(self.session.team_choice());
-                        self.set_mouse_grab(false);
-                    }
+                    self.ui.open_team(self.session.team_choice());
+                    self.set_mouse_grab(false);
                 }
                 ClientCommand::OpenLoadoutMenu(id) => {
                     if let Some(loadout) = self.session.loadout() {
@@ -333,9 +352,36 @@ impl App {
                 ClientCommand::SetTeam(choice) => {
                     if let Err(error) = self.session.set_team(choice) {
                         tracing::error!(%error, "failed to change team");
+                    } else {
+                        let (_, view_angles) = self.session.view();
+                        self.input.view_angles = view_angles;
                     }
                     self.ui.close_menu();
                     self.set_mouse_grab(true);
+                }
+                ClientCommand::ToggleReady => {
+                    if let Err(error) = self.session.toggle_ready() {
+                        tracing::error!(%error, "failed to toggle ready");
+                    }
+                    self.ui.close_menu();
+                    self.set_mouse_grab(true);
+                }
+                ClientCommand::SetCarrierPref(enabled) => {
+                    if let Err(error) = self.session.set_carrier_pref(enabled) {
+                        tracing::error!(%error, "failed to set carrier preference");
+                    }
+                    if let Some(loadout) = self.session.loadout() {
+                        self.ui.open_loadout(&loadout, crate::command::LoadoutMenuId::Loadout);
+                        self.ui.menu.set_selected(2);
+                    }
+                }
+                ClientCommand::SpectateCycleTarget => {
+                    self.session.cycle_chase_target();
+                    self.input.view_angles = self.session.view().1;
+                }
+                ClientCommand::SpectateToggleMode => {
+                    self.session.toggle_spectator_mode();
+                    self.input.view_angles = self.session.view().1;
                 }
                 ClientCommand::SetPrimary(primary) => {
                     if let Err(error) = self.session.set_primary(primary) {
@@ -461,6 +507,22 @@ impl App {
                 self.map.sample_prop_light(enemy.origin),
             ));
         }
+        for player in &snapshot.players {
+            if !player.is_local
+                && player.alive
+                && snapshot.chase_target != Some(player.slot)
+            {
+                dynamic_props.push(DynamicProp::enemy(
+                    0x4000_0000 | player.slot as u32,
+                    qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
+                    Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN.to_owned()),
+                    player.origin,
+                    player.yaw,
+                    true,
+                    self.map.sample_prop_light(player.origin),
+                ));
+            }
+        }
         let screen = self.screen();
         self.hud.sync_frame(
             &self.map,
@@ -541,7 +603,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse dash, Shift zoom, V walk/noclip, R/F noclip up/down, arrows look, B test sound, +/- sensitivity, F11/Alt+Enter fullscreen, Esc release mouse, Shift+Esc quit")
+            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse dash, Shift zoom, R/F or Space/C fly up/down, arrows look, B test sound, +/- sensitivity, F11/Alt+Enter fullscreen, M team, L loadout, Esc menu, Shift+Esc quit")
             .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
@@ -572,7 +634,11 @@ impl ApplicationHandler for App {
             }
         }
         self.window = Some(window);
-        self.set_mouse_grab(true);
+        if self.session.is_spectating() {
+            self.open_in_game_menu();
+        } else {
+            self.set_mouse_grab(true);
+        }
         self.window.as_ref().expect("window").request_redraw();
     }
 
@@ -656,6 +722,27 @@ impl ApplicationHandler for App {
                     self.ui.pointer_down(&screen, self.input.cursor);
                 } else {
                     self.ui.pointer_up();
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button,
+                ..
+            } if self.input.mouse_grabbed
+                && !self.ui.is_active()
+                && self.session.is_spectating()
+                && state == ElementState::Pressed
+                => {
+                match button {
+                    MouseButton::Left => {
+                        self.commands.push(ClientCommand::SpectateCycleTarget);
+                        self.process_commands(event_loop);
+                    }
+                    MouseButton::Right => {
+                        self.commands.push(ClientCommand::SpectateToggleMode);
+                        self.process_commands(event_loop);
+                    }
+                    _ => {}
                 }
             }
             WindowEvent::MouseInput {

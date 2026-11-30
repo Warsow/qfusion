@@ -151,10 +151,12 @@ fn ecs_movement_is_bit_identical_to_the_direct_path() {
 #[test]
 fn players_are_visited_in_slot_order_and_hash_ignores_insertion_order() {
     let mut a = map();
+    let mut other = walker();
+    other.state.origin[0] = 140.0;
     a.set_player(2, walker());
-    a.set_player(0, walker());
+    a.set_player(0, other.clone());
     let mut b = map();
-    b.set_player(0, walker());
+    b.set_player(0, other);
     b.set_player(2, walker());
     for tick in 0..50 {
         for map in [&mut a, &mut b] {
@@ -169,6 +171,32 @@ fn players_are_visited_in_slot_order_and_hash_ignores_insertion_order() {
     assert_ne!(first, second);
     assert!(a.remove_player(2));
     assert!(a.player(2).is_none());
+}
+
+#[test]
+fn walking_players_collide_with_octagonal_bodies() {
+    let mut map = map();
+    let mut moving = walker();
+    moving.state.origin = Vec3::new(-34.0, 0.0, 24.0);
+    moving.state.velocity = Vec3::new(320.0, 0.0, 0.0);
+    let mut blocking = walker();
+    blocking.state.origin = Vec3::new(0.0, 0.0, 24.0);
+    map.set_player(0, moving);
+    map.set_player(1, blocking);
+
+    map.push_input(0, WalkCommand::default());
+    map.tick_players(&Floor, &Models, 8).unwrap();
+
+    let moved = map.player(0).unwrap();
+    assert!(
+        moved.state.origin[0] <= -32.0,
+        "player passed through body at x={}",
+        moved.state.origin[0]
+    );
+    let blocker = map.player(1).unwrap();
+    assert_eq!(blocker.state.origin[0], 0.0);
+    assert_eq!(blocker.state.origin[1], 0.0);
+    assert!((blocker.state.origin[2] - 24.0).abs() < 0.01);
 }
 
 #[test]
