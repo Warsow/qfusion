@@ -40,7 +40,8 @@ fn harness(bsp: &Arc<Bsp>, seed: u64) -> Harness {
     harness_with(bsp, BOMB_SCRIPT, seed)
 }
 
-/// A standable position inside the first capture-area trigger (site A).
+/// A standable position inside the first capture-area trigger (site A), avoiding the
+/// solid `func_explosive` machine (`*5`) in the middle of the site.
 fn plant_position(bsp: &Bsp) -> Vec3 {
     let trigger = bsp
         .parsed_entities
@@ -48,20 +49,25 @@ fn plant_position(bsp: &Bsp) -> Vec3 {
         .find(|e| e.get("classname") == Some("trigger_capture_area"))
         .unwrap();
     let model = &bsp.models[trigger.get("model").unwrap()[1..].parse::<usize>().unwrap()];
-    let center = Vec3::new(
-        (model.mins[0] + model.maxs[0]) / 2.0,
-        (model.mins[1] + model.maxs[1]) / 2.0,
-        model.maxs[2],
-    );
-    let trace = BspWorld::new(bsp).trace(
-        center,
-        PLAYER_STAND_MINS,
-        PLAYER_STAND_MAXS,
-        Vec3::new(center[0], center[1], model.mins[2] - 64.0),
-        CONTENTS_SOLID,
-    );
-    assert!(!trace.start_solid, "trigger center is solid");
-    trace.end_position
+    let entities = qf_sim::entities::MapEntities::spawn(&bsp.parsed_entities, bsp);
+    let bsp_world = BspWorld::new(bsp);
+    let world = qf_sim::entities::MoverWorld::new(&bsp_world, bsp, entities.mover_poses());
+    let y = (model.mins[1] + model.maxs[1]) / 2.0;
+    for frac in [0.5, 0.15, 0.85] {
+        let x = model.mins[0] + (model.maxs[0] - model.mins[0]) * frac;
+        let start = Vec3::new(x, y, model.maxs[2]);
+        let trace = world.trace(
+            start,
+            PLAYER_STAND_MINS,
+            PLAYER_STAND_MAXS,
+            Vec3::new(x, y, model.mins[2] - 64.0),
+            CONTENTS_SOLID,
+        );
+        if !trace.start_solid && trace.fraction < 1.0 {
+            return trace.end_position;
+        }
+    }
+    panic!("no standable position in capture trigger");
 }
 
 /// The Alpha attacker plants at site A and holds position until the bomb is armed.
@@ -89,11 +95,21 @@ fn script_discovers_wbomb1_bomb_entities() {
 fn plant_and_explosion_wins_for_attackers() {
     let Some(bsp) = load() else { return };
     let mut h = harness(&bsp, 7);
+    assert!(
+        h.host.movers().iter().any(|m| m.model == 5)
+            && h.host.movers().iter().any(|m| m.model == 6)
+            && h.host.movers().iter().any(|m| m.model == 7),
+        "site A (*5) and site B (*6, *7) machines spawn intact"
+    );
     plant_and_arm(&mut h, &bsp);
     h.run_until(40_000, |h| h.bomb_state() == "exploded");
     assert_eq!(h.round_won(), Some((0, "bomb_exploded".into())));
     assert_eq!(h.hud_text(0, "round_state"), "finished");
     h.run_until(5_000, |h| h.round_state() == "post");
+    assert!(
+        !h.host.movers().iter().any(|m| m.model == 5),
+        "site A machine (*5) is destroyed after secondary blast"
+    );
     assert_eq!(
         h.find("round_won").len(),
         1,
@@ -103,6 +119,11 @@ fn plant_and_explosion_wins_for_attackers() {
     for blast in h.find("explosion") {
         assert!(blast.vec3("origin").is_some() && blast.float("radius").is_some());
     }
+    h.run_until(10_000, |h| h.round_state() == "pre");
+    assert!(
+        h.host.movers().iter().any(|m| m.model == 5),
+        "site A machine (*5) respawns intact on the next round"
+    );
 }
 
 #[test]

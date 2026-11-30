@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use qf_content::assets::{AssetManager, AssetReference};
 use qf_content::bsp::entities::Entity;
 use qf_content::bsp::{Bsp, Model};
 use qf_math::{Bounds, Vec3};
@@ -46,6 +47,7 @@ pub struct GameHost {
     ast: AST,
     hooks: BTreeSet<String>,
     state: Dynamic,
+    scope: Scope<'static>,
     faults: u32,
     fault_limit: Option<u32>,
     reloads: u32,
@@ -59,13 +61,15 @@ impl fmt::Debug for GameHost {
 
 impl GameHost {
     pub fn from_bsp(script: &str, bsp: Arc<Bsp>, seed: u64) -> Result<Self, GameError> {
+        profiling::scope!("qf-game::GameHost::from_bsp");
+        let entity_count = bsp.parsed_entities.len();
         let bounds = bsp.models.first().map(|m| Bounds {
             mins: Vec3::from_array(m.mins),
             maxs: Vec3::from_array(m.maxs),
         });
         let entities = bsp.parsed_entities.clone();
         let models = bsp.models.clone();
-        Self::with_models(
+        let host = Self::with_models(
             script,
             Arc::new(OwnedBspWorld(bsp.clone())),
             bsp,
@@ -73,7 +77,9 @@ impl GameHost {
             &models,
             bounds,
             seed,
-        )
+        )?;
+        tracing::info!(entity_count, "game host initialized from BSP");
+        Ok(host)
     }
 
     pub fn new(
@@ -133,6 +139,7 @@ impl GameHost {
             ast,
             hooks,
             state: Dynamic::from(Map::new()),
+            scope: Scope::new(),
             faults: 0,
             fault_limit: None,
             reloads: 0,
@@ -144,10 +151,12 @@ impl GameHost {
         }
         let g = host.game.clone();
         host.call("init", (g,)).map(drop)?;
+        host.sync_bomb_world_model();
         Ok(host)
     }
 
     fn call(&mut self, name: &str, args: impl FuncArgs) -> Result<Dynamic, GameError> {
+        profiling::scope!("qf-game::GameHost::call");
         if !self.hooks.contains(name) {
             return Ok(Dynamic::UNIT);
         }
@@ -159,15 +168,17 @@ impl GameHost {
         let options = CallFnOptions::new()
             .eval_ast(false)
             .bind_this_ptr(&mut self.state);
+        self.scope.clear();
         let result = self.engine.call_fn_with_options::<Dynamic>(
             options,
-            &mut Scope::new(),
+            &mut self.scope,
             &self.ast,
             name,
             args,
         );
         result.map_err(|error| {
             self.faults += 1;
+            tracing::warn!(hook = name, error = %error, "gametype hook failed");
             let mut core = self.game.core();
             let mut fields = BTreeMap::new();
             fields.insert("hook".into(), Value::Str(name.to_owned()));
@@ -179,6 +190,37 @@ impl GameHost {
             });
             script_error(error)
         })
+    }
+
+    fn sync_bomb_world_model(&mut self) {
+        let spec = (|| {
+            let state = self.state.read_lock::<Map>()?;
+            let bomb = state.get("bomb")?.read_lock::<Map>()?;
+            let bomb_state = bomb.get("state")?.clone().into_string().ok()?;
+            let origin = bomb
+                .get("origin")?
+                .clone()
+                .into_array()
+                .ok()
+                .and_then(|origin| api::to_vec3(&origin).ok())?;
+            let model = match bomb_state.as_str() {
+                "dropping" | "dropped" | "planting" | "planted" | "defused" => {
+                    qf_content::assets::paths::models::BOMB
+                }
+                "armed" => qf_content::assets::paths::models::BOMB_ACTIVE,
+                _ => return None,
+            };
+            Some((
+                origin,
+                0.0,
+                vec![qf_content::assets::EntityModelReference {
+                    model: model.to_owned(),
+                    attach_to_tag: None,
+                    animated: false,
+                }],
+            ))
+        })();
+        self.game.core().sim.set_dynamic_model(0, spec);
     }
 
     /// Number of hook invocations that errored or overran their budget. A hook fault
@@ -219,8 +261,15 @@ impl GameHost {
         self.hooks = hooks;
         self.faults = 0;
         self.reloads += 1;
-        self.call("on_reload", (self.game.clone(), old_version))
-            .map(drop)
+        let result = self
+            .call("on_reload", (self.game.clone(), old_version))
+            .map(drop);
+        self.game.core().roster().clear_hud();
+        self.sync_bomb_world_model();
+        if result.is_ok() {
+            tracing::info!(version = self.reloads, "gametype script reloaded");
+        }
+        result
     }
 
     /// Number of successful hot reloads; `0` means the script is the one the host was
@@ -230,11 +279,15 @@ impl GameHost {
     }
 
     pub fn start_match(&mut self) -> Result<(), GameError> {
-        self.call("start_match", (self.game.clone(),)).map(drop)
+        let result = self.call("start_match", (self.game.clone(),)).map(drop);
+        self.game.core().roster().clear_hud();
+        self.sync_bomb_world_model();
+        result
     }
 
     /// Advances the simulation by one fixed 8 ms tick.
     pub fn tick(&mut self) -> Result<(), GameError> {
+        profiling::scope!("qf-game::GameHost::tick");
         let damage_requests = {
             let mut core = self.game.core();
             let world = core.world.clone();
@@ -322,21 +375,10 @@ impl GameHost {
         for request in damage_requests {
             self.damage(request.victim, request.attacker, request.amount)?;
         }
-        self.call("tick", (self.game.clone(),)).map(drop)?;
-        self.publish_hud()
-    }
-
-    /// Recomputes every player's HUD values once per tick; readers get the published
-    /// copy so rendering never runs script code.
-    fn publish_hud(&mut self) -> Result<(), GameError> {
-        if !self.hooks.contains("hud") {
-            return Ok(());
-        }
-        for id in 0..self.player_count() {
-            let values = self.compute_hud(id)?;
-            self.game.core().roster().publish_hud(id, values);
-        }
-        Ok(())
+        let result = self.call("tick", (self.game.clone(),)).map(drop);
+        self.game.core().roster().clear_hud();
+        self.sync_bomb_world_model();
+        result
     }
 
     pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
@@ -352,17 +394,24 @@ impl GameHost {
             );
             id
         };
-        self.call("on_player_joined", (self.game.clone(), id as i64))
-            .map(drop)?;
+        let result = self
+            .call("on_player_joined", (self.game.clone(), id as i64))
+            .map(drop);
+        self.game.core().roster().clear_hud();
+        result?;
         Ok(id)
     }
 
     pub fn change_team(&mut self, id: usize, team: Team) -> Result<(), GameError> {
-        self.call(
-            "on_team_change",
-            (self.game.clone(), id as i64, team.index() as i64),
-        )
-        .map(drop)
+        let result = self
+            .call(
+                "on_team_change",
+                (self.game.clone(), id as i64, team.index() as i64),
+            )
+            .map(drop);
+        self.game.core().roster().clear_hud();
+        self.sync_bomb_world_model();
+        result
     }
 
     /// Runs a player command such as `drop` or `primary rl eb`; returns whether the
@@ -376,8 +425,11 @@ impl GameHost {
                 name.to_owned(),
                 args.to_owned(),
             ),
-        )?;
-        Ok(result.as_bool().unwrap_or(false))
+        );
+        self.game.core().roster().clear_hud();
+        self.sync_bomb_world_model();
+        let handled = result?.as_bool().unwrap_or(false);
+        Ok(handled)
     }
 
     /// Damage from another player (or the world when `attacker` is `None`).
@@ -388,16 +440,19 @@ impl GameHost {
         amount: f32,
     ) -> Result<(), GameError> {
         let attacker = attacker.map_or(-1, |a| a as i64);
-        self.call(
-            "on_damage",
-            (
-                self.game.clone(),
-                victim as i64,
-                attacker,
-                f64::from(amount),
-            ),
-        )
-        .map(drop)
+        let result = self
+            .call(
+                "on_damage",
+                (
+                    self.game.clone(),
+                    victim as i64,
+                    attacker,
+                    f64::from(amount),
+                ),
+            )
+            .map(drop);
+        self.sync_bomb_world_model();
+        result
     }
 
     /// Routes the damage of the simulation's weapon events through the script's
@@ -426,13 +481,7 @@ impl GameHost {
         pitch: f32,
     ) {
         let mut core = self.game.core();
-        let player = core.roster().get_mut(id).expect("no such player");
-        if player.alive {
-            player.origin = origin;
-            player.velocity = velocity;
-        }
-        player.yaw = yaw;
-        player.pitch = pitch;
+        assert!(core.roster().get(id).is_some(), "no such player");
         if let Ok(slot) = u8::try_from(id) {
             core.sim
                 .map_mut()
@@ -494,6 +543,46 @@ impl GameHost {
         self.game.core().sim.map().mover_poses()
     }
 
+    pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
+        self.game.core().sim.set_asset_manager(assets);
+    }
+
+    pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
+        self.game.core().sim.asset_manager()
+    }
+
+    pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
+        self.game.core().sim.static_asset_references()
+    }
+
+    pub fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
+        self.game.core().sim.entity_asset_requirements()
+    }
+
+    pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
+        self.game.core().sim.entity_visibility()
+    }
+
+    pub fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
+        self.game.core().sim.dynamic_models()
+    }
+
+    pub fn speaker_sounds(&self) -> Vec<String> {
+        self.game.core().sim.speaker_sounds()
+    }
+
+    pub fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
+        self.game.core().sim.initial_speaker_events()
+    }
+
+    pub fn speaker_warnings(&self) -> Vec<qf_sim::sound::SpeakerWarning> {
+        self.game.core().sim.speaker_warnings().to_vec()
+    }
+
+    pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
+        self.game.core().sim.mover_sound_specs()
+    }
+
     pub fn view(&mut self) -> SimView {
         self.game.core().sim.view()
     }
@@ -526,26 +615,17 @@ impl GameHost {
         self.game.core().now_ms()
     }
 
-    /// FNV-1a hash of all simulated game state: clock, RNG, every player, the movement
-    /// lock, the map entity world and the script's private state, in a canonical order
-    /// (slot order; `Map` keys sort). Equal hashes mean equal games; replay checkpoints
-    /// compare it. `GameEvent`s are outputs, not state, and are not hashed.
+    /// FNV-1a hash of the canonical simulation state and the script's private state.
+    /// `GameEvent`s are outputs, not state, and are not hashed.
     pub fn state_hash(&self) -> u64 {
-        let mut core = self.game.core();
+        let core = self.game.core();
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         let mut feed = |bytes: &[u8]| {
             for byte in bytes {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        feed(&core.now_ms().to_le_bytes());
-        feed(&[u8::from(core.roster().movement_locked())]);
         feed(&core.sim.state_hash().to_le_bytes());
-        for slot in 0..core.roster().len() {
-            if let Some(player) = core.roster().get(slot) {
-                feed(format!("{player:?}").as_bytes());
-            }
-        }
         feed(format!("{:?}", self.state).as_bytes());
         hash
     }
@@ -563,15 +643,40 @@ impl GameHost {
         self.game.core().roster().len()
     }
 
-    /// Gametype-defined HUD values for one player as published at the end of the last
-    /// tick (see the script's `hud` hook). Computed on demand before the first tick.
+    /// Gametype-defined HUD values for one player, computed and cached on first access
+    /// after a tick or out-of-tick mutation (see the script's `hud` hook).
     pub fn hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
         if let Some(values) = self.game.core().roster().hud(id) {
             return Ok(values.clone());
         }
-        self.compute_hud(id)
+        if !self.hooks.contains("hud") {
+            self.game.core().roster().publish_hud(id, BTreeMap::new());
+            return Ok(BTreeMap::new());
+        }
+        let values = self.compute_hud(id)?;
+        self.game.core().roster().publish_hud(id, values.clone());
+        Ok(values)
     }
 
+    /// Populates one player's lazy HUD cache and applies `f` without cloning cached
+    /// values.
+    pub fn with_hud<R>(
+        &mut self,
+        id: usize,
+        f: impl FnOnce(&BTreeMap<String, Value>) -> R,
+    ) -> Result<R, GameError> {
+        if self.game.core().roster().hud(id).is_none() {
+            let values = if self.hooks.contains("hud") {
+                self.compute_hud(id)?
+            } else {
+                BTreeMap::new()
+            };
+            self.game.core().roster().publish_hud(id, values);
+        }
+        let mut core = self.game.core();
+        let roster = core.roster();
+        Ok(f(roster.hud(id).expect("HUD cache was populated")))
+    }
     fn compute_hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
         let result = self.call("hud", (self.game.clone(), id as i64))?;
         let map = result.try_cast::<Map>().unwrap_or_default();
@@ -579,5 +684,90 @@ impl GameHost {
             .iter()
             .filter_map(|(key, value)| Some((key.to_string(), value_from_dynamic(value)?)))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use qf_math::Vec3;
+    use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
+    use qf_sim::value::Value;
+
+    use super::GameHost;
+
+    struct EmptyWorld;
+
+    impl PmoveWorld for EmptyWorld {
+        fn trace(&self, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
+            PmTrace::miss(end)
+        }
+
+        fn point_contents(&self, _point: Vec3) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn hud_is_lazy_and_cached_until_game_state_changes() {
+        let script = r#"
+            fn init(g) {
+                this.ticks = 0;
+                this.commands = 0;
+                this.hud_calls = 0;
+            }
+            fn tick(g) { this.ticks += 1; }
+            fn on_command(g, id, name, args) {
+                this.commands += 1;
+                true
+            }
+            fn hud(g, id) {
+                this.hud_calls += 1;
+                #{ calls: this.hud_calls, ticks: this.ticks, commands: this.commands }
+            }
+        "#;
+        let mut host = GameHost::new(script, Arc::new(EmptyWorld), &[], &[], None, 1).unwrap();
+        for _ in 0..5 {
+            host.tick().unwrap();
+        }
+
+        let snapshot = |host: &mut GameHost| {
+            host.with_hud(0, |values| {
+                (
+                    values.get("calls").cloned(),
+                    values.get("ticks").cloned(),
+                    values.get("commands").cloned(),
+                )
+            })
+            .unwrap()
+        };
+        let after_ticks = (
+            Some(Value::Int(1)),
+            Some(Value::Int(5)),
+            Some(Value::Int(0)),
+        );
+        assert_eq!(snapshot(&mut host), after_ticks);
+        assert_eq!(snapshot(&mut host), after_ticks);
+
+        host.tick().unwrap();
+        assert_eq!(
+            snapshot(&mut host),
+            (
+                Some(Value::Int(2)),
+                Some(Value::Int(6)),
+                Some(Value::Int(0))
+            )
+        );
+
+        assert!(host.command(0, "bump", "").unwrap());
+        assert_eq!(
+            snapshot(&mut host),
+            (
+                Some(Value::Int(3)),
+                Some(Value::Int(6)),
+                Some(Value::Int(1))
+            )
+        );
     }
 }

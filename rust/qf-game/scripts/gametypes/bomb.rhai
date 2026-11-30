@@ -457,6 +457,7 @@ fn begin_pre(g) {
     this.state_since = g.now();
     this.pending = [];
     this.bomb = new_bomb();
+    g.reset_explosives();
     for id in 0..g.player_count() {
         g.ghost(id);
     }
@@ -673,12 +674,15 @@ fn plant_site(g, carrier) {
 }
 
 fn try_plant(g, carrier) {
-    let origin = g.origin(carrier);
-    if vlen(g.velocity(carrier)) > 400.0 || !on_ground(g, origin) {
+    if vlen(g.velocity(carrier)) > 400.0 {
         return;
     }
     let site = this.plant_site(g, carrier);
     if site < 0 {
+        return;
+    }
+    let origin = g.origin(carrier);
+    if !on_ground(g, origin) {
         return;
     }
     let t = g.trace(origin, vadd(origin, [0.0, 0.0, -512.0]), [-16.0, -16.0, -8.0], [16.0, 16.0, 48.0]);
@@ -755,7 +759,7 @@ fn explode(g, site) {
     this.round_won(g, this.attacker, "bomb_exploded");
     this.radius_damage(g, vadd(this.bomb.origin, [0.0, 0.0, 8.0]), 9001.0, 9001.0, false);
     for e in this.sites[site].explosions {
-        this.pending.push(#{ at: g.now() + e.delay, origin: e.origin, radius: e.radius, damage: e.damage });
+        this.pending.push(#{ at: g.now() + e.delay, origin: e.origin, radius: e.radius, damage: e.damage, mover: e.mover });
     }
 }
 
@@ -774,6 +778,9 @@ fn run_pending(g) {
     }
     this.pending = later;
     for e in due {
+        if e.mover != () {
+            g.destroy_explosive(e.mover);
+        }
         g.emit("explosion", #{ origin: e.origin, radius: e.radius });
         this.radius_damage(g, e.origin, e.radius, e.damage, true);
     }
@@ -829,6 +836,7 @@ fn hud(g, id) {
         armor: g.armor(id),
         carrying: this.bomb.carrier == id,
         bomb: this.bomb.state,
+        bomb_origin: this.bomb.origin,
         bomb_site: letter,
         progress: min(max(progress, 0.0), 1.0),
         winner: this.winner,

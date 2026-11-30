@@ -109,6 +109,42 @@ fn plants_by_proximity_and_the_bomb_wins_the_round() {
 }
 
 #[test]
+fn bomb_script_synchronizes_dynamic_world_model() {
+    use qf_content::assets::paths::models;
+
+    let mut h = harness(&map());
+    h.start_round();
+    assert!(
+        h.host.dynamic_models().is_empty(),
+        "carried bomb is not a world model"
+    );
+
+    h.held[0] = Some(Vec3::new(300.0, 0.0, 24.0));
+    h.held[1] = Some(h.spawn_of(1));
+    h.run_until(2_000, |h| h.bomb_state() == "planting");
+    let model = h.host.dynamic_models();
+    assert_eq!(model.len(), 1);
+    assert_eq!(model[0].id, 0);
+    assert_eq!(model[0].models[0].model, models::BOMB);
+
+    h.run_until(6_000, |h| h.bomb_state() == "armed");
+    assert_eq!(
+        h.host.dynamic_models()[0].models[0].model,
+        models::BOMB_ACTIVE
+    );
+
+    h.run_until(40_000, |h| h.bomb_state() == "exploded");
+    assert!(h.host.dynamic_models().is_empty());
+
+    let mut dropped = harness(&map());
+    dropped.start_round();
+    dropped.host.command(0, "drop", "").unwrap();
+    assert_eq!(
+        dropped.host.dynamic_models()[0].models[0].model,
+        models::BOMB
+    );
+}
+#[test]
 fn rejects_maps_missing_the_objective() {
     let mut entities = map();
     entities.retain(|e| e.get("classname") != Some("misc_capture_area_indicator"));
@@ -285,4 +321,4 @@ fn golden_checkpoint_hashes_are_platform_independent() {
 }
 
 // ECS-unified clock/RNG and canonical state hash.
-const GOLDEN: [u64; 3] = [0x44f54ba4ec7ce071, 0x8c5f5e8fb264d6f3, 0x9ddcc55bc9fc9a1d];
+const GOLDEN: [u64; 3] = [0xce5232be3ecc78a0, 0xf207db077a83b734, 0x141ebca38022bc42];

@@ -75,10 +75,9 @@ impl Game {
         f: impl FnOnce(&mut Player) -> R,
     ) -> ScriptResult<R> {
         let mut core = self.core();
-        let player = usize::try_from(id)
+        usize::try_from(id)
             .ok()
-            .and_then(|id| core.roster().get_mut(id))
-            .ok_or_else(|| format!("no such player {id}"))?;
-        Ok(f(player))
+            .and_then(|id| core.roster().with_player_mut(id, f))
+            .ok_or_else(|| format!("no such player {id}").into())
     }
 }

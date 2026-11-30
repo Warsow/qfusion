@@ -90,7 +90,7 @@ fn field_number(entity: &Map, key: &str, default: f64) -> f64 {
 /// follow the legacy `G_Spawn` rules: radius falls back to `dmg + 100`, damage is at least 1.
 fn map_explosives(entities: &[Dynamic], target: &str) -> rhai::Array {
     let mut blasts = rhai::Array::new();
-    for entity in entities {
+    for (lump_index, entity) in entities.iter().enumerate() {
         let Some(entity) = entity.read_lock::<Map>() else {
             continue;
         };
@@ -108,7 +108,8 @@ fn map_explosives(entities: &[Dynamic], target: &str) -> rhai::Array {
         }
         let delay = field_number(&entity, "delay", 0.0);
         damage = damage.max(1.0);
-        let origin = match class.to_ascii_lowercase().as_str() {
+        let class_lower = class.to_ascii_lowercase();
+        let origin = match class_lower.as_str() {
             "target_explosion" => entity
                 .get("origin")
                 .and_then(|v| v.clone().into_array().ok()),
@@ -136,6 +137,9 @@ fn map_explosives(entities: &[Dynamic], target: &str) -> rhai::Array {
             "delay".into(),
             Dynamic::from((delay * 1000.0).round() as i64),
         );
+        if class_lower == "func_explosive" {
+            blast.insert("mover".into(), Dynamic::from(lump_index as i64));
+        }
         blasts.push(Dynamic::from(blast));
     }
     blasts
@@ -154,6 +158,41 @@ pub(super) fn register_api(engine: &mut Engine) {
         Ok(g.core().sim.map_mut().script_rng_below(count as usize) as i64)
     });
     engine.register_fn("entities", |g: &mut Game| g.core().entities.clone());
+    engine.register_fn(
+        "set_world_model",
+        |g: &mut Game,
+         id: i64,
+         model: &str,
+         origin: rhai::Array,
+         yaw: Dynamic|
+         -> ScriptResult<()> {
+            let id = u32::try_from(id).map_err(|_| "world model id must be non-negative")?;
+            if model.is_empty() {
+                return Err("world model path must not be empty".into());
+            }
+            g.core().sim.set_dynamic_model(
+                id,
+                Some((
+                    to_vec3(&origin)?,
+                    number(&yaw)?,
+                    vec![qf_content::assets::EntityModelReference {
+                        model: model.to_owned(),
+                        attach_to_tag: None,
+                        animated: false,
+                    }],
+                )),
+            );
+            Ok(())
+        },
+    );
+    engine.register_fn(
+        "clear_world_model",
+        |g: &mut Game, id: i64| -> ScriptResult<()> {
+            let id = u32::try_from(id).map_err(|_| "world model id must be non-negative")?;
+            g.core().sim.set_dynamic_model(id, None);
+            Ok(())
+        },
+    );
     engine.register_fn(
         "trace",
         |g: &mut Game,
@@ -244,6 +283,19 @@ pub(super) fn register_api(engine: &mut Engine) {
             let fired = core.sim.map_mut().use_targets_of(index, now);
             core.forward_map_events();
             Ok(fired)
+        },
+    );
+    engine.register_fn("reset_explosives", |g: &mut Game| {
+        g.core().sim.map_mut().reset_explosives();
+    });
+    engine.register_fn(
+        "destroy_explosive",
+        |g: &mut Game, index: i64| -> ScriptResult<bool> {
+            let mut core = g.core();
+            let index = entity_index(index)?;
+            let destroyed = core.sim.map_mut().destroy_explosive(index);
+            core.forward_map_events();
+            Ok(destroyed)
         },
     );
     engine.register_fn(
