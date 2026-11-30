@@ -6,9 +6,9 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt, registry::Registry};
 
 #[cfg(any(feature = "profile", test))]
-const TRACE_FILTER: &str = "info,qf_client::gpu=debug,qf_client::audio=debug,wgpu_core=warn,wgpu_core::command=info,wgpu_core::command::transfer=warn,wgpu_core::command::memory_init=warn,wgpu_core::command::ray_tracing=warn,wgpu_core::present=info,wgpu_hal=info,naga=warn,winit=warn";
+const TRACE_FILTER: &str = "info,qf_client::gpu=debug,qf_render::gpu=debug,qf_client::audio=debug,wgpu_core=warn,wgpu_core::command=info,wgpu_core::command::transfer=warn,wgpu_core::command::memory_init=warn,wgpu_core::command::ray_tracing=warn,wgpu_core::present=info,wgpu_hal=info,naga=warn,winit=warn";
 #[cfg(any(feature = "profile", test))]
-const TRACE_FILTER_WITH_WGPU: &str = "info,qf_client::gpu=debug,qf_client::audio=debug,wgpu_core=info,wgpu_hal=info,naga=warn,winit=warn";
+const TRACE_FILTER_WITH_WGPU: &str = "info,qf_client::gpu=debug,qf_render::gpu=debug,qf_client::audio=debug,wgpu_core=info,wgpu_hal=info,naga=warn,winit=warn";
 
 #[derive(Clone, Debug, Default)]
 pub struct TraceOptions {
@@ -106,10 +106,10 @@ fn console_filter() -> Result<EnvFilter, String> {
     }
     let mut directives = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".to_string();
     if std::env::var_os("QF_SHADER_WARNINGS").is_some() {
-        directives.push_str(",qf_client::world=info");
+        directives.push_str(",qf_client::world=info,qf_render::world=info");
     }
     if std::env::var_os("QF_DEBUG_SHADERS").is_some() {
-        directives.push_str(",qf_client::world=debug");
+        directives.push_str(",qf_client::world=debug,qf_render::world=debug");
     }
     EnvFilter::try_new(directives).map_err(|e| format!("invalid tracing filter: {e}"))
 }
@@ -149,7 +149,7 @@ fn console_event(metadata: &Metadata<'_>) -> bool {
     metadata.fields().field("tracy.frame_mark").is_none()
 }
 
-pub(crate) fn parse_frame_limit(value: &str) -> Result<u64, String> {
+pub fn parse_frame_limit(value: &str) -> Result<u64, String> {
     value
         .parse::<u64>()
         .ok()
@@ -165,7 +165,9 @@ mod tests {
     use tracing_subscriber::layer::Context;
     use tracing_subscriber::prelude::*;
 
-    use super::{build_trace_filter, console_event, parse_frame_limit};
+    use super::{
+        TRACE_FILTER, TRACE_FILTER_WITH_WGPU, build_trace_filter, console_event, parse_frame_limit,
+    };
 
     #[test]
     fn frame_limit_requires_positive_integer() {
@@ -185,10 +187,15 @@ mod tests {
     }
 
     #[test]
+    fn trace_filter_contains_qf_render_directives() {
+        assert!(TRACE_FILTER.contains("qf_render::gpu=debug"));
+        assert!(TRACE_FILTER_WITH_WGPU.contains("qf_render::gpu=debug"));
+    }
+
+    #[test]
     fn trace_filter_reports_invalid_custom_filter() {
         let error = build_trace_filter(Some("qf_client=definitely-not-a-level"), false)
-            .err()
-            .expect("invalid custom filter should fail");
+            .expect_err("invalid custom filter should fail");
         assert!(
             error.starts_with("invalid QF_TRACE_FILTER filter: "),
             "{error}"
