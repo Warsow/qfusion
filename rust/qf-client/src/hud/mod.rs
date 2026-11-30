@@ -83,6 +83,14 @@ pub struct HudController {
     pub canvas: Canvas,
 }
 
+fn bomb_team(team_choice: TeamChoice, local_team: Team) -> Option<Team> {
+    match team_choice {
+        TeamChoice::Alpha => Some(Team::Alpha),
+        TeamChoice::Beta => Some(Team::Beta),
+        TeamChoice::Spectator => Some(local_team),
+    }
+}
+
 impl HudController {
     pub fn new(assets: &AssetManager, map: &LoadedMap, hud_override: Option<&str>) -> Self {
         let mut layout = match hud_layout_path() {
@@ -327,11 +335,7 @@ impl HudController {
             .collect();
         self.env.minimap_icons = self.minimap_sites.clone();
         if let Some(bomb) = &snapshot.bomb_hud {
-            let team = match snapshot.team_choice {
-                TeamChoice::Alpha => Some(Team::Alpha),
-                TeamChoice::Beta => Some(Team::Beta),
-                TeamChoice::Spectator => Some(Team::Alpha),
-            };
+            let team = bomb_team(snapshot.team_choice, snapshot.local_team);
             self.env.apply_bomb_state(&BombState {
                 match_state: bomb.match_state.clone(),
                 team,
@@ -487,6 +491,14 @@ impl HudController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_spectator_keeps_beta_team_in_bomb_state() {
+        assert_eq!(
+            bomb_team(TeamChoice::Spectator, Team::Beta),
+            Some(Team::Beta)
+        );
+    }
 
     #[test]
     fn help_text_clears_on_frames_without_announcements() {

@@ -47,6 +47,32 @@ pub struct App {
     pub traced_frames: u64,
 }
 
+fn hud_editor_key(logical: &Key, shift: bool) -> Option<EditorKey> {
+    match logical {
+        Key::Named(NamedKey::Tab) if shift => Some(EditorKey::Prev),
+        Key::Named(NamedKey::Tab) => Some(EditorKey::Next),
+        Key::Named(NamedKey::Enter) => Some(EditorKey::Save),
+        Key::Named(NamedKey::Escape) => Some(EditorKey::Cancel),
+        Key::Character(c) => match c.as_str() {
+            "e" | "E" => Some(EditorKey::Toggle),
+            "+" | "=" => Some(EditorKey::ScaleUp),
+            "-" | "_" => Some(EditorKey::ScaleDown),
+            "c" => Some(EditorKey::NextColor),
+            "C" => Some(EditorKey::PrevColor),
+            "r" => Some(EditorKey::Reset),
+            "R" => Some(EditorKey::ResetAll),
+            "x" | "X" => Some(EditorKey::Style),
+            "]" => Some(EditorKey::SizeUp),
+            "[" => Some(EditorKey::SizeDown),
+            "." => Some(EditorKey::ThicknessUp),
+            "," => Some(EditorKey::ThicknessDown),
+            "'" => Some(EditorKey::GapUp),
+            ";" => Some(EditorKey::GapDown),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 impl App {
     pub fn new(
         options: &CliOptions,
@@ -559,34 +585,12 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
                 };
+                if let Some(code) = code {
+                    self.input.update_physical_key(code, event.state);
+                }
                 if event.state == ElementState::Pressed && !event.repeat {
                     if self.ui.hud_editor.is_some() {
-                        let key = match &event.logical_key {
-                            Key::Named(NamedKey::Tab) if self.input.shift_held() => {
-                                Some(EditorKey::Prev)
-                            }
-                            Key::Named(NamedKey::Tab) => Some(EditorKey::Next),
-                            Key::Named(NamedKey::Enter) => Some(EditorKey::Save),
-                            Key::Named(NamedKey::Escape) => Some(EditorKey::Cancel),
-                            Key::Character(c) => match c.as_str() {
-                                "e" | "E" => Some(EditorKey::Toggle),
-                                "+" | "=" => Some(EditorKey::ScaleUp),
-                                "-" | "_" => Some(EditorKey::ScaleDown),
-                                "c" => Some(EditorKey::NextColor),
-                                "C" => Some(EditorKey::PrevColor),
-                                "r" => Some(EditorKey::Reset),
-                                "R" => Some(EditorKey::ResetAll),
-                                "x" | "X" => Some(EditorKey::Style),
-                                "]" => Some(EditorKey::SizeUp),
-                                "[" => Some(EditorKey::SizeDown),
-                                "." => Some(EditorKey::ThicknessUp),
-                                "," => Some(EditorKey::ThicknessDown),
-                                "'" => Some(EditorKey::GapUp),
-                                ";" => Some(EditorKey::GapDown),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
+                        let key = hud_editor_key(&event.logical_key, self.input.shift_held());
                         if let Some(key) = key {
                             let outcome = self.ui.editor_key(key);
                             self.finish_editor(outcome);
@@ -692,5 +696,28 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.stop_recording();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud::layout::HudLayout;
+    use crate::ui::HudEditor;
+
+    #[test]
+    fn shift_tab_in_hud_editor_selects_previous_element() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::ShiftLeft, ElementState::Pressed);
+
+        let key = hud_editor_key(&Key::Named(NamedKey::Tab), state.shift_held());
+        assert_eq!(key, Some(EditorKey::Prev));
+
+        let mut editor = HudEditor::new(&HudLayout::default());
+        assert_eq!(editor.key(key.unwrap()), EditorOutcome::None);
+        assert_eq!(editor.selected(), crate::hud::layout::CROSSHAIR);
+
+        state.update_physical_key(KeyCode::ShiftLeft, ElementState::Released);
+        assert!(!state.shift_held());
     }
 }

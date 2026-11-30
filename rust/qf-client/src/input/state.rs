@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use qf_sim::movement::walk::WalkCommand;
+use winit::event::ElementState;
 use winit::keyboard::KeyCode;
 
 use super::weapon::WeaponInput;
@@ -41,6 +42,14 @@ impl InputState {
             cursor: [0.0; 2],
             skip_next_motion: false,
             mouse_delta: [0.0; 2],
+        }
+    }
+
+    pub fn update_physical_key(&mut self, code: KeyCode, element_state: ElementState) {
+        if element_state == ElementState::Pressed {
+            self.pressed_keys.insert(code);
+        } else {
+            self.pressed_keys.remove(&code);
         }
     }
 
