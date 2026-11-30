@@ -9,9 +9,10 @@ use std::fmt::Write;
 use bevy_ecs::prelude::*;
 
 use super::components::{
-    Classname, DynamicModelId, Enabled, EntityAssets, EntityVisible, Level, Links, LumpIndex,
-    Occupants, Outbox, PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing,
-    TouchKind, UseKind, Volume,
+    Classname, DynamicModelId, Enabled, EnemyAssets, EnemyCombat, EnemyHitbox, EnemyId,
+    EnemyPlacement, EnemyVisible, EntityAssets, EntityVisible, Level, Links, LumpIndex, Occupants,
+    Outbox, PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing, TouchKind,
+    UseKind, Volume,
 };
 use super::movers::Movers;
 
@@ -102,6 +103,49 @@ pub(super) fn state_hash(world: &World) -> u64 {
         ));
         hash.text(&assets.models);
         hash.text(&visible);
+    }
+
+    let mut enemies = Vec::new();
+    if let Some(mut query) = world.try_query::<(
+        &EnemyId,
+        &EnemyPlacement,
+        &EnemyHitbox,
+        &EnemyCombat,
+        &EnemyVisible,
+        &EnemyAssets,
+    )>() {
+        enemies.extend(query.iter(world).map(
+            |(id, placement, hitbox, combat, visible, assets)| {
+                (id.0, *placement, *hitbox, *combat, *visible, assets.clone())
+            },
+        ));
+    }
+    enemies.sort_unstable_by_key(|(id, ..)| *id);
+    for (id, placement, hitbox, combat, visible, assets) in enemies {
+        hash.text(&id);
+        hash.text(&(
+            placement.origin[0].to_bits(),
+            placement.origin[1].to_bits(),
+            placement.origin[2].to_bits(),
+            placement.yaw_degrees.to_bits(),
+        ));
+        hash.text(&(
+            hitbox.mins[0].to_bits(),
+            hitbox.mins[1].to_bits(),
+            hitbox.mins[2].to_bits(),
+            hitbox.maxs[0].to_bits(),
+            hitbox.maxs[1].to_bits(),
+            hitbox.maxs[2].to_bits(),
+        ));
+        hash.text(&(
+            combat.health.to_bits(),
+            combat.max_health.to_bits(),
+            combat.alive,
+            combat.damage_active,
+        ));
+        hash.text(&visible);
+        hash.text(&assets.model);
+        hash.text(&assets.skin);
     }
 
     if let Some(movers) = world.get_resource::<Movers>() {

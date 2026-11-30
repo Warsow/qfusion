@@ -8,7 +8,10 @@ pub mod pickups;
 pub mod player;
 pub mod weapons;
 
-pub use firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
+pub use firing::{
+    CombatTarget, Combatant, EnemyCombatant, EnemyTarget, PlayerInput, Projectile, WeaponEvent,
+    Weapons,
+};
 pub use inventory::{Inventory, WeaponState};
 pub use items::{ItemDef, ItemId, ItemKind};
 pub use pickups::{Pickup, PickupEvent, Pickups};

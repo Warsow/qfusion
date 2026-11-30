@@ -102,6 +102,10 @@ impl BombSession {
         self.host.dynamic_models()
     }
 
+    pub fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
+        self.host.enemy_views()
+    }
+
     pub fn speaker_sounds(&self) -> Vec<String> {
         self.host.speaker_sounds()
     }

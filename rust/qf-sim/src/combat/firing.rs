@@ -4,17 +4,20 @@
 //! match seed and the tick number), so a match replays identically. The module reports
 //! what happened as [`WeaponEvent`]s and never calls the gametype script itself; the
 //! host routes `Damage` events through the script's `on_damage` rule hook. Knockback is
-//! accumulated in [`Combatant::impulse`] for whoever owns movement to consume.
+//! accumulated in [`Combatant::impulse`] for whoever owns movement to consume. Damage
+//! events distinguish player and static-enemy targets.
 
 use qf_math::{Angles, Bounds, Vec3};
 
 use super::inventory::Inventory;
 use super::weapons::WeaponId;
-use crate::movement::pmove::{CONTENTS_SOLID, PLAYER_STAND_VIEWHEIGHT, PmoveWorld};
+use crate::movement::pmove::{
+    CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PLAYER_STAND_VIEWHEIGHT, PmoveWorld,
+};
 use crate::rng::Rng;
 
-pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
-pub const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
+pub const PLAYER_MINS: Vec3 = PLAYER_STAND_MINS;
+pub const PLAYER_MAXS: Vec3 = PLAYER_STAND_MAXS;
 
 /// Legacy `G_KnockBackPush`: `1000 * knockback / mass` with the default mass of 200.
 const KNOCKBACK_PUSH: f32 = 1000.0 / 200.0;
@@ -74,6 +77,76 @@ impl Combatant {
     }
 }
 
+/// Typed combat identity used by target snapshots and weapon events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombatTarget {
+    Player(usize),
+    Enemy(u32),
+}
+
+impl CombatTarget {
+    pub fn player(slot: usize) -> Self {
+        Self::Player(slot)
+    }
+
+    pub fn enemy(id: u32) -> Self {
+        Self::Enemy(id)
+    }
+}
+
+/// Mutable enemy snapshot used by one weapon step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnemyCombatant {
+    pub id: u32,
+    pub origin: Vec3,
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub health: f32,
+    pub max_health: f32,
+    pub alive: bool,
+    pub damage_active: bool,
+}
+
+impl EnemyCombatant {
+    pub fn new(id: u32, origin: Vec3, health: f32) -> Self {
+        let health = health.max(0.0);
+        let alive = health > 0.0;
+        Self {
+            id,
+            origin,
+            mins: PLAYER_STAND_MINS,
+            maxs: PLAYER_STAND_MAXS,
+            health,
+            max_health: health,
+            alive,
+            damage_active: alive,
+        }
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        Bounds::at(self.origin, self.mins, self.maxs)
+    }
+
+    pub fn active(&self) -> bool {
+        self.alive && self.damage_active && self.health > 0.0
+    }
+
+    pub fn apply_damage(&mut self, amount: f32) -> f32 {
+        if !amount.is_finite() || amount <= 0.0 || !self.active() {
+            return self.health;
+        }
+        self.health = (self.health - amount).max(0.0);
+        if self.health <= 0.0 {
+            self.health = 0.0;
+            self.alive = false;
+            self.damage_active = false;
+        }
+        self.health
+    }
+}
+
+pub type EnemyTarget = EnemyCombatant;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WeaponEvent {
     Fired {
@@ -102,12 +175,50 @@ pub enum WeaponEvent {
         normal: Vec3,
         victim: Option<usize>,
     },
+    /// A projectile or instant shot hit an authoritative static enemy.
+    EnemyImpact {
+        weapon: WeaponId,
+        origin: Vec3,
+        normal: Vec3,
+        victim: u32,
+    },
     Damage {
         victim: usize,
         attacker: usize,
         weapon: WeaponId,
         amount: f32,
     },
+    EnemyDamage {
+        victim: u32,
+        attacker: usize,
+        weapon: WeaponId,
+        amount: f32,
+    },
+}
+
+impl WeaponEvent {
+    /// Typed victim identity across player, enemy, impact, and damage events.
+    pub fn victim(&self) -> Option<CombatTarget> {
+        match self {
+            WeaponEvent::Impact {
+                victim: Some(slot), ..
+            } => Some(CombatTarget::Player(*slot)),
+            WeaponEvent::EnemyImpact { victim, .. } => Some(CombatTarget::Enemy(*victim)),
+            WeaponEvent::Damage { victim, .. } => Some(CombatTarget::Player(*victim)),
+            WeaponEvent::EnemyDamage { victim, .. } => Some(CombatTarget::Enemy(*victim)),
+            WeaponEvent::Impact { victim: None, .. } => None,
+            _ => None,
+        }
+    }
+
+    pub fn attacker(&self) -> Option<usize> {
+        match self {
+            WeaponEvent::Damage { attacker, .. } | WeaponEvent::EnemyDamage { attacker, .. } => {
+                Some(*attacker)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,11 +241,12 @@ struct Hit {
     fraction: f32,
     point: Vec3,
     normal: Vec3,
-    victim: Option<usize>,
+    victim: Option<CombatTarget>,
 }
 
-fn sweep(
+fn sweep_targets(
     players: &[Combatant],
+    enemies: &mut [EnemyCombatant],
     world: &dyn PmoveWorld,
     ignore: usize,
     start: Vec3,
@@ -163,7 +275,22 @@ fn sweep(
                 fraction,
                 point: start.lerp(end, fraction),
                 normal: (start - end).normalized_or(Vec3::Z),
-                victim: Some(index),
+                victim: Some(CombatTarget::Player(index)),
+            };
+        }
+    }
+    for enemy in enemies.iter_mut() {
+        if !enemy.active() {
+            continue;
+        }
+        if let Some(fraction) = enemy.bounds().intersect_segment(start, end)
+            && fraction < hit.fraction
+        {
+            hit = Hit {
+                fraction,
+                point: start.lerp(end, fraction),
+                normal: (start - end).normalized_or(Vec3::Z),
+                victim: Some(CombatTarget::Enemy(enemy.id)),
             };
         }
     }
@@ -185,15 +312,15 @@ fn muzzle(player: &Combatant) -> Vec3 {
     player.origin + Vec3::new(0.0, 0.0, player.view_height)
 }
 
-/// Radius damage around `center` with linear falloff to the nearest point of each
-/// player's box; the player hit directly (`skip`) is handled by the caller.
-fn splash(
+#[allow(clippy::too_many_arguments)]
+fn splash_targets(
     players: &mut [Combatant],
+    enemies: &mut [EnemyCombatant],
     world: &dyn PmoveWorld,
     weapon: WeaponId,
     owner: usize,
     center: Vec3,
-    skip: Option<usize>,
+    skip: Option<CombatTarget>,
     events: &mut Vec<WeaponEvent>,
 ) {
     let def = weapon.def();
@@ -201,7 +328,7 @@ fn splash(
         return;
     }
     for (index, player) in players.iter_mut().enumerate() {
-        if !player.alive || Some(index) == skip {
+        if !player.alive || skip.is_some_and(|target| target == CombatTarget::Player(index)) {
             continue;
         }
         let bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
@@ -244,39 +371,110 @@ fn splash(
             });
         }
     }
+    for enemy in enemies.iter_mut() {
+        if !enemy.active() || skip.is_some_and(|target| target == CombatTarget::Enemy(enemy.id)) {
+            continue;
+        }
+        let bounds = enemy.bounds();
+        let nearest =
+            Vec3::from_fn(|axis| center[axis].clamp(bounds.mins[axis], bounds.maxs[axis]));
+        let distance = (nearest - center).length();
+        if distance >= def.splash_radius {
+            continue;
+        }
+        if world
+            .trace(
+                center,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                bounds.center(),
+                CONTENTS_SOLID,
+            )
+            .fraction
+            < 1.0
+        {
+            continue;
+        }
+        let fraction = 1.0 - distance / def.splash_radius;
+        let damage = (def.damage * fraction).max(def.splash_min_damage);
+        if damage > 0.0 {
+            enemy.apply_damage(damage);
+            events.push(WeaponEvent::EnemyDamage {
+                victim: enemy.id,
+                attacker: owner,
+                weapon,
+                amount: damage,
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn detonate(
     players: &mut [Combatant],
+    enemies: &mut [EnemyCombatant],
     world: &dyn PmoveWorld,
     weapon: WeaponId,
     owner: usize,
     point: Vec3,
     normal: Vec3,
     direction: Vec3,
-    victim: Option<usize>,
+    victim: Option<CombatTarget>,
     events: &mut Vec<WeaponEvent>,
 ) {
     let def = weapon.def();
-    if let Some(index) = victim {
-        push(&mut players[index], direction, def.knockback);
-        events.push(WeaponEvent::Damage {
-            victim: index,
-            attacker: owner,
-            weapon,
-            amount: def.damage,
-        });
+    match victim {
+        Some(CombatTarget::Player(index)) => {
+            if let Some(player) = players.get_mut(index) {
+                push(player, direction, def.knockback);
+                events.push(WeaponEvent::Damage {
+                    victim: index,
+                    attacker: owner,
+                    weapon,
+                    amount: def.damage,
+                });
+            }
+            events.push(WeaponEvent::Impact {
+                weapon,
+                origin: point,
+                normal,
+                victim: Some(index),
+            });
+        }
+        Some(CombatTarget::Enemy(id)) => {
+            if let Some(enemy) = enemies
+                .iter_mut()
+                .find(|enemy| enemy.id == id && enemy.active())
+            {
+                enemy.apply_damage(def.damage);
+                events.push(WeaponEvent::EnemyDamage {
+                    victim: id,
+                    attacker: owner,
+                    weapon,
+                    amount: def.damage,
+                });
+            }
+            events.push(WeaponEvent::EnemyImpact {
+                weapon,
+                origin: point,
+                normal,
+                victim: id,
+            });
+        }
+        None => {
+            events.push(WeaponEvent::Impact {
+                weapon,
+                origin: point,
+                normal,
+                victim: None,
+            });
+        }
     }
-    events.push(WeaponEvent::Impact {
-        weapon,
-        origin: point,
-        normal,
-        victim,
-    });
     // Back the blast off the surface so it is not centered inside the wall.
     let center = point + normal;
-    splash(players, world, weapon, owner, center, victim, events);
+    splash_targets(
+        players, enemies, world, weapon, owner, center, victim, events,
+    );
 }
 
 impl Weapons {
@@ -305,15 +503,29 @@ impl Weapons {
         tick: u64,
         dt_ms: u32,
     ) -> Vec<WeaponEvent> {
-        let mut events = self.step_players(players, world, seed, tick, dt_ms);
-        self.step_projectiles(players, world, dt_ms, &mut events);
+        let mut enemies = [];
+        self.step_with_enemies(players, &mut enemies, world, seed, tick, dt_ms)
+    }
+
+    /// Advances weapons and projectiles with an authoritative enemy target snapshot.
+    pub fn step_with_enemies(
+        &mut self,
+        players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
+        world: &dyn PmoveWorld,
+        seed: u64,
+        tick: u64,
+        dt_ms: u32,
+    ) -> Vec<WeaponEvent> {
+        let mut events = self.step_players_with_enemies(players, enemies, world, seed, tick, dt_ms);
+        self.step_projectiles_with_enemies(players, enemies, world, dt_ms, &mut events);
         events
     }
 
-    /// Advances player weapons and appends any projectiles they fire.
-    pub(crate) fn step_players(
+    pub(crate) fn step_players_with_enemies(
         &mut self,
         players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
         world: &dyn PmoveWorld,
         seed: u64,
         tick: u64,
@@ -321,14 +533,25 @@ impl Weapons {
     ) -> Vec<WeaponEvent> {
         let mut events = Vec::new();
         for index in 0..players.len() {
-            self.step_player(players, world, index, seed, tick, dt_ms, &mut events);
+            self.step_player(
+                players,
+                enemies,
+                world,
+                index,
+                seed,
+                tick,
+                dt_ms,
+                &mut events,
+            );
         }
         events
     }
+
     #[allow(clippy::too_many_arguments)]
     fn step_player(
         &mut self,
         players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
         world: &dyn PmoveWorld,
         index: usize,
         seed: u64,
@@ -369,12 +592,14 @@ impl Weapons {
         player.inventory.spend_shot(weapon);
         player.inventory.begin_refire();
         let mut rng = Rng::substream(seed, tick, RNG_PURPOSE_FIRE + index as u32);
-        self.fire(players, world, index, weapon, &mut rng, events);
+        self.fire(players, enemies, world, index, weapon, &mut rng, events);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fire(
         &mut self,
         players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
         world: &dyn PmoveWorld,
         index: usize,
         weapon: WeaponId,
@@ -392,7 +617,7 @@ impl Weapons {
         });
         if def.is_projectile() {
             let spawn_end = start + forward * PROJECTILE_PRESTEP;
-            let spawn_hit = sweep(players, world, index, start, spawn_end);
+            let spawn_hit = sweep_targets(players, enemies, world, index, start, spawn_end);
             let mut origin = spawn_hit.point;
             let mut velocity = forward * def.speed;
             if spawn_hit.fraction < 1.0 {
@@ -403,6 +628,7 @@ impl Weapons {
                 } else {
                     detonate(
                         players,
+                        enemies,
                         world,
                         weapon,
                         index,
@@ -450,57 +676,97 @@ impl Weapons {
         for _ in 0..def.projectiles_per_shot.max(1) {
             let (r, u) = (signed(rng) * def.spread, signed(rng) * def.v_spread);
             let end = start + forward * range + right * r + up * u;
-            let hit = sweep(players, world, index, start, end);
+            let hit = sweep_targets(players, enemies, world, index, start, end);
             events.push(WeaponEvent::Tracer {
                 player: index,
                 weapon,
                 from: start,
                 to: hit.point,
             });
-            if let Some(victim) = hit.victim {
-                push(
-                    &mut players[victim],
-                    (end - start).normalized_or(Vec3::Z),
-                    def.knockback,
-                );
-                events.push(WeaponEvent::Damage {
-                    victim,
-                    attacker: index,
-                    weapon,
-                    amount: def.damage,
-                });
-            }
-            if hit.fraction < 1.0 {
-                events.push(WeaponEvent::Impact {
-                    weapon,
-                    origin: hit.point,
-                    normal: hit.normal,
-                    victim: hit.victim,
-                });
+            match hit.victim {
+                Some(CombatTarget::Player(victim)) => {
+                    if let Some(player) = players.get_mut(victim) {
+                        push(player, (end - start).normalized_or(Vec3::Z), def.knockback);
+                        events.push(WeaponEvent::Damage {
+                            victim,
+                            attacker: index,
+                            weapon,
+                            amount: def.damage,
+                        });
+                        if hit.fraction < 1.0 {
+                            events.push(WeaponEvent::Impact {
+                                weapon,
+                                origin: hit.point,
+                                normal: hit.normal,
+                                victim: Some(victim),
+                            });
+                        }
+                    }
+                }
+                Some(CombatTarget::Enemy(victim)) => {
+                    if let Some(enemy) = enemies
+                        .iter_mut()
+                        .find(|enemy| enemy.id == victim && enemy.active())
+                    {
+                        enemy.apply_damage(def.damage);
+                        events.push(WeaponEvent::EnemyDamage {
+                            victim,
+                            attacker: index,
+                            weapon,
+                            amount: def.damage,
+                        });
+                    }
+                    if hit.fraction < 1.0 {
+                        events.push(WeaponEvent::EnemyImpact {
+                            weapon,
+                            origin: hit.point,
+                            normal: hit.normal,
+                            victim,
+                        });
+                    }
+                }
+                None => {
+                    if hit.fraction < 1.0 {
+                        events.push(WeaponEvent::Impact {
+                            weapon,
+                            origin: hit.point,
+                            normal: hit.normal,
+                            victim: None,
+                        });
+                    }
+                }
             }
         }
     }
 
-    fn step_projectiles(
+    fn step_projectiles_with_enemies(
         &mut self,
         players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
         world: &dyn PmoveWorld,
         dt_ms: u32,
         events: &mut Vec<WeaponEvent>,
     ) {
         let mut alive = Vec::with_capacity(self.projectiles.len());
         for mut projectile in std::mem::take(&mut self.projectiles) {
-            if Self::step_projectile(&mut projectile, players, world, dt_ms, events) {
+            if Self::step_projectile_with_enemies(
+                &mut projectile,
+                players,
+                enemies,
+                world,
+                dt_ms,
+                events,
+            ) {
                 alive.push(projectile);
             }
         }
         self.projectiles = alive;
     }
 
-    /// Advances one projectile, returning whether it remains in flight.
-    pub(crate) fn step_projectile(
+    pub(crate) fn step_projectile_with_enemies(
         projectile: &mut Projectile,
         players: &mut [Combatant],
+        enemies: &mut [EnemyCombatant],
         world: &dyn PmoveWorld,
         dt_ms: u32,
         events: &mut Vec<WeaponEvent>,
@@ -513,7 +779,14 @@ impl Weapons {
             projectile.velocity[2] -= GRENADE_GRAVITY * dt;
         }
         let end = projectile.origin + projectile.velocity * dt;
-        let hit = sweep(players, world, projectile.owner, projectile.origin, end);
+        let hit = sweep_targets(
+            players,
+            enemies,
+            world,
+            projectile.owner,
+            projectile.origin,
+            end,
+        );
         let direction = projectile.velocity.normalized_or(Vec3::Z);
         if hit.fraction < 1.0 {
             if hit.victim.is_none() && grenade {
@@ -524,6 +797,7 @@ impl Weapons {
             } else {
                 detonate(
                     players,
+                    enemies,
                     world,
                     projectile.weapon,
                     projectile.owner,
@@ -546,6 +820,7 @@ impl Weapons {
         if projectile.age_ms >= lifetime.min(MAX_PROJECTILE_AGE_MS) {
             detonate(
                 players,
+                enemies,
                 world,
                 projectile.weapon,
                 projectile.owner,
@@ -692,6 +967,164 @@ mod tests {
     }
 
     #[test]
+    fn electrobolt_hits_the_nearest_active_enemy_with_a_typed_victim() {
+        let mut players = [player(Vec3::ZERO, Electrobolt, 10)];
+        let mut enemies = [EnemyCombatant::new(7, Vec3::new(300.0, 0.0, 0.0), 100.0)];
+        let mut weapons = Weapons::default();
+        for tick in 0..10 {
+            weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, tick, 8);
+        }
+        players[0].input.fire = true;
+        let events = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WeaponEvent::EnemyDamage {
+                victim: 7,
+                attacker: 0,
+                amount,
+                ..
+            } if *amount == 70.0
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WeaponEvent::EnemyImpact {
+                victim: 7,
+                weapon: Electrobolt,
+                ..
+            }
+        )));
+        assert_eq!(enemies[0].health, 30.0);
+        assert!(matches!(
+            events[0].victim(),
+            None | Some(CombatTarget::Player(_)) | Some(CombatTarget::Enemy(_))
+        ));
+    }
+
+    #[test]
+    fn enemy_nearest_hit_is_not_occluded_by_a_wall() {
+        let mut players = [player(Vec3::ZERO, Electrobolt, 10)];
+        let mut enemies = [EnemyCombatant::new(8, Vec3::new(900.0, 0.0, 0.0), 100.0)];
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+        let events = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::EnemyDamage { victim: 8, .. }))
+        );
+    }
+
+    #[test]
+    fn a_wall_occludes_an_enemy_behind_it() {
+        let mut players = [player(Vec3::ZERO, Electrobolt, 10)];
+        let mut enemies = [EnemyCombatant::new(9, Vec3::new(1100.0, 0.0, 0.0), 100.0)];
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+        let events = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::EnemyDamage { victim: 9, .. }))
+        );
+        assert_eq!(enemies[0].health, 100.0);
+    }
+
+    #[test]
+    fn projectile_prestep_directly_hits_an_enemy() {
+        let mut players = [player(Vec3::ZERO, RocketLauncher, 5)];
+        let mut enemies = [EnemyCombatant::new(11, Vec3::new(60.0, 0.0, 0.0), 100.0)];
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+        let events = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WeaponEvent::EnemyDamage {
+                victim: 11,
+                amount,
+                ..
+            } if *amount == 90.0
+        )));
+        assert_eq!(enemies[0].health, 10.0);
+        assert!(weapons.projectiles().is_empty());
+    }
+
+    #[test]
+    fn moving_projectile_hits_an_enemy() {
+        let mut players = [player(Vec3::ZERO, RocketLauncher, 5)];
+        let mut enemies = [EnemyCombatant::new(12, Vec3::new(300.0, 0.0, 0.0), 100.0)];
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+        let mut all = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(
+            all.iter()
+                .any(|event| matches!(event, WeaponEvent::Projectile { .. }))
+        );
+        players[0].input.fire = false;
+        for tick in 12..100 {
+            all.extend(weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, tick, 8));
+            if !enemies[0].active() {
+                break;
+            }
+        }
+        assert_eq!(enemies[0].health, 10.0);
+        assert!(all.iter().any(|event| matches!(
+            event,
+            WeaponEvent::EnemyDamage { victim: 12, amount, .. } if *amount == 90.0
+        )));
+    }
+
+    #[test]
+    fn enemy_splash_falls_off_and_respects_los() {
+        let mut players = [player(Vec3::ZERO, Machinegun, 0)];
+        let mut enemies = [
+            EnemyCombatant::new(13, Vec3::new(60.0, 0.0, 0.0), 100.0),
+            EnemyCombatant::new(14, Vec3::new(1100.0, 0.0, 0.0), 100.0),
+        ];
+        let mut events = Vec::new();
+        splash_targets(
+            &mut players,
+            &mut enemies,
+            &Wall,
+            RocketLauncher,
+            0,
+            Vec3::new(-30.0, 0.0, 0.0),
+            None,
+            &mut events,
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            WeaponEvent::EnemyDamage { victim: 13, amount, .. } if *amount > 0.0
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::EnemyDamage { victim: 14, .. }))
+        );
+        assert!(enemies[0].health < 100.0);
+        assert_eq!(enemies[1].health, 100.0);
+    }
+
+    #[test]
+    fn dead_enemy_is_not_targetable() {
+        let mut players = [player(Vec3::ZERO, Electrobolt, 10)];
+        let mut enemies = [EnemyCombatant::new(10, Vec3::new(300.0, 0.0, 0.0), 100.0)];
+        enemies[0].apply_damage(100.0);
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+        let events = weapons.step_with_enemies(&mut players, &mut enemies, &Wall, 1, 11, 8);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::EnemyDamage { victim: 10, .. }))
+        );
+    }
+
+    #[test]
     fn hitscan_stops_at_the_wall() {
         let mut players = [player(Vec3::new(500.0, 0.0, 0.0), Electrobolt, 10)];
         let mut weapons = Weapons::default();
@@ -787,8 +1220,9 @@ mod tests {
             player(Vec3::new(60.0, 0.0, 0.0), Machinegun, 0),
         ];
         let mut events = Vec::new();
-        splash(
+        splash_targets(
             &mut players,
+            &mut [],
             &Wall,
             RocketLauncher,
             0,

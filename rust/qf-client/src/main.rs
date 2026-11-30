@@ -111,6 +111,13 @@ impl ClientSim {
         }
     }
 
+    fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
+        match self {
+            Self::Bomb(bomb) => bomb.enemy_views(),
+            Self::Freeplay(sim) => sim.enemy_views(),
+        }
+    }
+
     fn speaker_sounds(&self) -> Vec<String> {
         match self {
             Self::Bomb(bomb) => bomb.speaker_sounds(),
@@ -1466,14 +1473,29 @@ impl ApplicationHandler for App {
                         model_render::sample_prop_light(&self.bsp.lightgrid, dynamic.origin);
                     for model in dynamic.models {
                         dynamic_props.push(model_render::DynamicProp {
+                            stable_id: dynamic.id,
                             model: model.model,
+                            skin: None,
                             attach_to_tag: model.attach_to_tag,
                             origin: dynamic.origin,
                             yaw_degrees: dynamic.yaw_degrees,
                             animated: model.animated,
+                            visible: true,
                             light,
                         });
                     }
+                }
+                for enemy in self.simulation.enemy_views() {
+                    let light = model_render::sample_prop_light(&self.bsp.lightgrid, enemy.origin);
+                    dynamic_props.push(model_render::DynamicProp::enemy(
+                        enemy.id,
+                        enemy.model.model,
+                        enemy.skin,
+                        enemy.origin,
+                        enemy.yaw_degrees,
+                        enemy.visible,
+                        light,
+                    ));
                 }
                 if let Some(r) = &mut self.renderer {
                     r.set_entities_visible(&frame.visibility);

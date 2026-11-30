@@ -88,6 +88,10 @@ impl LocalSim {
         self.sim.dynamic_models()
     }
 
+    pub fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
+        self.sim.enemies()
+    }
+
     pub fn speaker_sounds(&self) -> Vec<String> {
         self.sim.speaker_sounds()
     }

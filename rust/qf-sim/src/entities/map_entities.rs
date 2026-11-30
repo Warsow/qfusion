@@ -11,7 +11,8 @@ use qf_math::{Vec3, ViewAngles};
 use qf_content::bsp::entities::Entity;
 
 use super::components::{
-    self, Classname, DynamicModelId, EntityAssets, EntityVisible, Level, LumpIndex, MoverSoundComp,
+    self, Classname, DynamicModelId, EnemyAssets, EnemyCombat, EnemyHitbox, EnemyId,
+    EnemyPlacement, EnemyVisible, EntityAssets, EntityVisible, Level, LumpIndex, MoverSoundComp,
     Occupants, Placement, Registry, SpeakerComp, TouchKind,
 };
 use super::hash;
@@ -26,7 +27,9 @@ use super::{
 };
 use crate::combat::{Inventory, PlayerInput, Projectile, WeaponEvent};
 use crate::movement::player::StepError;
-use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent, TouchContext};
+use crate::movement::pmove::{
+    PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveState, PmoveWorld, PredictedEvent, TouchContext,
+};
 use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
 
 pub struct MapEntities {
@@ -275,6 +278,195 @@ impl MapEntities {
             .collect();
         models.sort_unstable_by_key(|model| model.id);
         models
+    }
+
+    /// Spawns or replaces a fixed-position enemy under a stable script-facing ID.
+    pub fn set_enemy(&mut self, id: u32, spec: impl Into<super::EnemySpec>) -> bool {
+        let mut spec = spec.into();
+        spec.model.model = spec.model.model.trim().to_owned();
+        spec.skin = spec
+            .skin
+            .map(|skin| skin.trim().to_owned())
+            .filter(|skin| !skin.is_empty());
+        let model_path = spec.model.model.to_ascii_lowercase();
+        let iqm = model_path.ends_with(".iqm");
+        let md3 = model_path.ends_with(".md3");
+        if !spec.origin[0].is_finite()
+            || !spec.origin[1].is_finite()
+            || !spec.origin[2].is_finite()
+            || !spec.yaw_degrees.is_finite()
+            || !spec.health.is_finite()
+            || (!iqm && !md3)
+            || (md3 && spec.skin.is_some())
+            || spec
+                .skin
+                .as_deref()
+                .is_some_and(|skin| !skin.to_ascii_lowercase().ends_with(".skin"))
+        {
+            return false;
+        }
+
+        let health = spec.health.max(0.0);
+        let alive = health > 0.0;
+        let existing = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &EnemyId)>()
+            .iter(&self.world)
+            .find_map(|(entity, enemy)| (enemy.0 == id).then_some(entity));
+        let bundle = (
+            EnemyId(id),
+            EnemyPlacement {
+                origin: spec.origin,
+                yaw_degrees: spec.yaw_degrees,
+            },
+            EnemyHitbox {
+                mins: PLAYER_STAND_MINS,
+                maxs: PLAYER_STAND_MAXS,
+            },
+            EnemyCombat {
+                health,
+                max_health: health,
+                alive,
+                damage_active: alive,
+            },
+            EnemyVisible(true),
+            EnemyAssets {
+                model: spec.model,
+                skin: spec.skin,
+            },
+        );
+        match existing {
+            Some(entity) => {
+                self.world.entity_mut(entity).insert(bundle);
+            }
+            None => {
+                self.world.spawn(bundle);
+            }
+        }
+        true
+    }
+
+    /// Convenience for the default Viciious model and skin.
+    pub fn set_enemy_at(&mut self, id: u32, origin: Vec3, yaw_degrees: f32, health: f32) -> bool {
+        self.set_enemy(id, super::EnemySpec::player(origin, yaw_degrees, health))
+    }
+
+    /// Convenience for an explicit model and optional skin.
+    pub fn set_enemy_with_model(
+        &mut self,
+        id: u32,
+        origin: Vec3,
+        yaw_degrees: f32,
+        health: f32,
+        model: EntityModelReference,
+        skin: Option<String>,
+    ) -> bool {
+        self.set_enemy(
+            id,
+            super::EnemySpec::with_model(origin, yaw_degrees, health, model, skin),
+        )
+    }
+
+    /// Removes an enemy by stable ID.
+    pub fn clear_enemy(&mut self, id: u32) -> bool {
+        let existing = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &EnemyId)>()
+            .iter(&self.world)
+            .find_map(|(entity, enemy)| (enemy.0 == id).then_some(entity));
+        match existing {
+            Some(entity) => {
+                self.world.despawn(entity);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Changes presentation visibility without changing combat damageability.
+    pub fn set_enemy_visible(&mut self, id: u32, visible: bool) -> bool {
+        let existing = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &EnemyId)>()
+            .iter(&self.world)
+            .find_map(|(entity, enemy)| (enemy.0 == id).then_some(entity));
+        let Some(entity) = existing else {
+            return false;
+        };
+        self.world.entity_mut(entity).insert(EnemyVisible(visible));
+        true
+    }
+
+    pub fn enemy_health(&self, id: u32) -> Option<f32> {
+        let mut query = self.world.try_query::<(&EnemyId, &EnemyCombat)>()?;
+        query
+            .iter(&self.world)
+            .find_map(|(enemy, combat)| (enemy.0 == id).then_some(combat.health))
+    }
+
+    pub fn enemy_alive(&self, id: u32) -> bool {
+        let Some(mut query) = self.world.try_query::<(&EnemyId, &EnemyCombat)>() else {
+            return false;
+        };
+        query
+            .iter(&self.world)
+            .find_map(|(enemy, combat)| (enemy.0 == id).then_some(combat.alive))
+            .unwrap_or(false)
+    }
+
+    /// Applies script-originated damage; unknown, dead, or inactive enemies are unchanged.
+    pub fn apply_enemy_damage(&mut self, id: u32, amount: f32) -> Option<f32> {
+        if !amount.is_finite() {
+            return self.enemy_health(id);
+        }
+        let existing = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &EnemyId)>()
+            .iter(&self.world)
+            .find_map(|(entity, enemy)| (enemy.0 == id).then_some(entity));
+        let entity = existing?;
+        let mut combat = self.world.get_mut::<EnemyCombat>(entity)?;
+        if !combat.damage_active || !combat.alive || combat.health <= 0.0 || amount <= 0.0 {
+            return Some(combat.health);
+        }
+        combat.health = (combat.health - amount).max(0.0);
+        if combat.health <= 0.0 {
+            combat.health = 0.0;
+            combat.alive = false;
+            combat.damage_active = false;
+        }
+        Some(combat.health)
+    }
+
+    /// All static enemies in deterministic stable-ID order, including hidden/dead enemies.
+    pub fn enemies(&self) -> Vec<super::EnemyView> {
+        let Some(mut query) = self.world.try_query::<(
+            &EnemyId,
+            &EnemyPlacement,
+            &EnemyCombat,
+            &EnemyVisible,
+            &EnemyAssets,
+        )>() else {
+            return Vec::new();
+        };
+        let mut enemies: Vec<_> = query
+            .iter(&self.world)
+            .map(
+                |(id, placement, combat, visible, assets)| super::EnemyView {
+                    id: id.0,
+                    origin: placement.origin,
+                    yaw_degrees: placement.yaw_degrees,
+                    health: combat.health,
+                    max_health: combat.max_health,
+                    alive: combat.alive,
+                    visible: visible.0,
+                    model: assets.model.clone(),
+                    skin: assets.skin.clone(),
+                },
+            )
+            .collect();
+        enemies.sort_unstable_by_key(|enemy| enemy.id);
+        enemies
     }
 
     /// Classnames present in the map that are not simulated, with counts.

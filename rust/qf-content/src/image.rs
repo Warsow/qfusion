@@ -174,10 +174,39 @@ pub fn find_image(vfs: &Vfs, name: &str) -> Option<String> {
     if name != stem && vfs.exists(&name) {
         return Some(name);
     }
-    EXTENSIONS
-        .iter()
-        .map(|ext| format!("{stem}.{ext}"))
+    let aliases = sky_suffix_aliases(stem);
+    std::iter::once(stem)
+        .chain(aliases.iter().map(String::as_str))
+        .flat_map(|candidate_stem| {
+            EXTENSIONS
+                .iter()
+                .map(move |ext| format!("{candidate_stem}.{ext}"))
+        })
         .find(|candidate| vfs.exists(candidate))
+}
+
+fn sky_suffix_aliases(stem: &str) -> Vec<String> {
+    // Match Warsow/Quake sky sides to cubemap axes:
+    // ft=+X, bk=-X, lf=+Y, rt=-Y, up=+Z, dn=-Z.
+    const PAIRS: [(&str, &str); 12] = [
+        ("_ft", "_px"),
+        ("_px", "_ft"),
+        ("_bk", "_nx"),
+        ("_nx", "_bk"),
+        ("_lf", "_py"),
+        ("_py", "_lf"),
+        ("_rt", "_ny"),
+        ("_ny", "_rt"),
+        ("_up", "_pz"),
+        ("_pz", "_up"),
+        ("_dn", "_nz"),
+        ("_nz", "_dn"),
+    ];
+
+    PAIRS
+        .iter()
+        .filter_map(|&(from, to)| stem.strip_suffix(from).map(|base| format!("{base}{to}")))
+        .collect()
 }
 
 /// Engine-provided images referenced by shaders: `$whiteimage`/`*white`, `$blackimage`/`*black`
@@ -531,6 +560,51 @@ mod tests {
             load_image(&vfs, "nope"),
             Err(ImageError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn sky_suffix_aliases_resolve_in_both_conventions() {
+        let dir = std::env::temp_dir().join(format!("qf-sky-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let pairs = [
+            ("ft", "px"),
+            ("bk", "nx"),
+            ("lf", "py"),
+            ("rt", "ny"),
+            ("up", "pz"),
+            ("dn", "nz"),
+        ];
+
+        for (from, to) in pairs {
+            let sky = dir.join("textures/emtown/sky");
+            std::fs::create_dir_all(&sky).unwrap();
+            let old = sky.join(format!("cube_{from}.tga"));
+            let new = sky.join(format!("cube_{to}.tga"));
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::remove_file(&new);
+            std::fs::write(&new, []).unwrap();
+
+            let mut vfs = Vfs::new();
+            vfs.mount_dir(&dir);
+            assert_eq!(
+                find_image(&vfs, &format!("textures/emtown/sky/cube_{from}")),
+                Some(format!("textures/emtown/sky/cube_{to}.tga"))
+            );
+
+            let _ = std::fs::remove_file(&new);
+            std::fs::write(&old, []).unwrap();
+            let mut vfs = Vfs::new();
+            vfs.mount_dir(&dir);
+            assert_eq!(
+                find_image(&vfs, &format!("textures/emtown/sky/cube_{to}")),
+                Some(format!("textures/emtown/sky/cube_{from}.tga"))
+            );
+
+            let _ = std::fs::remove_file(&old);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -45,6 +45,44 @@ pub(crate) struct MoverSoundComp(pub crate::sound::MoverSound);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DynamicModelId(pub u32);
 
+/// Stable script-facing identifier for an authoritative static enemy.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EnemyId(pub u32);
+
+/// Fixed position and yaw of a static enemy.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnemyPlacement {
+    pub origin: Vec3,
+    pub yaw_degrees: f32,
+}
+
+/// Canonical standing-player combat AABB, stored locally at origin + mins/maxs.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnemyHitbox {
+    pub mins: Vec3,
+    pub maxs: Vec3,
+}
+
+/// Authoritative health and damageability of a static enemy.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EnemyCombat {
+    pub health: f32,
+    pub max_health: f32,
+    pub alive: bool,
+    pub damage_active: bool,
+}
+
+/// Visual-only visibility. This never changes combat damageability.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EnemyVisible(pub bool);
+
+/// Model and optional skin reference for static enemy presentation.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnemyAssets {
+    pub model: EntityModelReference,
+    pub skin: Option<String>,
+}
+
 /// Stable engine-facing player slot. Shared by physics and gametype entities,
 /// so there is no separate roster entity per player.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

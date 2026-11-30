@@ -14,7 +14,9 @@ use qf_content::assets::AssetReference;
 use qf_math::Vec3;
 use qf_math::ViewAngles;
 
-use super::entities::{BrushModels, MapEntities, MoverPose, ProjectileView, TriggerEvent};
+use super::entities::{
+    BrushModels, EnemySpec, EnemyView, MapEntities, MoverPose, ProjectileView, TriggerEvent,
+};
 use super::movement::player::{StepError, TICK_DURATION};
 use super::movement::pmove::{PmoveWorld, PredictedEvent};
 use super::movement::walk::{WalkCommand, WalkPlayer};
@@ -77,6 +79,7 @@ pub struct PlayerView {
 pub struct SimView {
     pub tick: u64,
     pub players: Vec<PlayerView>,
+    pub enemies: Vec<EnemyView>,
     pub movers: Vec<MoverPose>,
     pub projectiles: Vec<Projectile>,
     pub projectile_views: Vec<ProjectileView>,
@@ -95,6 +98,19 @@ pub enum LogOp {
     Weapon(u8, PlayerInput),
     Alive(u8, bool),
     Noclip(u8, bool),
+    SetEnemy {
+        id: u32,
+        spec: EnemySpec,
+    },
+    ClearEnemy(u32),
+    SetEnemyVisible {
+        id: u32,
+        visible: bool,
+    },
+    ApplyEnemyDamage {
+        id: u32,
+        amount: f32,
+    },
     /// A tick ran; the state hash after it.
     Tick(u64),
 }
@@ -153,6 +169,18 @@ impl SimLog {
                 LogOp::Weapon(slot, input) => sim.push_weapon_input(*slot, *input),
                 LogOp::Alive(slot, alive) => sim.set_alive(*slot, *alive),
                 LogOp::Noclip(slot, noclip) => sim.set_noclip(*slot, *noclip),
+                LogOp::SetEnemy { id, spec } => {
+                    sim.set_enemy(*id, spec.clone());
+                }
+                LogOp::ClearEnemy(id) => {
+                    sim.clear_enemy(*id);
+                }
+                LogOp::SetEnemyVisible { id, visible } => {
+                    sim.set_enemy_visible(*id, *visible);
+                }
+                LogOp::ApplyEnemyDamage { id, amount } => {
+                    sim.apply_enemy_damage(*id, *amount);
+                }
                 LogOp::Tick(expected) => {
                     sim.tick(collision, models).map_err(SimReplayError::Step)?;
                     if sim.state_hash() != *expected {
@@ -281,6 +309,62 @@ impl Sim {
         self.map.set_alive(slot, alive);
     }
 
+    /// Spawns or replaces a fixed-position enemy with a stable script-facing ID.
+    pub fn set_enemy(&mut self, id: u32, spec: impl Into<EnemySpec>) -> bool {
+        let spec = spec.into();
+        self.record(LogOp::SetEnemy {
+            id,
+            spec: spec.clone(),
+        });
+        self.map.set_enemy(id, spec)
+    }
+
+    pub fn set_enemy_at(&mut self, id: u32, origin: Vec3, yaw_degrees: f32, health: f32) -> bool {
+        self.set_enemy(id, EnemySpec::player(origin, yaw_degrees, health))
+    }
+
+    pub fn set_enemy_with_model(
+        &mut self,
+        id: u32,
+        origin: Vec3,
+        yaw_degrees: f32,
+        health: f32,
+        model: qf_content::assets::EntityModelReference,
+        skin: Option<String>,
+    ) -> bool {
+        self.set_enemy(
+            id,
+            EnemySpec::with_model(origin, yaw_degrees, health, model, skin),
+        )
+    }
+
+    pub fn clear_enemy(&mut self, id: u32) -> bool {
+        self.record(LogOp::ClearEnemy(id));
+        self.map.clear_enemy(id)
+    }
+
+    pub fn set_enemy_visible(&mut self, id: u32, visible: bool) -> bool {
+        self.record(LogOp::SetEnemyVisible { id, visible });
+        self.map.set_enemy_visible(id, visible)
+    }
+
+    pub fn enemy_health(&self, id: u32) -> Option<f32> {
+        self.map.enemy_health(id)
+    }
+
+    pub fn enemy_alive(&self, id: u32) -> bool {
+        self.map.enemy_alive(id)
+    }
+
+    pub fn apply_enemy_damage(&mut self, id: u32, amount: f32) -> Option<f32> {
+        self.record(LogOp::ApplyEnemyDamage { id, amount });
+        self.map.apply_enemy_damage(id, amount)
+    }
+
+    pub fn enemies(&self) -> Vec<EnemyView> {
+        self.map.enemies()
+    }
+
     pub fn set_noclip(&mut self, slot: u8, noclip: bool) {
         self.record(LogOp::Noclip(slot, noclip));
         self.map.set_noclip(slot, noclip);
@@ -349,6 +433,7 @@ impl Sim {
         SimView {
             tick: self.map.tick(),
             players,
+            enemies: self.map.enemies(),
             movers: self.map.mover_poses(),
             projectiles: projectile_views
                 .iter()

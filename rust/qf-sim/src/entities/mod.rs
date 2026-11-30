@@ -79,6 +79,149 @@ pub struct DynamicModelView {
     pub models: Vec<qf_content::assets::EntityModelReference>,
 }
 
+pub const DEFAULT_ENEMY_MODEL: &str = qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL;
+pub const DEFAULT_ENEMY_SKIN: &str = qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN;
+
+/// Authoritative construction state for a fixed-position enemy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnemySpec {
+    pub origin: qf_math::Vec3,
+    pub yaw_degrees: f32,
+    pub health: f32,
+    pub model: qf_content::assets::EntityModelReference,
+    pub skin: Option<String>,
+}
+
+impl EnemySpec {
+    pub fn player(origin: qf_math::Vec3, yaw_degrees: f32, health: f32) -> Self {
+        Self {
+            origin,
+            yaw_degrees,
+            health,
+            model: qf_content::assets::EntityModelReference {
+                model: DEFAULT_ENEMY_MODEL.to_owned(),
+                attach_to_tag: None,
+                animated: false,
+            },
+            skin: Some(DEFAULT_ENEMY_SKIN.to_owned()),
+        }
+    }
+
+    pub fn with_model(
+        origin: qf_math::Vec3,
+        yaw_degrees: f32,
+        health: f32,
+        model: qf_content::assets::EntityModelReference,
+        skin: Option<String>,
+    ) -> Self {
+        Self {
+            origin,
+            yaw_degrees,
+            health,
+            model,
+            skin,
+        }
+    }
+}
+
+impl From<(qf_math::Vec3, f32, f32)> for EnemySpec {
+    fn from((origin, yaw_degrees, health): (qf_math::Vec3, f32, f32)) -> Self {
+        Self::player(origin, yaw_degrees, health)
+    }
+}
+
+impl From<(qf_math::Vec3, f32, u32)> for EnemySpec {
+    fn from((origin, yaw_degrees, health): (qf_math::Vec3, f32, u32)) -> Self {
+        Self::player(origin, yaw_degrees, health as f32)
+    }
+}
+
+impl From<(qf_math::Vec3, f32, i32)> for EnemySpec {
+    fn from((origin, yaw_degrees, health): (qf_math::Vec3, f32, i32)) -> Self {
+        Self::player(origin, yaw_degrees, health as f32)
+    }
+}
+
+impl
+    From<(
+        qf_math::Vec3,
+        f32,
+        f32,
+        qf_content::assets::EntityModelReference,
+        Option<String>,
+    )> for EnemySpec
+{
+    fn from(
+        (origin, yaw_degrees, health, model, skin): (
+            qf_math::Vec3,
+            f32,
+            f32,
+            qf_content::assets::EntityModelReference,
+            Option<String>,
+        ),
+    ) -> Self {
+        Self::with_model(origin, yaw_degrees, health, model, skin)
+    }
+}
+
+impl
+    From<(
+        qf_math::Vec3,
+        f32,
+        u32,
+        qf_content::assets::EntityModelReference,
+        Option<String>,
+    )> for EnemySpec
+{
+    fn from(
+        (origin, yaw_degrees, health, model, skin): (
+            qf_math::Vec3,
+            f32,
+            u32,
+            qf_content::assets::EntityModelReference,
+            Option<String>,
+        ),
+    ) -> Self {
+        Self::with_model(origin, yaw_degrees, health as f32, model, skin)
+    }
+}
+
+impl
+    From<(
+        qf_math::Vec3,
+        f32,
+        i32,
+        qf_content::assets::EntityModelReference,
+        Option<String>,
+    )> for EnemySpec
+{
+    fn from(
+        (origin, yaw_degrees, health, model, skin): (
+            qf_math::Vec3,
+            f32,
+            i32,
+            qf_content::assets::EntityModelReference,
+            Option<String>,
+        ),
+    ) -> Self {
+        Self::with_model(origin, yaw_degrees, health as f32, model, skin)
+    }
+}
+
+/// Deterministic read-only snapshot of a static enemy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnemyView {
+    pub id: u32,
+    pub origin: qf_math::Vec3,
+    pub yaw_degrees: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub alive: bool,
+    pub visible: bool,
+    pub model: qf_content::assets::EntityModelReference,
+    pub skin: Option<String>,
+}
+
 pub const DEFAULT_LEVEL_GRAVITY: f32 = 850.0;
 
 /// Brush movers stepped by [`MapEntities::step_movers`].

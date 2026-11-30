@@ -140,6 +140,126 @@ fn record_texture_copies(
     }
 }
 
+fn resize_nearest(image: &Rgba8Image, width: u32, height: u32) -> Rgba8Image {
+    if image.width == width && image.height == height {
+        return image.clone();
+    }
+
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height as usize {
+        let src_y = y * image.height as usize / height as usize;
+        for x in 0..width as usize {
+            let src_x = x * image.width as usize / width as usize;
+            let src = (src_y * image.width as usize + src_x) * 4;
+            let dst = (y * width as usize + x) * 4;
+            pixels[dst..dst + 4].copy_from_slice(&image.pixels[src..src + 4]);
+        }
+    }
+    Rgba8Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+pub fn upload_cubemap(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    faces: &[Rgba8Image; 6],
+) -> wgpu::TextureView {
+    let width = faces.iter().map(|face| face.width).max().unwrap_or(1);
+    let height = faces.iter().map(|face| face.height).max().unwrap_or(1);
+    let faces: [Rgba8Image; 6] = std::array::from_fn(|i| resize_nearest(&faces[i], width, height));
+
+    let row_bytes = u64::from(width)
+        .checked_mul(4)
+        .expect("cubemap row size overflow");
+    let padded_row_bytes = align_up(row_bytes, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+    let face_size = align_up(
+        padded_row_bytes * u64::from(height),
+        wgpu::COPY_BUFFER_ALIGNMENT,
+    );
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cubemap staging"),
+        size: face_size * 6,
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = staging
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("cubemap staging buffer is mapped");
+        mapped.slice(..).fill(0);
+        for (face_index, face) in faces.iter().enumerate() {
+            let face_offset = face_index as u64 * face_size;
+            for row in 0..height as usize {
+                let src = row * row_bytes as usize;
+                let dst = face_offset as usize + row * padded_row_bytes as usize;
+                mapped
+                    .slice(dst..dst + row_bytes as usize)
+                    .copy_from_slice(&face.pixels[src..src + row_bytes as usize]);
+            }
+        }
+    }
+    staging.unmap();
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cubemap upload"),
+    });
+    for (face_index, _) in faces.iter().enumerate() {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: face_index as u64 * face_size,
+                    bytes_per_row: Some(padded_row_bytes as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: face_index as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    queue.submit([encoder.finish()]);
+
+    let mut view_descriptor = wgpu::TextureViewDescriptor::default();
+    view_descriptor.dimension = Some(wgpu::TextureViewDimension::Cube);
+    view_descriptor.base_array_layer = 0;
+    view_descriptor.array_layer_count = Some(6);
+    texture.create_view(&view_descriptor)
+}
+
 struct StagingChunk {
     buffer: wgpu::Buffer,
     used: u64,

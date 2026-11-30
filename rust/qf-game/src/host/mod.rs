@@ -28,6 +28,7 @@ use self::sandbox::{sandboxed_engine, script_error};
 use self::world::ModelBounds;
 
 pub const TICK_MS: u64 = 8;
+const MAX_ENEMY_DAMAGE_DISPATCHES: usize = 4096;
 
 mod api;
 mod core;
@@ -39,6 +40,16 @@ pub use core::Game;
 pub use event::{GameError, GameEvent};
 pub use sandbox::MAX_HOOK_OPERATIONS;
 pub use world::{GameModels, GameWorld, OwnedBspWorld};
+
+enum DamageDispatch {
+    Player(DamageRequest),
+    Enemy {
+        enemy_id: u32,
+        attacker: i64,
+        amount: f32,
+        remaining_health: f32,
+    },
+}
 
 /// A loaded gametype running against one map.
 pub struct GameHost {
@@ -132,6 +143,7 @@ impl GameHost {
             }),
             events: Vec::new(),
             sim_events: Vec::new(),
+            pending_enemy_damage: Vec::new(),
         })));
         let mut host = Self {
             game,
@@ -157,6 +169,18 @@ impl GameHost {
 
     fn call(&mut self, name: &str, args: impl FuncArgs) -> Result<Dynamic, GameError> {
         profiling::scope!("qf-game::GameHost::call");
+        let result = match self.call_raw(name, args) {
+            Ok(result) => result,
+            Err(error) => {
+                self.game.core().pending_enemy_damage.clear();
+                return Err(error);
+            }
+        };
+        self.flush_pending_enemy_damage()?;
+        Ok(result)
+    }
+
+    fn call_raw(&mut self, name: &str, args: impl FuncArgs) -> Result<Dynamic, GameError> {
         if !self.hooks.contains(name) {
             return Ok(Dynamic::UNIT);
         }
@@ -176,7 +200,7 @@ impl GameHost {
             name,
             args,
         );
-        result.map_err(|error| {
+        let result = result.map_err(|error| {
             self.faults += 1;
             tracing::warn!(hook = name, error = %error, "gametype hook failed");
             let mut core = self.game.core();
@@ -189,7 +213,40 @@ impl GameHost {
                 fields,
             });
             script_error(error)
-        })
+        })?;
+        Ok(result)
+    }
+
+    fn flush_pending_enemy_damage(&mut self) -> Result<(), GameError> {
+        let mut dispatched = 0;
+        let mut pending = std::mem::take(&mut self.game.core().pending_enemy_damage);
+        while !pending.is_empty() {
+            for (enemy_id, attacker, amount, remaining_health) in pending {
+                dispatched += 1;
+                if dispatched > MAX_ENEMY_DAMAGE_DISPATCHES {
+                    self.game.core().pending_enemy_damage.clear();
+                    return Err(script_error(
+                        "enemy damage callbacks exceeded the per-call dispatch limit",
+                    ));
+                }
+                if let Err(error) = self.call_raw(
+                    "on_enemy_damage",
+                    (
+                        self.game.clone(),
+                        enemy_id as i64,
+                        attacker,
+                        f64::from(amount),
+                        f64::from(remaining_health),
+                    ),
+                ) {
+                    self.game.core().pending_enemy_damage.clear();
+                    return Err(error);
+                }
+                self.sync_bomb_world_model();
+            }
+            pending = std::mem::take(&mut self.game.core().pending_enemy_damage);
+        }
+        Ok(())
     }
 
     fn sync_bomb_world_model(&mut self) {
@@ -288,12 +345,18 @@ impl GameHost {
     /// Advances the simulation by one fixed 8 ms tick.
     pub fn tick(&mut self) -> Result<(), GameError> {
         profiling::scope!("qf-game::GameHost::tick");
-        let damage_requests = {
+        let damage_dispatches = {
             let mut core = self.game.core();
+            let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
+            for enemy in core.sim.map_mut().enemies() {
+                if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
+                    enemy_health.insert(enemy.id, health);
+                }
+            }
             let world = core.world.clone();
             let models = core.models.clone();
             core.sim.tick(&*world, &*models).map_err(script_error)?;
-            let mut damage_requests = Vec::new();
+            let mut damage_dispatches = Vec::new();
             for event in core.sim.drain_events() {
                 match &event {
                     SimEvent::Weapon(WeaponEvent::Damage {
@@ -301,12 +364,33 @@ impl GameHost {
                         attacker,
                         amount,
                         ..
-                    }) => damage_requests.push(DamageRequest {
-                        victim: *victim,
-                        attacker: Some(*attacker),
-                        amount: *amount,
-                        cause: DamageCause::Weapon,
-                    }),
+                    }) => {
+                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
+                            victim: *victim,
+                            attacker: Some(*attacker),
+                            amount: *amount,
+                            cause: DamageCause::Weapon,
+                        }));
+                    }
+                    SimEvent::Weapon(WeaponEvent::EnemyDamage {
+                        victim,
+                        attacker,
+                        amount,
+                        ..
+                    }) => {
+                        let remaining = enemy_health
+                            .entry(*victim)
+                            .and_modify(|health| {
+                                *health = (*health - *amount).max(0.0);
+                            })
+                            .or_insert(0.0);
+                        damage_dispatches.push(DamageDispatch::Enemy {
+                            enemy_id: *victim,
+                            attacker: *attacker as i64,
+                            amount: *amount,
+                            remaining_health: *remaining,
+                        });
+                    }
                     SimEvent::Trigger(TriggerEvent::Used { source, target }) => {
                         let fields = [("source", *source), ("target", *target)]
                             .into_iter()
@@ -325,23 +409,23 @@ impl GameHost {
                         } else {
                             *damage as f32
                         };
-                        damage_requests.push(DamageRequest {
+                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                             victim: 0,
                             attacker: None,
                             amount,
                             cause: DamageCause::Trigger,
-                        });
+                        }));
                     }
                     SimEvent::Trigger(TriggerEvent::Crush { damage, .. }) => {
-                        damage_requests.push(DamageRequest {
+                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                             victim: 0,
                             attacker: None,
                             amount: *damage as f32,
                             cause: DamageCause::Crush,
-                        });
+                        }));
                     }
                     SimEvent::Trigger(TriggerEvent::Kill { .. }) => {
-                        damage_requests.push(DamageRequest {
+                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                             victim: 0,
                             attacker: None,
                             amount: core
@@ -349,14 +433,14 @@ impl GameHost {
                                 .get(0)
                                 .map_or(1.0, |player| player.health + player.armor + 1.0),
                             cause: DamageCause::World,
-                        });
+                        }));
                     }
                     SimEvent::Trigger(TriggerEvent::Telefrag { victim, .. }) => {
                         let victim = match victim {
                             Victim::Player => 0,
                             Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
                         };
-                        damage_requests.push(DamageRequest {
+                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                             victim,
                             attacker: None,
                             amount: core
@@ -364,16 +448,28 @@ impl GameHost {
                                 .get(victim)
                                 .map_or(1.0, |player| player.health + player.armor + 1.0),
                             cause: DamageCause::Telefrag,
-                        });
+                        }));
                     }
                     _ => {}
                 }
                 core.sim_events.push(event);
             }
-            damage_requests
+            damage_dispatches
         };
-        for request in damage_requests {
-            self.damage(request.victim, request.attacker, request.amount)?;
+        for dispatch in damage_dispatches {
+            match dispatch {
+                DamageDispatch::Player(request) => {
+                    self.damage(request.victim, request.attacker, request.amount)?;
+                }
+                DamageDispatch::Enemy {
+                    enemy_id,
+                    attacker,
+                    amount,
+                    remaining_health,
+                } => {
+                    self.enemy_damage_hook(enemy_id, attacker, amount, remaining_health)?;
+                }
+            }
         }
         let result = self.call("tick", (self.game.clone(),)).map(drop);
         self.game.core().roster().clear_hud();
@@ -455,18 +551,202 @@ impl GameHost {
         result
     }
 
+    fn enemy_damage_hook(
+        &mut self,
+        enemy_id: u32,
+        attacker: i64,
+        amount: f32,
+        remaining_health: f32,
+    ) -> Result<(), GameError> {
+        let result = self
+            .call(
+                "on_enemy_damage",
+                (
+                    self.game.clone(),
+                    enemy_id as i64,
+                    attacker,
+                    f64::from(amount),
+                    f64::from(remaining_health),
+                ),
+            )
+            .map(drop);
+        self.sync_bomb_world_model();
+        result
+    }
+
+    /// Spawns or replaces an enemy with the default Viciious model and skin.
+    pub fn set_enemy_at(
+        &mut self,
+        id: u32,
+        origin: Vec3,
+        yaw: f32,
+        health: f32,
+    ) -> Result<(), GameError> {
+        if !origin.to_array().iter().copied().all(f32::is_finite) {
+            return Err(script_error("enemy origin must be finite"));
+        }
+        if !yaw.is_finite() {
+            return Err(script_error("enemy yaw must be finite"));
+        }
+        if !health.is_finite() || health <= 0.0 {
+            return Err(script_error("enemy health must be finite and positive"));
+        }
+        if !self
+            .game
+            .core()
+            .sim
+            .map_mut()
+            .set_enemy_at(id, origin, yaw, health)
+        {
+            return Err(script_error("invalid static enemy specification"));
+        }
+        Ok(())
+    }
+
+    /// Script-facing spawn or replace for Rust callers and tests.
+    pub fn set_enemy(
+        &mut self,
+        id: u32,
+        origin: Vec3,
+        yaw: f32,
+        health: f32,
+        model: String,
+        skin: Option<String>,
+    ) -> Result<(), GameError> {
+        if !origin.to_array().iter().copied().all(f32::is_finite) {
+            return Err(script_error("enemy origin must be finite"));
+        }
+        if !yaw.is_finite() {
+            return Err(script_error("enemy yaw must be finite"));
+        }
+        if !health.is_finite() || health <= 0.0 {
+            return Err(script_error("enemy health must be finite and positive"));
+        }
+        if model.trim().is_empty() {
+            return Err(script_error("enemy model path must not be empty"));
+        }
+        let skin = skin.filter(|skin| !skin.trim().is_empty());
+        if !self.game.core().sim.map_mut().set_enemy_with_model(
+            id,
+            origin,
+            yaw,
+            health,
+            qf_content::assets::EntityModelReference {
+                model,
+                attach_to_tag: None,
+                animated: false,
+            },
+            skin,
+        ) {
+            return Err(script_error("invalid static enemy specification"));
+        }
+        Ok(())
+    }
+
+    pub fn clear_enemy(&mut self, id: u32) -> Result<(), GameError> {
+        if !self.enemy_exists(id) {
+            return Err(script_error(format!("no such enemy {id}")));
+        }
+        self.game.core().sim.map_mut().clear_enemy(id);
+        Ok(())
+    }
+
+    pub fn set_enemy_visible(&mut self, id: u32, visible: bool) -> Result<(), GameError> {
+        if !self.enemy_exists(id) {
+            return Err(script_error(format!("no such enemy {id}")));
+        }
+        self.game
+            .core()
+            .sim
+            .map_mut()
+            .set_enemy_visible(id, visible);
+        Ok(())
+    }
+
+    pub fn enemy_health(&self, id: u32) -> Option<f32> {
+        self.game.core().sim.map_mut().enemy_health(id)
+    }
+
+    pub fn enemy_alive(&self, id: u32) -> bool {
+        self.game.core().sim.map_mut().enemy_alive(id)
+    }
+
+    pub fn enemies(&self) -> Vec<qf_sim::entities::EnemyView> {
+        self.game.core().sim.map_mut().enemies()
+    }
+
+    pub fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
+        self.enemies()
+    }
+
+    fn enemy_exists(&self, id: u32) -> bool {
+        self.enemies().iter().any(|enemy| enemy.id == id)
+    }
+
+    /// Applies script-originated damage once in the simulation, then invokes
+    /// `on_enemy_damage(g, id, -1, amount, remaining_health)` if it is defined.
+    pub fn apply_enemy_damage(&mut self, id: u32, amount: f32) -> Result<bool, GameError> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(script_error("enemy damage must be finite and positive"));
+        }
+        if !self.enemy_exists(id) {
+            return Err(script_error(format!("no such enemy {id}")));
+        }
+        if !self.enemy_alive(id) {
+            return Ok(false);
+        }
+        let remaining = match self
+            .game
+            .core()
+            .sim
+            .map_mut()
+            .apply_enemy_damage(id, amount)
+        {
+            Some(remaining) => remaining,
+            None => return Ok(false),
+        };
+        self.enemy_damage_hook(id, -1, amount, remaining)?;
+        Ok(true)
+    }
+
     /// Routes the damage of the simulation's weapon events through the script's
-    /// `on_damage` rule; other event kinds are for rendering and audio.
+    /// player `on_damage` or enemy `on_enemy_damage` rule; other event kinds are
+    /// for rendering and audio.
     pub fn apply_weapon_events(&mut self, events: &[WeaponEvent]) -> Result<(), GameError> {
+        let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
+        {
+            let mut core = self.game.core();
+            for enemy in core.sim.map_mut().enemies() {
+                if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
+                    enemy_health.insert(enemy.id, health);
+                }
+            }
+        }
         for event in events {
-            if let WeaponEvent::Damage {
-                victim,
-                attacker,
-                amount,
-                ..
-            } = event
-            {
-                self.damage(*victim, Some(*attacker), *amount)?;
+            match event {
+                WeaponEvent::Damage {
+                    victim,
+                    attacker,
+                    amount,
+                    ..
+                } => {
+                    self.damage(*victim, Some(*attacker), *amount)?;
+                }
+                WeaponEvent::EnemyDamage {
+                    victim,
+                    attacker,
+                    amount,
+                    ..
+                } => {
+                    let remaining = enemy_health
+                        .entry(*victim)
+                        .and_modify(|health| {
+                            *health = (*health - *amount).max(0.0);
+                        })
+                        .or_insert(0.0);
+                    self.enemy_damage_hook(*victim, *attacker as i64, *amount, *remaining)?;
+                }
+                _ => {}
             }
         }
         Ok(())

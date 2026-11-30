@@ -9,13 +9,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::image::{Rgba8Image, load_image, load_mip_chain};
+use crate::iqm::{self, BakedIqmModel, IqmModel};
 use crate::md3::{self, Md3Model};
 use crate::shader::{Shader, ShaderLib};
+use crate::skin::{self, SkinMap};
 use crate::vfs::{Vfs, VfsError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AssetKind {
     Model,
+    Skin,
     Shader,
     Sound,
 }
@@ -55,6 +58,7 @@ pub struct EntityModelReference {
 pub fn stock_asset_references() -> Vec<AssetReference> {
     let mut references = Vec::new();
     let models = [
+        paths::models::DEFAULT_PLAYER_MODEL,
         paths::models::BOMB,
         paths::models::BOMB_ACTIVE,
         paths::models::PROJECTILE_GUNBLADE,
@@ -76,6 +80,10 @@ pub fn stock_asset_references() -> Vec<AssetReference> {
     references.push(AssetReference::optional(
         AssetKind::Model,
         paths::models::PROJECTILE_SHOCKWAVE,
+    ));
+    references.push(AssetReference::required(
+        AssetKind::Skin,
+        paths::models::DEFAULT_PLAYER_SKIN,
     ));
     references.extend(
         [
@@ -148,6 +156,12 @@ impl fmt::Display for AssetError {
 
 impl std::error::Error for AssetError {}
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum StaticModel {
+    Md3(Arc<Md3Model>),
+    Iqm(Arc<BakedIqmModel>),
+}
+
 #[derive(Default)]
 pub struct AssetManager {
     vfs: Vfs,
@@ -155,6 +169,9 @@ pub struct AssetManager {
     images: Mutex<HashMap<String, Result<Arc<Rgba8Image>, AssetError>>>,
     mip_chains: Mutex<HashMap<String, Result<Arc<[Rgba8Image]>, AssetError>>>,
     models: Mutex<HashMap<String, Result<Arc<Md3Model>, AssetError>>>,
+    iqms: Mutex<HashMap<String, Result<Arc<IqmModel>, AssetError>>>,
+    skins: Mutex<HashMap<String, Result<Arc<SkinMap>, AssetError>>>,
+    static_models: Mutex<HashMap<String, Result<Arc<StaticModel>, AssetError>>>,
 }
 
 impl AssetManager {
@@ -268,6 +285,119 @@ impl AssetManager {
             .clone()
     }
 
+    /// Parses and caches an IQM source model without baking it.
+    pub fn iqm(&self, name: &str) -> Result<Arc<IqmModel>, AssetError> {
+        let key = normalize_key(name);
+        let mut cache = self.iqms.lock().expect("asset IQM cache poisoned");
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                let data = self
+                    .vfs
+                    .read(name)
+                    .map_err(|error| AssetError::NotFound(format!("{name}: {error}")))?;
+                iqm::parse(&data)
+                    .map(Arc::new)
+                    .map_err(|error| AssetError::Model(format!("{name}: {error}")))
+            })
+            .clone()
+    }
+
+    /// Parses and caches a legacy `.skin` mesh/material map.
+    pub fn skin(&self, name: &str) -> Result<Arc<SkinMap>, AssetError> {
+        let key = normalize_key(name);
+        let mut cache = self.skins.lock().expect("asset skin cache poisoned");
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                let data = self
+                    .vfs
+                    .read(name)
+                    .map_err(|error| AssetError::NotFound(format!("{name}: {error}")))?;
+                skin::parse(&data)
+                    .map(Arc::new)
+                    .map_err(|error| AssetError::Model(format!("{name}: {error}")))
+            })
+            .clone()
+    }
+
+    /// Loads an MD3 or CPU-bakes an IQM standing pose.
+    ///
+    /// For the default IQM player model, `skin` may be `None`: the legacy
+    /// `models/players/viciious/default.skin` is selected automatically.
+    pub fn static_model(
+        &self,
+        name: &str,
+        skin: Option<&str>,
+    ) -> Result<Arc<StaticModel>, AssetError> {
+        let normalized = normalize_key(name);
+        let effective_skin = skin.map(normalize_key).or_else(|| {
+            normalized
+                .eq_ignore_ascii_case(paths::models::DEFAULT_PLAYER_MODEL)
+                .then(|| normalize_key(paths::models::DEFAULT_PLAYER_SKIN))
+        });
+        let key = match effective_skin.as_deref() {
+            Some(skin) => format!("{normalized}|{skin}"),
+            None => normalized.clone(),
+        };
+        let mut cache = self
+            .static_models
+            .lock()
+            .expect("asset static model cache poisoned");
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                if normalized.ends_with(".iqm") {
+                    let source = self.iqm(name)?;
+                    let baked = if normalized
+                        .eq_ignore_ascii_case(paths::models::DEFAULT_PLAYER_MODEL)
+                    {
+                        let config = self
+                            .vfs
+                            .read(paths::models::DEFAULT_PLAYER_ANIMATION)
+                            .map_err(|error| {
+                                AssetError::NotFound(format!(
+                                    "{}: {error}",
+                                    paths::models::DEFAULT_PLAYER_ANIMATION
+                                ))
+                            })?;
+                        let frame = iqm::standing_frame_from_config(&config).map_err(|error| {
+                            AssetError::Model(format!(
+                                "{}: {error}",
+                                paths::models::DEFAULT_PLAYER_ANIMATION
+                            ))
+                        })?;
+                        let frame = frame.min(source.frames.len().saturating_sub(1));
+                        source.bake_frame(frame)
+                    } else {
+                        source.bake_standing_pose()
+                    };
+                    let mut baked =
+                        baked.map_err(|error| AssetError::Model(format!("{name}: {error}")))?;
+                    if let Some(skin_name) = effective_skin.as_deref() {
+                        let skin = self
+                            .skin(skin_name)
+                            .map_err(|error| AssetError::Model(format!("{skin_name}: {error}")))?;
+                        baked.apply_skin(&skin);
+                    }
+                    Ok(Arc::new(StaticModel::Iqm(Arc::new(baked))))
+                } else if normalized.ends_with(".md3") {
+                    if effective_skin.is_some() {
+                        return Err(AssetError::Model(format!(
+                            "{name}: skins are only supported for IQM models"
+                        )));
+                    }
+                    self.model(name)
+                        .map(|model| Arc::new(StaticModel::Md3(model)))
+                } else {
+                    Err(AssetError::Model(format!(
+                        "{name}: unsupported static model extension"
+                    )))
+                }
+            })
+            .clone()
+    }
+
     fn invalidate_loaded_content(&mut self) {
         self.shaders = ShaderLib::new();
         self.images
@@ -281,6 +411,18 @@ impl AssetManager {
         self.models
             .get_mut()
             .expect("asset model cache poisoned")
+            .clear();
+        self.iqms
+            .get_mut()
+            .expect("asset IQM cache poisoned")
+            .clear();
+        self.skins
+            .get_mut()
+            .expect("asset skin cache poisoned")
+            .clear();
+        self.static_models
+            .get_mut()
+            .expect("asset static model cache poisoned")
             .clear();
     }
 }
@@ -351,6 +493,9 @@ pub mod paths {
     }
 
     pub mod models {
+        pub const DEFAULT_PLAYER_MODEL: &str = "models/players/viciious/tris.iqm";
+        pub const DEFAULT_PLAYER_SKIN: &str = "models/players/viciious/default.skin";
+        pub const DEFAULT_PLAYER_ANIMATION: &str = "models/players/viciious/animation.cfg";
         pub const AMMO_BOX: &str = "models/items/ammo/ammobox/ammobox.md3";
         pub const AMMO_PACK: &str = "models/items/ammo/pack/pack.md3";
         pub const FLAG_BASE: &str = "models/objects/flag/flag_base.md3";
@@ -722,11 +867,24 @@ pub mod entity_models {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn canonical_paths_preserve_legacy_values() {
         assert_eq!(paths::map_bsp("wbomb1"), "maps/wbomb1.bsp");
         assert_eq!(paths::map_bsp("maps/wbomb1.bsp"), "maps/wbomb1.bsp");
+        assert_eq!(
+            paths::models::DEFAULT_PLAYER_MODEL,
+            "models/players/viciious/tris.iqm"
+        );
+        assert_eq!(
+            paths::models::DEFAULT_PLAYER_SKIN,
+            "models/players/viciious/default.skin"
+        );
+        assert_eq!(
+            paths::models::DEFAULT_PLAYER_ANIMATION,
+            "models/players/viciious/animation.cfg"
+        );
         assert_eq!(paths::map_bsp("wbomb1.bsp"), "maps/wbomb1.bsp");
         assert_eq!(
             paths::weapon_model("rlauncher"),
@@ -767,6 +925,73 @@ mod tests {
     }
 
     #[test]
+    fn static_model_loader_rejects_malformed_iqm_and_unknown_extensions() {
+        let dir =
+            std::env::temp_dir().join(format!("qf-assets-static-model-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("models")).unwrap();
+        fs::write(dir.join("models/bad.iqm"), b"bad").unwrap();
+
+        let mut assets = AssetManager::new();
+        assets.mount_dir(&dir);
+
+        let first = assets
+            .static_model("models/bad.iqm", Some("models/bad.skin"))
+            .unwrap_err();
+        let second = assets
+            .static_model("MODELS\\BAD.IQM", Some("models/bad.skin"))
+            .unwrap_err();
+        assert_eq!(first, second);
+        assert!(matches!(
+            first,
+            AssetError::Model(_) | AssetError::NotFound(_)
+        ));
+
+        let unsupported = assets.static_model("models/bad.bin", None).unwrap_err();
+        assert!(matches!(
+            unsupported,
+            AssetError::Model(message) if message.contains("unsupported static model extension")
+        ));
+        let md3_skin = assets
+            .static_model("models/bad.md3", Some("models/bad.skin"))
+            .unwrap_err();
+        assert!(matches!(
+            md3_skin,
+            AssetError::Model(message) if message.contains("skins are only supported for IQM models")
+        ));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_player_iqm_bakes_with_real_content_when_available() {
+        let dir: PathBuf = std::env::var("QF_BASEWSW")
+            .or_else(|_| std::env::var("WARSOW_BASEWSW"))
+            .unwrap_or_else(|_| r"C:\Program Files (x86)\Warsow 2.1\basewsw".into())
+            .into();
+        if !dir.is_dir() {
+            eprintln!("skipped: {} not found", dir.display());
+            return;
+        }
+
+        let mut assets = AssetManager::new();
+        assets.mount_pk3_dir(&dir).unwrap();
+        let baked = assets
+            .static_model(paths::models::DEFAULT_PLAYER_MODEL, None)
+            .unwrap();
+        let StaticModel::Iqm(baked) = baked.as_ref() else {
+            panic!("default player model did not load as IQM");
+        };
+        assert!(!baked.surfaces.is_empty());
+        assert!(
+            baked
+                .surfaces
+                .iter()
+                .all(|surface| !surface.positions.is_empty())
+        );
+    }
+
+    #[test]
     fn manager_preserves_loose_mount_precedence() {
         let dir =
             std::env::temp_dir().join(format!("qf-assets-mount-precedence-{}", std::process::id()));
@@ -793,6 +1018,14 @@ mod tests {
         assert!(references.iter().any(|reference| reference.path
             == paths::models::PROJECTILE_ROCKET
             && reference.kind == AssetKind::Model));
+        assert!(references.iter().any(|reference| reference.path
+            == paths::models::DEFAULT_PLAYER_MODEL
+            && reference.kind == AssetKind::Model
+            && !reference.optional));
+        assert!(references.iter().any(|reference| reference.path
+            == paths::models::DEFAULT_PLAYER_SKIN
+            && reference.kind == AssetKind::Skin
+            && !reference.optional));
         assert!(
             references
                 .iter()

@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use qf_content::assets::{AssetKind, AssetReference};
+use qf_content::assets::{AssetKind, AssetReference, StaticModel};
 use qf_content::bsp::lightgrid::{GridLight, LightGrid};
 use qf_content::image::Rgba8Image;
+use qf_content::iqm::IqmBakedSurface;
 use qf_content::md3::{Md3Surface, Md3Tag};
 use qf_content::shader::{AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Shader, TcGen};
 
@@ -27,24 +28,50 @@ const LIGHT_SAMPLE_HEIGHT: f32 = 16.0;
 const MIN_ITEM_AMBIENT: f32 = 0.1;
 #[derive(Clone, Debug)]
 pub struct DynamicProp {
+    pub stable_id: u32,
     pub model: String,
+    pub skin: Option<String>,
     pub attach_to_tag: Option<(String, &'static str)>,
     pub origin: Vec3,
     pub yaw_degrees: f32,
     pub animated: bool,
+    pub visible: bool,
     pub light: GridLight,
 }
 
 impl DynamicProp {
+    pub fn enemy(
+        stable_id: u32,
+        model: String,
+        skin: Option<String>,
+        origin: Vec3,
+        yaw_degrees: f32,
+        visible: bool,
+        light: GridLight,
+    ) -> Self {
+        Self {
+            stable_id,
+            model,
+            skin,
+            attach_to_tag: None,
+            origin,
+            yaw_degrees,
+            animated: false,
+            visible,
+            light,
+        }
+    }
+
     fn as_prop(&self) -> Prop {
         Prop {
             model: self.model.clone(),
+            skin: self.skin.clone(),
             attach_to_tag: self.attach_to_tag.clone(),
             entity: usize::MAX,
             origin: self.origin,
             yaw_degrees: self.yaw_degrees,
             animated: self.animated,
-            visible: true,
+            visible: self.visible,
             light: self.light,
         }
     }
@@ -54,6 +81,7 @@ impl DynamicProp {
 #[derive(Clone, Debug)]
 pub struct Prop {
     pub model: String,
+    pub skin: Option<String>,
     /// Optional `(parent_model, tag_name)` attachment in parent model space.
     pub attach_to_tag: Option<(String, &'static str)>,
     /// Position of the entity in the map's entity lump (usize::MAX when not from a lump).
@@ -73,6 +101,7 @@ impl Prop {
         let wm = models_for_classname(classname).into_iter().next()?;
         Some(Self {
             model: wm.model,
+            skin: None,
             attach_to_tag: wm.attach_to_tag,
             entity: usize::MAX,
             origin: Vec3::from_array(origin),
@@ -112,6 +141,7 @@ pub fn props_from_asset_requirements(
         for model in &requirement.models {
             out.push(Prop {
                 model: model.model.clone(),
+                skin: None,
                 attach_to_tag: model.attach_to_tag.clone(),
                 entity: requirement.lump_index,
                 origin,
@@ -450,7 +480,7 @@ impl ModelRenderer {
     ) {
         for asset in assets {
             if asset.kind == AssetKind::Model {
-                self.ensure_model(device, queue, content, &asset.path);
+                self.ensure_model(device, queue, content, &asset.path, None);
             }
         }
     }
@@ -461,29 +491,59 @@ impl ModelRenderer {
         queue: &wgpu::Queue,
         content: &Content,
         path: &str,
+        skin: Option<&str>,
     ) -> Option<usize> {
-        let key = path.to_ascii_lowercase();
+        let key = match skin {
+            Some(skin) => format!(
+                "{}|{}",
+                path.replace('\\', "/").to_ascii_lowercase(),
+                skin.replace('\\', "/").to_ascii_lowercase()
+            ),
+            None => path.replace('\\', "/").to_ascii_lowercase(),
+        };
         if let Some(&cached) = self.model_ids.get(&key) {
             return cached;
         }
-        let built = match content.model(path) {
-            Ok(parsed) => {
+        let built = match content.static_model(path, skin) {
+            Ok(model) => {
                 let mut surfaces = Vec::new();
-                for surface in &parsed.surfaces {
-                    build_surfaces(
-                        device,
-                        queue,
-                        self.format,
-                        &self.module,
-                        &self.layout,
-                        &self.texture_bgl,
-                        &self.sampler,
-                        content,
-                        &mut self.textures,
-                        &mut self.pipelines,
-                        surface,
-                        &mut surfaces,
-                    );
+                match model.as_ref() {
+                    StaticModel::Md3(parsed) => {
+                        for surface in &parsed.surfaces {
+                            build_surfaces(
+                                device,
+                                queue,
+                                self.format,
+                                &self.module,
+                                &self.layout,
+                                &self.texture_bgl,
+                                &self.sampler,
+                                content,
+                                &mut self.textures,
+                                &mut self.pipelines,
+                                surface,
+                                &mut surfaces,
+                            );
+                        }
+                    }
+                    StaticModel::Iqm(parsed) => {
+                        for surface in &parsed.surfaces {
+                            build_iqm_surfaces(
+                                device,
+                                queue,
+                                self.format,
+                                &self.module,
+                                &self.layout,
+                                &self.texture_bgl,
+                                &self.sampler,
+                                content,
+                                &mut self.textures,
+                                &mut self.pipelines,
+                                surface,
+                                &mut surfaces,
+                            );
+                        }
+                    }
                 }
                 self.models.push(Model { surfaces });
                 Some(self.models.len() - 1)
@@ -504,15 +564,18 @@ impl ModelRenderer {
         content: &Content,
         prop: Prop,
     ) -> PlacedProp {
-        let model = self.ensure_model(device, queue, content, &prop.model);
+        let model = self.ensure_model(device, queue, content, &prop.model, prop.skin.as_deref());
         let local = prop
             .attach_to_tag
             .as_ref()
             .and_then(|(parent, tag_name)| {
                 content
-                    .model(parent)
+                    .static_model(parent, None)
                     .ok()
-                    .and_then(|model| model.tag(0, tag_name).map(tag_matrix))
+                    .and_then(|model| match model.as_ref() {
+                        StaticModel::Md3(model) => model.tag(0, tag_name).map(tag_matrix),
+                        StaticModel::Iqm(_) => None,
+                    })
             })
             .unwrap_or(Mat4::IDENTITY);
         PlacedProp { model, prop, local }
@@ -525,7 +588,9 @@ impl ModelRenderer {
         content: &Content,
         dynamic: &[DynamicProp],
     ) {
-        let placed = dynamic
+        let mut sorted = dynamic.to_vec();
+        sort_dynamic_props(&mut sorted);
+        let placed = sorted
             .iter()
             .map(|dynamic| self.place_prop(device, queue, content, dynamic.as_prop()))
             .collect();
@@ -670,6 +735,9 @@ impl ModelRenderer {
         }
         let static_count = self.props.len();
         for (dynamic_index, placed) in self.dynamic_props.iter().enumerate() {
+            if !placed.prop.visible {
+                continue;
+            }
             self.draw_prop(
                 pass,
                 static_count + dynamic_index,
@@ -718,6 +786,10 @@ fn update_entity_visibility(props: &[PlacedProp], visible: &mut [bool], changes:
             }
         }
     }
+}
+
+fn sort_dynamic_props(props: &mut [DynamicProp]) {
+    props.sort_by_key(|prop| prop.stable_id);
 }
 
 fn include_upload_range(first: &mut Option<usize>, last: &mut Option<usize>, index: usize) {
@@ -858,6 +930,100 @@ fn build_surfaces(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_iqm_surfaces(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    texture_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    content: &Content,
+    textures: &mut HashMap<String, wgpu::TextureView>,
+    pipelines: &mut Vec<(PipelineKey, wgpu::RenderPipeline)>,
+    surface: &IqmBakedSurface,
+    out: &mut Vec<Surface>,
+) {
+    let raw_shader = surface.material.trim_start_matches(['/', '\\']);
+    let shader_name = strip_extension(raw_shader);
+    let looks = surface_looks(&content.resolve_shader(shader_name), shader_name);
+    let indices: Vec<u32> = surface.triangles.iter().flatten().copied().collect();
+    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("IQM indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    for look in looks {
+        let view = textures
+            .entry(look.image.replace('\\', "/").to_ascii_lowercase())
+            .or_insert_with(|| {
+                let mips = content.mip_chain(&look.image).unwrap_or_else(|e| {
+                    eprintln!(
+                        "texture: '{}' missing or unreadable ({e:?}); using checker",
+                        look.image
+                    );
+                    std::sync::Arc::<[Rgba8Image]>::from(Rgba8Image::checker(64, 8).mip_chain())
+                });
+                upload_texture(device, queue, &look.image, &mips)
+            })
+            .clone();
+        let texture_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("IQM texture"),
+            layout: texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        let verts: Vec<ModelVertex> = surface
+            .positions
+            .iter()
+            .zip(&surface.normals)
+            .zip(&surface.uvs)
+            .map(|((&position, &normal), &uv)| ModelVertex {
+                position: position.to_array(),
+                normal: normal.to_array(),
+                uv,
+                color: look.color,
+            })
+            .collect();
+        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("IQM vertices"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let key = PipelineKey {
+            blend: look.blend,
+            alpha_test: look.alpha_test,
+            depth_write: look.depth_write,
+            lit: look.lit,
+        };
+        let pipeline = match pipelines.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                pipelines.push((key, make_pipeline(device, format, module, layout, key)));
+                pipelines.len() - 1
+            }
+        };
+        out.push(Surface {
+            vertex_buf,
+            index_buf: index_buf.clone(),
+            index_count: indices.len() as u32,
+            texture_bg,
+            pipeline,
+            blended: look.blend.is_some(),
+        });
+    }
+}
+
 fn make_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
@@ -943,13 +1109,69 @@ mod tests {
     }
 
     #[test]
+    fn enemy_iqm_props_remain_fixed_and_authoritative_visibility_is_preserved() {
+        let enemy = DynamicProp::enemy(
+            4,
+            qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
+            Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN.to_owned()),
+            Vec3::new(100.0, 200.0, 24.0),
+            135.0,
+            true,
+            GridLight::default(),
+        );
+        let prop = enemy.as_prop();
+        assert_eq!(
+            prop.skin.as_deref(),
+            Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN)
+        );
+        assert!(prop.visible);
+        assert_eq!(prop_matrix(&prop, 0.0), prop_matrix(&prop, 12.0));
+
+        let mut hidden = enemy.clone();
+        hidden.visible = false;
+        assert!(!hidden.as_prop().visible);
+    }
+
+    #[test]
+    fn dynamic_enemy_props_sort_by_stable_id() {
+        let mut props = vec![
+            DynamicProp::enemy(
+                9,
+                "models/enemy.iqm".into(),
+                Some("models/enemy.skin".into()),
+                Vec3::ZERO,
+                0.0,
+                true,
+                GridLight::default(),
+            ),
+            DynamicProp::enemy(
+                2,
+                "models/enemy.iqm".into(),
+                Some("models/enemy.skin".into()),
+                Vec3::ZERO,
+                0.0,
+                true,
+                GridLight::default(),
+            ),
+        ];
+        sort_dynamic_props(&mut props);
+        assert_eq!(
+            props.iter().map(|prop| prop.stable_id).collect::<Vec<_>>(),
+            vec![2, 9]
+        );
+    }
+
+    #[test]
     fn dynamic_prop_matrix_and_attachment_placement() {
         let dynamic = DynamicProp {
+            stable_id: 7,
             model: "models/dynamic.md3".into(),
+            skin: None,
             attach_to_tag: Some(("models/parent.md3".into(), "tag_item")),
             origin: Vec3::new(10.0, 20.0, 30.0),
             yaw_degrees: 90.0,
             animated: false,
+            visible: true,
             light: GridLight::default(),
         };
         let prop = dynamic.as_prop();
@@ -975,6 +1197,7 @@ mod tests {
             model: None,
             prop: Prop {
                 model: "models/test.md3".into(),
+                skin: None,
                 attach_to_tag: None,
                 entity,
                 origin: Vec3::ZERO,

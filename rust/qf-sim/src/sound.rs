@@ -719,6 +719,127 @@ impl WeaponSounds {
         }
     }
 
+    fn update_impact(
+        &mut self,
+        weapon: WeaponId,
+        origin: Vec3,
+        hit_target: bool,
+        riotgun_impact: &mut Option<Vec3>,
+        out: &mut Vec<SoundEvent>,
+    ) {
+        match weapon {
+            WeaponId::Riotgun => {
+                riotgun_impact.get_or_insert(origin);
+            }
+            WeaponId::Machinegun => {
+                if !hit_target {
+                    let idx = self.next_variant(SOUND_BULLET_RICOCHET.len());
+                    out.push(SoundEvent::Play {
+                        sound: SoundName::Path(SOUND_BULLET_RICOCHET[idx].into()),
+                        position: SoundPosition::World {
+                            origin,
+                            attenuation: ATTN_STATIC,
+                        },
+                        volume: 0.65,
+                        channel: SoundChannel::Auto,
+                    });
+                }
+            }
+            WeaponId::Gunblade => {
+                let idx = self.next_variant(SOUND_GUNBLADE_HIT.len());
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_GUNBLADE_HIT[idx].into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 1.0,
+                    channel: SoundChannel::Auto,
+                });
+            }
+            WeaponId::GrenadeLauncher => {
+                let idx = self.next_variant(SOUND_GRENADE_EXPLOSION.len());
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_GRENADE_EXPLOSION[idx].into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 1.0,
+                    channel: SoundChannel::Auto,
+                });
+            }
+            WeaponId::RocketLauncher => {
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_ROCKET_EXPLOSION.into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 1.0,
+                    channel: SoundChannel::Auto,
+                });
+            }
+            WeaponId::Plasmagun => {
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_PLASMA_EXPLOSION.into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_IDLE,
+                    },
+                    volume: 1.0,
+                    channel: SoundChannel::Auto,
+                });
+            }
+            WeaponId::Lasergun => {
+                if self.laser_hit_cooldown <= 0.0 {
+                    self.laser_hit_cooldown = LASERGUN_HIT_COOLDOWN;
+                    let idx = self.next_variant(SOUND_LASERGUN_HIT.len());
+                    out.push(SoundEvent::Play {
+                        sound: SoundName::Path(SOUND_LASERGUN_HIT[idx].into()),
+                        position: SoundPosition::World {
+                            origin,
+                            attenuation: ATTN_STATIC,
+                        },
+                        volume: 0.85,
+                        channel: SoundChannel::Auto,
+                    });
+                }
+            }
+            WeaponId::Electrobolt | WeaponId::Instagun => {
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_ELECTROBOLT_HIT.into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 1.0,
+                    channel: SoundChannel::Auto,
+                });
+            }
+            WeaponId::Shockwave => {
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_ROCKET_EXPLOSION.into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 0.85,
+                    channel: SoundChannel::Auto,
+                });
+                out.push(SoundEvent::Play {
+                    sound: SoundName::Path(SOUND_ELECTROBOLT_HIT.into()),
+                    position: SoundPosition::World {
+                        origin,
+                        attenuation: ATTN_NORM,
+                    },
+                    volume: 0.9,
+                    channel: SoundChannel::Auto,
+                });
+            }
+        }
+    }
+
     /// Advances timers and produces weapon/projectile sound events for the frame.
     pub fn update(
         &mut self,
@@ -820,123 +941,27 @@ impl WeaponSounds {
                     origin,
                     victim,
                     ..
-                } => match weapon {
-                    WeaponId::Riotgun => {
-                        riotgun_impact.get_or_insert(origin);
-                    }
-                    WeaponId::Machinegun => {
-                        if victim.is_none() {
-                            let idx = self.next_variant(SOUND_BULLET_RICOCHET.len());
-                            out.push(SoundEvent::Play {
-                                sound: SoundName::Path(SOUND_BULLET_RICOCHET[idx].into()),
-                                position: SoundPosition::World {
-                                    origin,
-                                    attenuation: ATTN_STATIC,
-                                },
-                                volume: 0.65,
-                                channel: SoundChannel::Auto,
-                            });
-                        }
-                    }
-                    WeaponId::Gunblade => {
-                        let idx = self.next_variant(SOUND_GUNBLADE_HIT.len());
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_GUNBLADE_HIT[idx].into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 1.0,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                    WeaponId::GrenadeLauncher => {
-                        let idx = self.next_variant(SOUND_GRENADE_EXPLOSION.len());
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_GRENADE_EXPLOSION[idx].into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 1.0,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                    WeaponId::RocketLauncher => {
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_ROCKET_EXPLOSION.into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 1.0,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                    WeaponId::Plasmagun => {
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_PLASMA_EXPLOSION.into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_IDLE,
-                            },
-                            volume: 1.0,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                    WeaponId::Lasergun => {
-                        if self.laser_hit_cooldown <= 0.0 {
-                            self.laser_hit_cooldown = LASERGUN_HIT_COOLDOWN;
-                            let idx = self.next_variant(SOUND_LASERGUN_HIT.len());
-                            out.push(SoundEvent::Play {
-                                sound: SoundName::Path(SOUND_LASERGUN_HIT[idx].into()),
-                                position: SoundPosition::World {
-                                    origin,
-                                    attenuation: ATTN_STATIC,
-                                },
-                                volume: 0.85,
-                                channel: SoundChannel::Auto,
-                            });
-                        }
-                    }
-                    WeaponId::Electrobolt | WeaponId::Instagun => {
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_ELECTROBOLT_HIT.into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 1.0,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                    WeaponId::Shockwave => {
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_ROCKET_EXPLOSION.into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 0.85,
-                            channel: SoundChannel::Auto,
-                        });
-                        out.push(SoundEvent::Play {
-                            sound: SoundName::Path(SOUND_ELECTROBOLT_HIT.into()),
-                            position: SoundPosition::World {
-                                origin,
-                                attenuation: ATTN_NORM,
-                            },
-                            volume: 0.9,
-                            channel: SoundChannel::Auto,
-                        });
-                    }
-                },
+                } => self.update_impact(
+                    weapon,
+                    origin,
+                    victim.is_some(),
+                    &mut riotgun_impact,
+                    &mut out,
+                ),
+                WeaponEvent::EnemyImpact { weapon, origin, .. } => {
+                    self.update_impact(weapon, origin, true, &mut riotgun_impact, &mut out)
+                }
                 WeaponEvent::Damage {
                     victim,
                     attacker,
                     amount,
                     ..
                 } if attacker == local_player && victim != local_player && amount > 0.0 => {
+                    hit_damage += amount;
+                }
+                WeaponEvent::EnemyDamage {
+                    attacker, amount, ..
+                } if attacker == local_player && amount > 0.0 => {
                     hit_damage += amount;
                 }
                 _ => {}
@@ -1414,6 +1439,42 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(
             e,
             SoundEvent::Play { sound: SoundName::Path(p), .. } if p == SOUND_ROCKET_EXPLOSION
+        )));
+    }
+
+    #[test]
+    fn enemy_impacts_play_impact_and_hit_confirmation_sounds() {
+        let mut sounds = WeaponSounds::default();
+        let events = sounds.update(
+            0,
+            None,
+            false,
+            &[
+                WeaponEvent::EnemyImpact {
+                    weapon: WeaponId::Electrobolt,
+                    origin: Vec3::new(300.0, 0.0, 40.0),
+                    normal: -Vec3::X,
+                    victim: 7,
+                },
+                WeaponEvent::EnemyDamage {
+                    victim: 7,
+                    attacker: 0,
+                    weapon: WeaponId::Electrobolt,
+                    amount: 35.0,
+                },
+            ],
+            &[],
+            0.008,
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SoundEvent::Play { sound: SoundName::Path(path), .. }
+                if path == SOUND_ELECTROBOLT_HIT
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SoundEvent::Play { sound: SoundName::Path(path), .. }
+                if SOUND_WEAPON_HIT.iter().any(|candidate| path == candidate)
         )));
     }
 

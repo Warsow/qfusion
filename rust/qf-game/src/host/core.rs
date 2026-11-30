@@ -21,6 +21,7 @@ pub(super) struct Core {
     pub(super) world_bounds: Bounds,
     pub(super) events: Vec<GameEvent>,
     pub(super) sim_events: Vec<SimEvent>,
+    pub(super) pending_enemy_damage: Vec<(u32, i64, f32, f32)>,
 }
 
 impl Core {

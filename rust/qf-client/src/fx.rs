@@ -364,6 +364,12 @@ impl Fx {
                     origin,
                     normal,
                     ..
+                }
+                | WeaponEvent::EnemyImpact {
+                    weapon,
+                    origin,
+                    normal,
+                    ..
                 } => self.spawn_impact(weapon, origin, normal),
                 _ => {}
             }
@@ -842,6 +848,23 @@ mod tests {
         assert!(fx.beams.is_empty());
         assert!(fx.hits.is_empty());
         assert!(fx.sprites.is_empty());
+    }
+
+    #[test]
+    fn enemy_impacts_spawn_normal_hit_effects() {
+        let mut fx = Fx::default();
+        fx.update(
+            0.0,
+            &[WeaponEvent::EnemyImpact {
+                weapon: WeaponId::Electrobolt,
+                origin: Vec3::new(100.0, 0.0, 40.0),
+                normal: -Vec3::X,
+                victim: 7,
+            }],
+            &[],
+        );
+        assert_eq!(fx.hits.len(), 1);
+        assert!(!fx.sprites.is_empty());
     }
 
     #[test]

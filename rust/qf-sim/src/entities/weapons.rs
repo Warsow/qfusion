@@ -7,12 +7,14 @@ use bevy_ecs::prelude::*;
 use qf_content::assets::paths::{models, sounds};
 use qf_math::Vec3;
 
-use crate::combat::firing::{Combatant, PlayerInput, Projectile, WeaponEvent, Weapons};
+use crate::combat::firing::{
+    Combatant, EnemyCombatant, PlayerInput, Projectile, WeaponEvent, Weapons,
+};
 use crate::combat::inventory::Inventory;
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
 
-use super::components::{Level, Outbox, SimRng};
+use super::components::{EnemyCombat, EnemyHitbox, EnemyId, EnemyPlacement, Level, Outbox, SimRng};
 use super::movers::MoverWorld;
 use super::players::{Walker, in_slot_order};
 use super::schedule::Borrowed;
@@ -99,9 +101,64 @@ pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {
     shots
 }
 
+fn enemy_targets(world: &World) -> Vec<EnemyCombatant> {
+    let Some(mut query) =
+        world.try_query::<(&EnemyId, &EnemyPlacement, &EnemyHitbox, &EnemyCombat)>()
+    else {
+        return Vec::new();
+    };
+    let mut enemies: Vec<_> = query
+        .iter(world)
+        .filter(|(_, _, _, combat)| combat.alive && combat.damage_active && combat.health > 0.0)
+        .map(|(id, placement, hitbox, combat)| EnemyCombatant {
+            id: id.0,
+            origin: placement.origin,
+            mins: hitbox.mins,
+            maxs: hitbox.maxs,
+            health: combat.health,
+            max_health: combat.max_health,
+            alive: combat.alive,
+            damage_active: combat.damage_active,
+        })
+        .collect();
+    enemies.sort_unstable_by_key(|enemy| enemy.id);
+    enemies
+}
+
+fn apply_enemy_events(world: &mut World, events: &[WeaponEvent]) {
+    for event in events {
+        let WeaponEvent::EnemyDamage { victim, amount, .. } = *event else {
+            continue;
+        };
+        if !amount.is_finite() || amount <= 0.0 {
+            continue;
+        }
+        let existing = world
+            .query::<(bevy_ecs::entity::Entity, &EnemyId)>()
+            .iter(world)
+            .find_map(|(entity, enemy)| (enemy.0 == victim).then_some(entity));
+        let Some(entity) = existing else {
+            continue;
+        };
+        let Some(mut combat) = world.get_mut::<EnemyCombat>(entity) else {
+            continue;
+        };
+        if !combat.damage_active || !combat.alive || combat.health <= 0.0 {
+            continue;
+        }
+        combat.health = (combat.health - amount).max(0.0);
+        if combat.health <= 0.0 {
+            combat.health = 0.0;
+            combat.alive = false;
+            combat.damage_active = false;
+        }
+    }
+}
+
 pub(super) fn step(world: &mut World) {
     profiling::scope!("qf-sim::schedule::weapons");
     let players = in_slot_order(world);
+    let mut enemies = enemy_targets(world);
     let mut existing: Vec<(Entity, u32)> = world
         .query::<(Entity, &Shot)>()
         .iter(world)
@@ -144,8 +201,9 @@ pub(super) fn step(world: &mut World) {
             super::movers::poses(world),
         );
         let mut firing = Weapons::from_parts(Vec::new(), next_id);
-        let mut events = firing.step_players(
+        let mut events = firing.step_players_with_enemies(
             &mut combatants,
+            &mut enemies,
             &spatial,
             seed,
             tick,
@@ -161,9 +219,10 @@ pub(super) fn step(world: &mut World) {
                 let Some(mut shot) = world.get_mut::<Shot>(entity) else {
                     continue;
                 };
-                Weapons::step_projectile(
+                Weapons::step_projectile_with_enemies(
                     &mut shot.0,
                     &mut combatants,
+                    &mut enemies,
                     &spatial,
                     TICK_DURATION.as_millis() as u32,
                     &mut events,
@@ -174,9 +233,10 @@ pub(super) fn step(world: &mut World) {
             }
         }
         for mut projectile in fresh {
-            if Weapons::step_projectile(
+            if Weapons::step_projectile_with_enemies(
                 &mut projectile,
                 &mut combatants,
+                &mut enemies,
                 &spatial,
                 TICK_DURATION.as_millis() as u32,
                 &mut events,
@@ -188,6 +248,7 @@ pub(super) fn step(world: &mut World) {
         }
         (events, next_id)
     });
+    apply_enemy_events(world, &events);
     world.resource_mut::<ShotIds>().0 = next_id;
 
     for &(slot, entity) in &players {

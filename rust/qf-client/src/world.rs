@@ -33,11 +33,11 @@ const SKY_SIZE: f32 = 4096.0;
 /// Skybox faces (image suffix, corners at u0v0, u1v0, u1v1, u0v1) in Quake axes.
 const SKY_FACES: [(&str, [[f32; 3]; 4]); 6] = [
     (
-        "ft",
+        "px",
         [[1., 1., 1.], [1., -1., 1.], [1., -1., -1.], [1., 1., -1.]],
     ),
     (
-        "bk",
+        "nx",
         [
             [-1., -1., 1.],
             [-1., 1., 1.],
@@ -46,11 +46,11 @@ const SKY_FACES: [(&str, [[f32; 3]; 4]); 6] = [
         ],
     ),
     (
-        "lf",
+        "py",
         [[-1., 1., 1.], [1., 1., 1.], [1., 1., -1.], [-1., 1., -1.]],
     ),
     (
-        "rt",
+        "ny",
         [
             [1., -1., 1.],
             [-1., -1., 1.],
@@ -59,11 +59,11 @@ const SKY_FACES: [(&str, [[f32; 3]; 4]); 6] = [
         ],
     ),
     (
-        "up",
+        "pz",
         [[1., 1., 1.], [-1., 1., 1.], [-1., -1., 1.], [1., -1., 1.]],
     ),
     (
-        "dn",
+        "nz",
         [
             [1., -1., -1.],
             [-1., -1., -1.],
@@ -72,7 +72,6 @@ const SKY_FACES: [(&str, [[f32; 3]; 4]); 6] = [
         ],
     ),
 ];
-const SKY_UVS: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 
 fn waveform_varies_with_time(wave: &qf_content::shader::Waveform) -> bool {
     wave.func != qf_content::shader::WaveFunc::DistanceRamp
@@ -101,7 +100,8 @@ fn stage_is_animated(def: &Stage) -> bool {
 }
 
 struct Sky {
-    shaders: [Option<usize>; 6],
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
 }
@@ -116,6 +116,12 @@ struct Vertex {
     uv: [f32; 2],
     lm_uv: [f32; 2],
     color: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyVertex {
+    position: [f32; 3],
 }
 
 #[repr(C)]
@@ -337,7 +343,7 @@ pub struct WorldRenderer {
     last_mover_poses: Option<Vec<MoverPose>>,
     stage_bytes: Vec<u8>,
     animated_stage_slots: Vec<usize>,
-    sky_vertices: Vec<Vertex>,
+    sky_vertices: Vec<SkyVertex>,
     last_sky_eye: Option<[f32; 3]>,
     time: f32,
     sky: Option<Sky>,
@@ -580,8 +586,8 @@ impl Builder<'_> {
         Some(self.shaders.len() - 1)
     }
 
-    /// First skybox declared by a sky surface of the map, one shader per cube face.
-    fn skybox(&mut self) -> Option<[Option<usize>; 6]> {
+    /// First skybox declared by a sky surface of the map.
+    fn skybox(&mut self) -> Option<wgpu::TextureView> {
         let far_box = (0..self.bsp.shaders.len()).find_map(|r| {
             let s = &self.bsp.shaders[r];
             let shader = self.content.resolve_shader(&s.name);
@@ -590,12 +596,23 @@ impl Builder<'_> {
             }
             shader.sky.and_then(|p| p.far_box)
         })?;
-        Some(SKY_FACES.map(|(suffix, ..)| {
-            let mut stage = Stage::new(MapSource::Image(format!("{far_box}_{suffix}")));
-            stage.clamp = true;
-            stage.depth_write = false;
-            self.build_shader(&[stage], false, &far_box)
-        }))
+        let faces = std::array::from_fn(|i| {
+            let suffix = ["px", "nx", "py", "ny", "pz", "nz"][i];
+            let name = format!("{far_box}_{suffix}");
+            match self.content.mip_chain(&name) {
+                Ok(mips) => mips[0].clone(),
+                Err(error) => {
+                    tracing::warn!(texture = %name, error = ?error, "sky face unavailable; using checker");
+                    Rgba8Image::checker(64, 8)
+                }
+            }
+        });
+        Some(upload::upload_cubemap(
+            self.device,
+            self.queue,
+            &far_box,
+            &faces,
+        ))
     }
 
     /// Groups the mesh triangles by shader and appends them to `indices`.
@@ -748,7 +765,7 @@ impl WorldRenderer {
                 batches: builder.batch_mesh(mesh, &mut mover_indices),
             });
         }
-        let sky_shaders = builder.skybox();
+        let sky_texture = builder.skybox();
         let Builder {
             pipelines, shaders, ..
         } = builder;
@@ -773,24 +790,6 @@ impl WorldRenderer {
         if !stage_bytes.is_empty() {
             queue.write_buffer(&stage_buf, 0, &stage_bytes);
         }
-        let sky = sky_shaders.map(|shaders| Sky {
-            shaders,
-            vertex_buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Skybox vertices"),
-                size: (24 * std::mem::size_of::<Vertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            index_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Skybox indices"),
-                contents: bytemuck::cast_slice(
-                    &(0..6u32)
-                        .flat_map(|f| [0, 1, 2, 0, 2, 3].map(|i| f * 4 + i))
-                        .collect::<Vec<_>>(),
-                ),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
-        });
 
         let lightmap = lightmap_view(device, queue, bsp, &white);
         let lm_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -823,6 +822,133 @@ impl WorldRenderer {
                     resource: wgpu::BindingResource::Sampler(&lm_sampler),
                 },
             ],
+        });
+
+        let sky_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sky cubemap"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("sky.wgsl").into()),
+        });
+        let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky cubemap"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky cubemap"),
+            bind_group_layouts: &[Some(&sky_bgl)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky cubemap"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SkyVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let sky = sky_texture.map(|texture| {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sky cubemap"),
+                layout: &sky_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: view_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&texture),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sky_sampler),
+                    },
+                ],
+            });
+            Sky {
+                pipeline: sky_pipeline,
+                bind_group,
+                vertex_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sky cubemap vertices"),
+                    size: (24 * std::mem::size_of::<SkyVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                index_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("sky cubemap indices"),
+                    contents: bytemuck::cast_slice(
+                        &(0..6u32)
+                            .flat_map(|face| [0, 1, 2, 0, 2, 3].map(|i| face * 4 + i))
+                            .collect::<Vec<_>>(),
+                    ),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            }
         });
 
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -934,12 +1060,8 @@ impl WorldRenderer {
                 self.sky_vertices.clear();
                 self.sky_vertices
                     .extend(SKY_FACES.iter().flat_map(|(_, corners)| {
-                        corners.iter().zip(SKY_UVS).map(|(c, uv)| Vertex {
+                        corners.iter().map(|c| SkyVertex {
                             position: std::array::from_fn(|i| eye[i] + c[i] * SKY_SIZE),
-                            normal: [0.0; 3],
-                            uv,
-                            lm_uv: [-1.0, -1.0],
-                            color: [255; 4],
                         })
                     }));
                 upload::write_buffer(
@@ -1021,18 +1143,12 @@ impl WorldRenderer {
         pass.set_bind_group(0, &self.view_bg, &[]);
         let mut last_pipeline = None;
         if let Some(sky) = &self.sky {
+            pass.set_pipeline(&sky.pipeline);
             pass.set_vertex_buffer(0, sky.vertex_buf.slice(..));
             pass.set_index_buffer(sky.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-            for (face, shader) in sky.shaders.iter().enumerate() {
-                if let Some(shader) = shader {
-                    let batch = Batch {
-                        shader: *shader,
-                        first: face as u32 * 6,
-                        count: 6,
-                    };
-                    self.draw_batch(pass, &batch, 0, &mut last_pipeline);
-                }
-            }
+            pass.set_bind_group(0, &sky.bind_group, &[]);
+            pass.draw_indexed(0..36, 0, 0..1);
+            pass.set_bind_group(0, &self.view_bg, &[]);
         }
         self.draw_layer(pass, false, &mut last_pipeline);
     }
