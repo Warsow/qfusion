@@ -2077,6 +2077,7 @@ dependencies = [
  "qf-content",
  "qf-game",
  "qf-math",
+ "qf-render",
  "qf-sim",
  "serde",
  "toml",
@@ -2116,6 +2117,23 @@ name = "qf-math"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "qf-render"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "image",
+ "pollster",
+ "profiling",
+ "qf-content",
+ "qf-math",
+ "qf-sim",
+ "serde",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]

@@ -1,0 +1,21 @@
+[package]
+name = "qf-render"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+profile = ["profiling/profile-with-tracing"]
+profile-collision = ["profile", "qf-content/profile-collision"]
+
+[dependencies]
+ab_glyph = "0.2"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "1.0.1"
+profiling = { workspace = true }
+qf-content = { path = "../qf-content" }
+qf-math = { path = "../qf-math", features = ["bytemuck"] }
+qf-sim = { path = "../qf-sim" }
+serde = { version = "1.0.229", features = ["derive"] }
+tracing = { workspace = true }
+wgpu = "30.0.1"
