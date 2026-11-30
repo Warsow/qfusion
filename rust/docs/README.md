@@ -19,14 +19,17 @@ The existing C/C++ codebase under `source/` serves as the behavioral and physics
 
 ## Workspace Layout
 
-The root `Cargo.toml` defines a four-crate Rust 2024 workspace under `rust/`:
+The root `Cargo.toml` defines a seven-crate Rust 2024 workspace under `rust/`:
 
 | Crate | Path | Role |
 |---|---|---|
 | `qf-math` | `rust/qf-math` | Engine-owned math types (`Vec2`, `Vec3`, `Vec4`, `Mat3`, `Mat4`, `Affine2D`, `Angles`, `ViewAngles`, `Basis`, `Bounds`, `Pose`) with optional `bytemuck` support for GPU buffers. |
-| `qf-engine` | `rust/qf-engine` | Window-, GPU-, and audio-device-free engine library (`content`, `simulation`, `game`, `sound`), embedded Rhai gametype scripts (`scripts/gametypes/bomb.rhai`), and headless CLI tools (`bsp-inspect`, `entity-survey`, `world-audit`, `qf-movecmp`). |
-| `qf-audio` | `rust/qf-audio` | WAV and Ogg Vorbis decoding, asset caching, legacy-compatible distance attenuation/stereo panning, a lock-free SPSC 128-voice mixer, and `cpal` device output. |
-| `qf-client` | `rust/qf-client` | Desktop client binary (`winit` window/input, `wgpu` BSP/MD3/HUD renderer, immediate-mode menus and HUD editor, `qf-audio` integration, local `Sim` and Bomb sessions, `.qfrec` recording, and headless `--screenshot`). |
+| `qf-content` | `rust/qf-content` | Virtual filesystem, BSP parsing, shaders, images, MD3/IQM models, HUD scripts, and headless `bsp-inspect` / `entity-survey` tools. |
+| `qf-sim` | `rust/qf-sim` | Deterministic 125 Hz movement, collision, ECS entities, combat, gameplay events, and headless `world-audit` / `qf-movecmp` tools. |
+| `qf-game` | `rust/qf-game` | Rules host and sandboxed Rhai gametype orchestration built over `qf-sim`. |
+| `qf-render` | `rust/qf-render` | Window-system-agnostic `wgpu` GPU context, map/scene/world/model/fx rendering, canvas/overlay passes, and headless rendering. |
+| `qf-audio` | `rust/qf-audio` | WAV and Ogg Vorbis decoding, asset caching, attenuation/panning, a lock-free mixer, and `cpal` device output. |
+| `qf-client` | `rust/qf-client` | Thin `winit` shell for CLI/config, content adapters, input/commands, sessions, HUD/UI, audio glue, app orchestration, and screenshots. |
 
 Outside the main Cargo workspace:
 
@@ -43,7 +46,7 @@ The repository does not vendor Warsow game archives. Runtime tools and optional 
 2. **Game archives (`basewsw`)**: Pass one or more `--game-dir <path>` flags to mount every `*.pk3` in each directory in alphabetical order (later archives override earlier ones), followed by the map `.pk3` itself.
 3. **Default search roots**: When `--game-dir` is omitted, the client mounts `C:\Program Files (x86)\Warsow 2.1\basewsw` and `%APPDATA%\Warsow 2.1\basewsw` if present. Maps downloaded through the Warsow client are stored separately under `%APPDATA%\Warsow 2.1\downloads\basewsw` and must be mounted explicitly with `--game-dir`.
 4. **Test environment variables**:
-   - `WARSOW_BASEWSW` overrides the default `basewsw` path used by `qf-engine` real-map smoke tests, `entity-survey`, and `qf-movecmp`.
+   - `WARSOW_BASEWSW` overrides the default `basewsw` path used by `qf-content` / `qf-sim` real-map smoke tests, `entity-survey`, and `qf-movecmp`.
    - `QF_BASEWSW` overrides the `basewsw` path for `qf-audio` headless content tests (`offline_render`).
    - Tests that require external game packs skip cleanly when the directory is absent.
 
@@ -160,21 +163,21 @@ Client-only UI preferences are stored under `%APPDATA%\qfusion` (Windows) or `$X
 
 ## Engine CLI Utilities
 
-All four engine utilities live in `rust/qf-engine/src/bin/` and run headlessly without GPU or window dependencies:
+The headless utilities live in `rust/qf-content/src/bin/` and `rust/qf-sim/src/bin/` and run without GPU or window dependencies without GPU or window dependencies:
 
 ```sh
 # Inspect BSP header, lump counts, collision stats, world bounds, diagnostics, and optional OBJ export
-cargo run -p qf-engine --release --bin bsp-inspect -- "<basewsw>/map_wbomb1.pk3" --entry maps/wbomb1.bsp --obj wbomb1.obj
+cargo run -p qf-content --release --bin bsp-inspect -- "<basewsw>/map_wbomb1.pk3" --entry maps/wbomb1.bsp --obj wbomb1.obj
 
 # Audit shader scripts, textures, sounds, and unhandled entity/item classnames across all map_*.pk3 packs
-cargo run -p qf-engine --release --bin world-audit -- "<basewsw>" --verbose
+cargo run -p qf-sim --release --bin world-audit -- "<basewsw>" --verbose
 
 # Survey inline brush entity classnames (*1..*N) across all official maps
-cargo run -p qf-engine --release --bin entity-survey -- --dump "<basewsw>"
+cargo run -p qf-content --release --bin entity-survey -- --dump "<basewsw>"
 
 # Generate a scripted movement recording or compare a .qfrec run against Rust and/or C++ pmove_replay
-cargo run -p qf-engine --release --bin qf-movecmp -- sample --map "<basewsw>/map_wbomb1.pk3" --out sample.qfrec
-cargo run -p qf-engine --release --bin qf-movecmp -- compare --recording sample.qfrec --rust-only
+cargo run -p qf-sim --release --bin qf-movecmp -- sample --map "<basewsw>/map_wbomb1.pk3" --out sample.qfrec
+cargo run -p qf-sim --release --bin qf-movecmp -- compare --recording sample.qfrec --rust-only
 ```
 
 ---
@@ -195,5 +198,5 @@ Linux builds of `qf-audio` and `qf-client` require system headers for ALSA (`lib
 Cross-platform simulation determinism is enforced in CI (`.github/workflows/rust-determinism.yml`) across Ubuntu, Windows, and macOS against pinned FNV-1a state-hash checkpoints and legacy movement trace fixtures:
 
 ```sh
-cargo test -p qf-engine --test bomb_synthetic --test pmove_traces --test game_host --test game_sandbox
+cargo test -p qf-sim --test pmove_traces --test bomb_synthetic --test game_host --test game_sandbox
 ```
