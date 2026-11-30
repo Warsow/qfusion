@@ -244,6 +244,7 @@ pub struct SessionPlayer {
 #[derive(Clone, Debug)]
 pub struct SessionSnapshot {
     pub local_slot: usize,
+    pub local_team: Team,
     pub eye: [f32; 3],
     pub sim_view_angles: [f32; 3],
     pub velocity: Vec3,

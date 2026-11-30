@@ -7,8 +7,8 @@ qf-engine::sound (pure descriptors)
   SoundEvent / SpeakerSet / MoverSounds / pmove & trigger mappers
         │
         ▼
-qf-client::game_sound (content mount + frame routing)
-  mounts Vfs, owns AudioDevice, updates listener, routes movement/trigger/mover/explosion events
+qf-client::audio (frame routing; content mounting is owned by qf-client::content)
+  owns AudioDevice, updates listener, routes movement/trigger/mover/explosion events; content mounting is owned by qf-client::content
         │
         ▼
 qf-audio (decoding, cache, spatialization, mixer, cpal output)
@@ -51,7 +51,7 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 
 ## Client Integration & Testing
 
-`qf-client::game_sound::GameSound` (`rust/qf-client/src/game_sound.rs`) mounts `--game-dir` packs and the map `.pk3`, registers the `tele_out -> tele_in` stock-pack fallback, preloads built-in player/world/explosion/mover/speaker sounds, starts `LOOPED_ON` map speakers, updates listener position/yaw every frame, and plays:
+`qf-client::audio::GameSound` (`rust/qf-client/src/audio.rs`) content mounted by `qf-client::content` via `--game-dir` packs and the map `.pk3`; `GameSound` registers the `tele_out -> tele_in` stock-pack fallback, preloads built-in player/world/explosion/mover/speaker sounds, starts `LOOPED_ON` map speakers, updates listener position/yaw every frame, and plays:
 
 - Local player `pmove` sounds and `TriggerEvent` sounds.
 - `MoverSounds` transitions from live `MoverPose`s.

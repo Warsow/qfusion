@@ -539,6 +539,7 @@ impl ClientSession for BombSession {
         let armor = self.hud.armor as i32;
         SessionSnapshot {
             local_slot: self.player,
+            local_team: self.host.player(self.player).team,
             eye,
             sim_view_angles: sim_angles,
             velocity: self.velocity(),

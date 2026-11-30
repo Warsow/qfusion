@@ -28,6 +28,16 @@ use crosshair::Crosshair;
 use runtime::{BombState, HudEnv, HudKeyState, HudMiniMapIcon, HudPlayer, ItemTimer};
 use weapon::{WeaponHud, WeaponSnapshot};
 
+fn sync_help_text(env: &mut HudEnv, step_output: Option<&SessionStepOutput>, now_secs: f32) {
+    env.help_text.clear();
+    if let Some(step) = step_output {
+        for text in &step.announcements {
+            env.help_text = text.clone();
+            env.tracker.record_award(text.clone(), now_secs);
+        }
+    }
+}
+
 pub fn load_hud_program(assets: &AssetManager, name: &str) -> Option<HudProgram> {
     match assets.load_hud(name) {
         Ok(program) => {
@@ -247,6 +257,7 @@ impl HudController {
         step_output: Option<&SessionStepOutput>,
         frame: HudFrameContext,
     ) {
+        sync_help_text(&mut self.env, step_output, frame.now_secs);
         self.env.toggles = self.layout.to_hud_toggles();
         self.ups.update(&HudState {
             velocity: snapshot.velocity,
@@ -297,16 +308,11 @@ impl HudController {
             .players
             .iter()
             .filter(|p| !p.is_local && p.alive)
-            .filter(|p| {
-                matches!(
-                    (snapshot.team_choice, p.team),
-                    (TeamChoice::Alpha, Team::Alpha) | (TeamChoice::Beta, Team::Beta)
-                )
-            })
+            .filter(|p| p.team == snapshot.local_team)
             .map(|p| world_overlays::TeammateMarker {
                 origin: p.origin,
-                is_carrier: snapshot.bomb_hud.as_ref().is_some_and(|b| b.carrying),
-                occluded: map.trace_solid(eye, p.origin),
+                is_carrier: false,
+                occluded: map.trace_solid(eye, p.origin + Vec3::new(0.0, 0.0, 56.0)),
             })
             .collect();
         self.env.teammate_mvp =
@@ -324,7 +330,7 @@ impl HudController {
             let team = match snapshot.team_choice {
                 TeamChoice::Alpha => Some(Team::Alpha),
                 TeamChoice::Beta => Some(Team::Beta),
-                TeamChoice::Spectator => None,
+                TeamChoice::Spectator => Some(Team::Alpha),
             };
             self.env.apply_bomb_state(&BombState {
                 match_state: bomb.match_state.clone(),
@@ -439,10 +445,6 @@ impl HudController {
                     frame.now_secs,
                 );
             }
-            for text in &step.announcements {
-                self.env.help_text = text.clone();
-                self.env.tracker.record_award(text.clone(), frame.now_secs);
-            }
         }
     }
 
@@ -479,5 +481,23 @@ impl HudController {
         }
         draw_overlays(screen, &mut self.canvas);
         &self.canvas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_text_clears_on_frames_without_announcements() {
+        let mut env = HudEnv::default();
+        let mut step = SessionStepOutput::default();
+        step.announcements.push("ROUND START".into());
+
+        sync_help_text(&mut env, Some(&step), 1.0);
+        assert_eq!(env.help_text, "ROUND START");
+
+        sync_help_text(&mut env, None, 2.0);
+        assert!(env.help_text.is_empty());
     }
 }

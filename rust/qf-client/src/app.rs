@@ -591,29 +591,29 @@ impl ApplicationHandler for App {
                             let outcome = self.ui.editor_key(key);
                             self.finish_editor(outcome);
                         }
-                    } else if self.ui.menu.is_open()
-                        && let Some(key) =
-                            crate::input::menu_key_for(&event.logical_key, self.input.shift_held())
-                    {
-                        let menu_key = match key {
-                            crate::input::MenuNavKey::Up => MenuKey::Up,
-                            crate::input::MenuNavKey::Down => MenuKey::Down,
-                            crate::input::MenuNavKey::Activate => MenuKey::Activate,
-                            crate::input::MenuNavKey::Back => MenuKey::Back,
-                        };
-                        if let Some(action) = self.ui.key(menu_key) {
-                            self.commands.push(action);
+                        return;
+                    }
+                    if self.ui.menu.is_open() {
+                        if let Some(key) = crate::input::menu_key_for(
+                            &event.logical_key,
+                            self.input.shift_held(),
+                            self.input.alt_held(),
+                        ) {
+                            let menu_key = match key {
+                                crate::input::MenuNavKey::Up => MenuKey::Up,
+                                crate::input::MenuNavKey::Down => MenuKey::Down,
+                                crate::input::MenuNavKey::Activate => MenuKey::Activate,
+                                crate::input::MenuNavKey::Back => MenuKey::Back,
+                            };
+                            if let Some(action) = self.ui.key(menu_key) {
+                                self.commands.push(action);
+                            }
+                            return;
+                        }
+                        if !matches!(&event.logical_key, Key::Named(_)) {
+                            return;
                         }
                     }
-                }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && self.ui.menu.is_open()
-                    && (matches!(&event.logical_key, Key::Named(NamedKey::F11))
-                        || (matches!(&event.logical_key, Key::Named(NamedKey::Enter))
-                            && self.input.alt_held()))
-                {
-                    self.commands.push(ClientCommand::ToggleFullscreen);
                 }
                 route_keyboard_input(
                     &mut self.input,

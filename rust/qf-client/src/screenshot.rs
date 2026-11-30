@@ -86,6 +86,8 @@ pub fn run_screenshot(
             cursor: [0.0; 2],
         },
     );
+    hud.env.time_secs = 0.0;
+    hud.env.fps = 60.0;
     let screen = Screen {
         width: shot.size.0 as f32,
         height: shot.size.1 as f32,

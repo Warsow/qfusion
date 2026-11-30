@@ -51,6 +51,22 @@ pub fn route_keyboard_input(
             state.pressed_keys.remove(&code);
         }
     }
+    if context == InputContext::Menu {
+        if element_state == ElementState::Pressed && !repeat {
+            match logical {
+                Key::Named(NamedKey::F11) => queue.push(ClientCommand::ToggleFullscreen),
+                Key::Named(NamedKey::Enter) if state.alt_held() => {
+                    queue.push(ClientCommand::ToggleFullscreen)
+                }
+                Key::Named(NamedKey::Escape) if state.shift_held() => {
+                    queue.push(ClientCommand::Quit)
+                }
+                Key::Named(NamedKey::F9) => queue.push(ClientCommand::ToggleRecording),
+                _ => {}
+            }
+        }
+        return;
+    }
     if context != InputContext::Game || element_state != ElementState::Pressed || repeat {
         return;
     }
@@ -155,11 +171,11 @@ pub fn route_focused(state: &mut InputState, focused: bool, ui_active: bool) {
     }
 }
 
-pub fn menu_key_for(logical: &Key, shift: bool) -> Option<MenuNavKey> {
+pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey> {
     match logical {
         Key::Named(NamedKey::ArrowUp) => Some(MenuNavKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(MenuNavKey::Down),
-        Key::Named(NamedKey::Enter) if !shift => Some(MenuNavKey::Activate),
+        Key::Named(NamedKey::Enter) if !alt => Some(MenuNavKey::Activate),
         Key::Named(NamedKey::Escape) if !shift => Some(MenuNavKey::Back),
         _ => None,
     }
@@ -259,6 +275,76 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn menu_context_allows_only_named_global_shortcuts() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let binds = Keybinds::default();
+        let mut queue = CommandQueue::default();
+
+        state.pressed_keys.insert(KeyCode::ShiftLeft);
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::Escape),
+            &Key::Named(NamedKey::Escape),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Escape), true, false),
+            None
+        );
+
+        state.pressed_keys.remove(&KeyCode::ShiftLeft);
+        state.pressed_keys.insert(KeyCode::AltLeft);
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Enter), false, true),
+            None
+        );
+
+        state.pressed_keys.remove(&KeyCode::AltLeft);
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::F9),
+            &Key::Named(NamedKey::F9),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::KeyG),
+            &Key::Character("g".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+
+        assert_eq!(
+            queue.drain().collect::<Vec<_>>(),
+            vec![
+                ClientCommand::Quit,
+                ClientCommand::ToggleFullscreen,
+                ClientCommand::ToggleRecording,
+            ]
+        );
+    }
     #[test]
     fn mouse_wheel_mouse_and_focus_update_input() {
         let mut state = InputState::new([0.0; 3], 3.0, 100.0);

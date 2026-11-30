@@ -109,7 +109,7 @@ impl InputState {
 
         let [dx, dy] = std::mem::take(&mut self.mouse_delta);
         let sensitivity_scale = if zoom_time > 0 {
-            qf_render::camera::zoomed_fov(self.fov, zoom_time) / self.fov
+            qf_render::camera::zoomed_fov(self.fov, qf_sim::movement::pmove::ZOOM_TIME) / self.fov
         } else {
             1.0
         };
@@ -196,6 +196,16 @@ mod tests {
         assert!(!state.right_mouse_down);
     }
 
+    #[test]
+    fn partial_zoom_time_uses_full_zoom_sensitivity_scale() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.mouse_delta = [1.0, 0.0];
+        let command = state.step_frame_input(Duration::ZERO, 1, true, true);
+        let scale = qf_render::camera::zoomed_fov(state.fov, qf_sim::movement::pmove::ZOOM_TIME)
+            / state.fov;
+        let expected_delta = -DEGREES_PER_COUNT * state.sensitivity * scale;
+        assert!((command.view_angles.to_array()[1] - expected_delta).abs() < 0.0001);
+    }
     #[test]
     fn sensitivity_and_movement_axes_match_main() {
         let mut state = InputState::new([0.0; 3], 3.0, 100.0);

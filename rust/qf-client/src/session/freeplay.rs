@@ -182,25 +182,48 @@ impl FreeplaySession {
         command: WalkCommand,
         weapons: &mut WeaponInput,
     ) -> Result<FrameEvents, StepError> {
+        let output =
+            self.step_with_world(world, models, elapsed, command, &mut || weapons.take())?;
+        let SessionStepOutput { events, .. } = output;
+        Ok(FrameEvents {
+            ticks: events.ticks,
+            triggers: events.triggers,
+            weapons: events.weapons,
+            movement: events.movement,
+            visibility: events.visibility,
+            pickup_events: events.pickup_events,
+            pickup_sounds: events.pickup_sounds,
+            sounds: events.sounds,
+        })
+    }
+
+    fn step_with_world(
+        &mut self,
+        world: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        elapsed: Duration,
+        command: WalkCommand,
+        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
+    ) -> Result<SessionStepOutput, StepError> {
         profiling::scope!("client::local_sim_advance");
         let ticks = match self.accumulator.advance_ticks(elapsed) {
             Ok(ticks) => ticks,
-            Err(crate::session::types::SessionError::Step(error)) => return Err(error),
-            Err(crate::session::types::SessionError::Game(_)) => {
-                return Err(StepError::ElapsedTimeOverflow);
-            }
+            Err(SessionError::Step(error)) => return Err(error),
+            Err(SessionError::Game(_)) => return Err(StepError::ElapsedTimeOverflow),
         };
+        self.set_alive(self.can_shoot());
         self.sim.push_input(LOCAL_SLOT, command);
-        let mut frame = FrameEvents {
-            ticks,
-            ..FrameEvents::default()
-        };
-        let mut teleported = false;
         let weapon_input = if ticks > 0 {
-            weapons.take()
+            take_weapon_input()
         } else {
             PlayerInput::default()
         };
+        let mut events = SessionEvents {
+            ticks,
+            ..SessionEvents::default()
+        };
+        let mut teleported = false;
+        let mut last_fired = BTreeMap::new();
         for tick in 0..ticks {
             let input = if tick == 0 {
                 weapon_input
@@ -213,43 +236,16 @@ impl FreeplaySession {
             };
             self.sim.push_weapon_input(LOCAL_SLOT, input);
             self.sim.tick(world, models)?;
-            let mut fired = 0;
+            let mut trigger_events = 0;
             for event in self.sim.drain_events() {
-                match event {
-                    SimEvent::Pmove { slot, event } if slot == LOCAL_SLOT => {
-                        frame.movement.push(event)
-                    }
-                    SimEvent::Pmove { .. } => {}
-                    SimEvent::Trigger(trigger) => {
-                        fired += 1;
-                        teleported |= matches!(trigger, TriggerEvent::Teleport { .. });
-                        frame.triggers.push(trigger);
-                    }
-                    SimEvent::Weapon(event) => frame.weapons.push(event),
-                    SimEvent::Pickup { event, origin } => {
-                        frame.pickup_events.push(event);
-                        let (pickup, visible) = match event {
-                            qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => {
-                                (pickup, false)
-                            }
-                            qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
-                                (pickup, true)
-                            }
-                        };
-                        frame.visibility.push((pickup, visible));
-                        frame
-                            .pickup_sounds
-                            .push(qf_sim::sound::sound_for_pickup_event(
-                                &event,
-                                origin,
-                                LOCAL_SLOT as usize,
-                            ));
-                    }
-                    SimEvent::Sound(sound) => frame.sounds.push(sound),
+                if matches!(&event, SimEvent::Trigger(_)) {
+                    trigger_events += 1;
                 }
+                teleported |=
+                    events.record_sim_event(event, LOCAL_SLOT as usize, Some(&mut last_fired));
             }
-            if let Some(walk) = self.sim.map_mut().player(LOCAL_SLOT) {
-                self.walk = walk.clone();
+            if let Some(walk_player) = self.sim.map_mut().player(LOCAL_SLOT) {
+                self.walk = walk_player.clone();
             }
             if self.tick_log.is_some() && self.is_walking() {
                 let outcome = self.sim.map_mut().last_outcome(LOCAL_SLOT).cloned();
@@ -257,7 +253,7 @@ impl FreeplaySession {
                     log.push(TickLogEntry {
                         outcome,
                         state: self.walk.state,
-                        trigger_events: fired,
+                        trigger_events,
                     });
                 }
             }
@@ -269,10 +265,13 @@ impl FreeplaySession {
             self.sim.add_player(LOCAL_SLOT, self.walk.clone());
         }
         self.accumulator.commit_remainder();
-        Ok(frame)
+        Ok(SessionStepOutput {
+            events,
+            view_rewritten: teleported,
+            ..SessionStepOutput::default()
+        })
     }
 }
-
 #[derive(Debug, Default)]
 pub struct FrameEvents {
     pub ticks: usize,
@@ -318,67 +317,9 @@ impl ClientSession for FreeplaySession {
         walk: WalkCommand,
         take_weapon_input: &mut dyn FnMut() -> PlayerInput,
     ) -> Result<SessionStepOutput, SessionError> {
-        let ticks = self.accumulator.advance_ticks(elapsed)?;
-        self.set_alive(self.can_shoot());
         let world = qf_sim::movement::bsp_world::BspWorld::new(map.bsp());
-        self.sim.push_input(LOCAL_SLOT, walk);
-        let weapon_input = if ticks > 0 {
-            take_weapon_input()
-        } else {
-            PlayerInput::default()
-        };
-        let mut events = SessionEvents {
-            ticks,
-            ..SessionEvents::default()
-        };
-        let mut teleported = false;
-        let mut last_fired = BTreeMap::new();
-        for tick in 0..ticks {
-            let input = if tick == 0 {
-                weapon_input
-            } else {
-                PlayerInput {
-                    select: None,
-                    cycle: 0,
-                    ..weapon_input
-                }
-            };
-            self.sim.push_weapon_input(LOCAL_SLOT, input);
-            self.sim.tick(&world, map.bsp())?;
-            let mut trigger_events = 0;
-            for event in self.sim.drain_events() {
-                if let SimEvent::Trigger(ref trigger) = event {
-                    trigger_events += 1;
-                    teleported |= matches!(trigger, TriggerEvent::Teleport { .. });
-                }
-                events.record_sim_event(event, LOCAL_SLOT as usize, Some(&mut last_fired));
-            }
-            if let Some(walk_player) = self.sim.map_mut().player(LOCAL_SLOT) {
-                self.walk = walk_player.clone();
-            }
-            if self.tick_log.is_some() && self.is_walking() {
-                let outcome = self.sim.map_mut().last_outcome(LOCAL_SLOT).cloned();
-                if let (Some(log), Some(outcome)) = (&mut self.tick_log, outcome) {
-                    log.push(TickLogEntry {
-                        outcome,
-                        state: self.walk.state,
-                        trigger_events,
-                    });
-                }
-            }
-        }
-        if teleported {
-            let angles =
-                qf_math::Angles::from_array(self.walk.state.view_angles.to_array()).to_view();
-            self.walk.adopt_view_angles(angles);
-            self.sim.add_player(LOCAL_SLOT, self.walk.clone());
-        }
-        self.accumulator.commit_remainder();
-        Ok(SessionStepOutput {
-            events,
-            view_rewritten: teleported,
-            ..SessionStepOutput::default()
-        })
+        self.step_with_world(&world, map.bsp(), elapsed, walk, take_weapon_input)
+            .map_err(SessionError::Step)
     }
     fn snapshot(&mut self) -> SessionSnapshot {
         let (eye, sim_angles) = self.view();
@@ -388,6 +329,7 @@ impl ClientSession for FreeplaySession {
         let inventory = self.inventory().cloned();
         SessionSnapshot {
             local_slot: LOCAL_SLOT as usize,
+            local_team: Team::Alpha,
             eye,
             sim_view_angles: sim_angles,
             velocity,
