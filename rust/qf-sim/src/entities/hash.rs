@@ -9,10 +9,10 @@ use std::fmt::Write;
 use bevy_ecs::prelude::*;
 
 use super::components::{
-    Classname, DynamicModelId, Enabled, EnemyAssets, EnemyCombat, EnemyHitbox, EnemyId,
-    EnemyPlacement, EnemyVisible, EntityAssets, EntityVisible, Level, Links, LumpIndex, Occupants,
-    Outbox, PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing, TouchKind,
-    UseKind, Volume,
+    Alive, Classname, Damageable, DynamicModelId, Enabled, EnemyId, EntityAssets, EntitySkin,
+    EntityVisible, Health, Hitbox, Level, Links, LumpIndex, MaxHealth, Occupants, Outbox,
+    PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing, TouchKind, UseKind,
+    Volume,
 };
 use super::movers::Movers;
 
@@ -108,26 +108,54 @@ pub(super) fn state_hash(world: &World) -> u64 {
     let mut enemies = Vec::new();
     if let Some(mut query) = world.try_query::<(
         &EnemyId,
-        &EnemyPlacement,
-        &EnemyHitbox,
-        &EnemyCombat,
-        &EnemyVisible,
-        &EnemyAssets,
+        &Placement,
+        &Hitbox,
+        &Health,
+        &MaxHealth,
+        &Alive,
+        &Damageable,
+        &EntityVisible,
+        &EntityAssets,
+        &EntitySkin,
     )>() {
         enemies.extend(query.iter(world).map(
-            |(id, placement, hitbox, combat, visible, assets)| {
-                (id.0, *placement, *hitbox, *combat, *visible, assets.clone())
+            |(
+                id,
+                placement,
+                hitbox,
+                health,
+                max_health,
+                alive,
+                damageable,
+                visible,
+                assets,
+                skin,
+            )| {
+                (
+                    id.0,
+                    *placement,
+                    *hitbox,
+                    *health,
+                    *max_health,
+                    *alive,
+                    *damageable,
+                    *visible,
+                    assets.clone(),
+                    skin.clone(),
+                )
             },
         ));
     }
     enemies.sort_unstable_by_key(|(id, ..)| *id);
-    for (id, placement, hitbox, combat, visible, assets) in enemies {
+    for (id, placement, hitbox, health, max_health, alive, damageable, visible, assets, skin) in
+        enemies
+    {
         hash.text(&id);
         hash.text(&(
             placement.origin[0].to_bits(),
             placement.origin[1].to_bits(),
             placement.origin[2].to_bits(),
-            placement.yaw_degrees.to_bits(),
+            placement.angles[1].to_bits(),
         ));
         hash.text(&(
             hitbox.mins[0].to_bits(),
@@ -138,14 +166,14 @@ pub(super) fn state_hash(world: &World) -> u64 {
             hitbox.maxs[2].to_bits(),
         ));
         hash.text(&(
-            combat.health.to_bits(),
-            combat.max_health.to_bits(),
-            combat.alive,
-            combat.damage_active,
+            health.0.to_bits(),
+            max_health.0.to_bits(),
+            alive.0,
+            damageable.0,
         ));
         hash.text(&visible);
-        hash.text(&assets.model);
-        hash.text(&assets.skin);
+        hash.text(&assets.models[0]);
+        hash.text(&skin.0);
     }
 
     if let Some(movers) = world.get_resource::<Movers>() {
@@ -158,7 +186,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash.text(&outbox.events);
     hash.text(&outbox.pickups);
     hash.text(&outbox.sounds);
-    hash.text(&super::roster::movement_locked(world));
+    hash.text(&super::players::movement_locked(world));
     for (slot, entity) in super::players::in_slot_order_ro(world) {
         hash.text(&slot);
         component::<super::players::Cmd>(&mut hash, world, entity);
@@ -166,11 +194,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
         component::<super::players::Noclip>(&mut hash, world, entity);
         component::<super::players::LastTick>(&mut hash, world, entity);
         component::<super::players::TeamC>(&mut hash, world, entity);
-        hash.text(
-            &world
-                .get::<super::players::Health>(entity)
-                .map(|v| v.0.to_bits()),
-        );
+        hash.text(&world.get::<Health>(entity).map(|v| v.0.to_bits()));
         hash.text(
             &world
                 .get::<super::players::Armor>(entity)
@@ -179,7 +203,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
         component::<super::players::PlayerStats>(&mut hash, world, entity);
         component::<crate::combat::Inventory>(&mut hash, world, entity);
         component::<super::weapons::WeaponCmd>(&mut hash, world, entity);
-        component::<super::weapons::Alive>(&mut hash, world, entity);
+        component::<Alive>(&mut hash, world, entity);
     }
     hash.text(&world.get_resource::<super::weapons::ShotIds>().map(|s| s.0));
     hash.text(&super::weapons::shots(world));

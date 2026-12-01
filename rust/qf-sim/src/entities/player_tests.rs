@@ -222,20 +222,19 @@ fn non_finite_input_is_reported_without_moving() {
 fn roster_mutations_and_physics_share_one_player_state() {
     let mut map = map();
     map.init_roster();
-    let slot = map.roster().add(crate::combat::Team::Beta);
-    assert!(map.roster().get(slot).unwrap().health == 0.0);
-    map.roster()
-        .with_player_mut(slot, |player| {
-            player.alive = true;
-            player.health = 75.0;
-            player.origin = Vec3::new(12.0, 34.0, 56.0);
-            player.yaw = 90.0;
-            player
-                .inventory
-                .give_weapon(crate::combat::WeaponId::RocketLauncher, 7);
-            player.stats.insert("rounds".to_owned(), 3);
-        })
-        .unwrap();
+    let slot = map.add_roster_player(crate::combat::Team::Beta);
+    assert!(map.get_player(slot).unwrap().health == 0.0);
+    map.with_player_mut(slot, |player| {
+        player.alive = true;
+        player.health = 75.0;
+        player.origin = Vec3::new(12.0, 34.0, 56.0);
+        player.yaw = 90.0;
+        player
+            .inventory
+            .give_weapon(crate::combat::WeaponId::RocketLauncher, 7);
+        player.stats.insert("rounds".to_owned(), 3);
+    })
+    .unwrap();
     map.set_noclip(0, true);
     map.push_input(
         0,
@@ -247,7 +246,7 @@ fn roster_mutations_and_physics_share_one_player_state() {
 
     map.tick_players(&Floor, &Models, 8).unwrap();
 
-    let snapshot = map.roster().get(slot).unwrap();
+    let snapshot = map.get_player(slot).unwrap();
     let physics = map.player(0).unwrap();
     assert_eq!(snapshot.origin, physics.state.origin);
     assert_eq!(snapshot.velocity, physics.state.velocity);

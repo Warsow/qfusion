@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use qf_math::{Bounds, Vec3};
 use qf_sim::combat::player::Player;
-use qf_sim::entities::roster::Roster;
 use qf_sim::entities::{MoverWorld, TriggerEvent};
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
 use qf_sim::sim::{Sim, SimEvent};
@@ -40,10 +39,6 @@ impl Core {
         )
     }
 
-    pub(super) fn roster(&mut self) -> Roster<'_> {
-        self.sim.map_mut().roster()
-    }
-
     pub(super) fn forward_map_events(&mut self) {
         for event in self.sim.map_mut().drain_events() {
             let (kind, fields) = match event {
@@ -78,7 +73,7 @@ impl Game {
         let mut core = self.core();
         usize::try_from(id)
             .ok()
-            .and_then(|id| core.roster().with_player_mut(id, f))
+            .and_then(|id| core.sim.map_mut().with_player_mut(id, f))
             .ok_or_else(|| format!("no such player {id}").into())
     }
 }

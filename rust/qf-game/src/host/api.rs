@@ -385,8 +385,8 @@ pub(super) fn register_api(engine: &mut Engine) {
             let origin = to_vec3(&origin)?;
             let mut core = g.core();
             let mut hits = rhai::Array::new();
-            for slot in 0..core.roster().len() {
-                let Some(player) = core.roster().get(slot).filter(|p| p.alive) else {
+            for slot in 0..core.sim.map_mut().player_count() {
+                let Some(player) = core.sim.map_mut().get_player(slot).filter(|p| p.alive) else {
                     continue;
                 };
                 let target = player.origin + Vec3::new(0.0, 0.0, 8.0);
@@ -458,7 +458,7 @@ pub(super) fn register_api(engine: &mut Engine) {
         },
     );
     engine.register_fn("player_count", |g: &mut Game| {
-        g.core().roster().len() as i64
+        g.core().sim.map_mut().player_count() as i64
     });
     engine.register_fn("team", |g: &mut Game, id: i64| {
         g.player_mut(id, |p| p.team.index() as i64)
@@ -629,7 +629,7 @@ pub(super) fn register_api(engine: &mut Engine) {
         },
     );
     engine.register_fn("set_movement_locked", |g: &mut Game, locked: bool| {
-        g.core().roster().set_movement_locked(locked);
+        g.core().sim.map_mut().set_movement_locked(locked);
     });
     engine.register_fn("emit", |g: &mut Game, kind: &str, data: Map| {
         let fields = data

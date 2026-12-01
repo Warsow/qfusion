@@ -11,17 +11,18 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use crate::combat::Inventory;
-use crate::combat::player::{START_HEALTH, Team};
+use crate::combat::player::{Player as PlayerView, START_HEALTH, Team};
 use crate::movement::player::{PlayerCommand, StepError};
 use crate::movement::pmove::{
     CONTENTS_BODY, PmTrace, PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext,
 };
 use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
 
-use super::components::{Player, PlayerPresence, Slot};
+use super::components::{
+    Alive, Damageable, Health, Hitbox, Knockback, MaxHealth, Player, PlayerPresence, Slot,
+};
 use super::movers::{self, MoverWorld};
 use super::schedule::{Borrowed, take_predicted};
-use super::weapons::Alive;
 use super::{BrushModels, logic};
 
 /// The usercmd applied by the next tick.
@@ -48,36 +49,229 @@ pub(super) struct Fault(pub Option<StepError>);
 pub(super) struct TeamC(pub Team);
 
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub(super) struct Health(pub f32);
-
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub(super) struct Armor(pub f32);
 
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub(super) struct PlayerStats(pub std::collections::BTreeMap<String, i64>);
 
+/// `set_movement_locked`: whether player movement input is frozen by the gametype.
+#[derive(Resource, Debug)]
+pub(super) struct MovementLock(pub bool);
+
+/// Per-tick published HUD values, by slot.
+#[derive(Resource, Debug, Default)]
+pub(super) struct HudState(
+    pub std::collections::BTreeMap<usize, std::collections::BTreeMap<String, crate::value::Value>>,
+);
+
+/// Slot -> entity, dense and stable.
+#[derive(Resource, Debug, Default)]
+pub(super) struct SlotIndex(pub Vec<Entity>);
+
+pub(super) fn init_resources(world: &mut World) {
+    world.insert_resource(MovementLock(true));
+    world.insert_resource(HudState::default());
+    world.insert_resource(SlotIndex::default());
+    for (slot, entity) in in_slot_order(world) {
+        sync_slot_index(world, usize::from(slot), entity);
+    }
+}
+
+fn sync_slot_index(world: &mut World, slot: usize, entity: Entity) {
+    if !world.contains_resource::<SlotIndex>() {
+        world.insert_resource(SlotIndex::default());
+    }
+    let mut index = world.resource_mut::<SlotIndex>();
+    let expected = slot + 1;
+    if index.0.len() < expected {
+        index.0.resize(expected, entity);
+    }
+    index.0[slot] = entity;
+}
+
+fn default_walker() -> Walker {
+    Walker(WalkPlayer::from_noclip(
+        &crate::movement::player::NoclipPlayer {
+            position: Vec3::ZERO,
+            view_angles: qf_math::ViewAngles::ZERO,
+        },
+    ))
+}
+
 pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
-    match entity_of(world, slot) {
-        Some(entity) => {
-            world.entity_mut(entity).insert(Walker(player));
+    let origin = player.state.origin;
+    let mins = player.state.mins;
+    let maxs = player.state.maxs;
+    let existing = entity_of(world, slot);
+    let entity = existing.unwrap_or_else(|| world.spawn_empty().id());
+    let mut entity_mut = world.entity_mut(entity);
+    entity_mut.insert((Slot(slot), Walker(player), Hitbox { origin, mins, maxs }));
+    if existing.is_none() {
+        entity_mut.insert((
+            Cmd::default(),
+            Knockback::default(),
+            Noclip::default(),
+            LastTick::default(),
+            Inventory::default(),
+            super::weapons::WeaponCmd::default(),
+            Alive(true),
+            Damageable(true),
+            TeamC(Team::Alpha),
+            Health(START_HEALTH),
+            MaxHealth(START_HEALTH),
+            Armor(0.0),
+            PlayerStats::default(),
+        ));
+    } else {
+        if !entity_mut.contains::<Cmd>() {
+            entity_mut.insert(Cmd::default());
         }
-        None => {
-            world.spawn((
-                Slot(slot),
-                Cmd::default(),
-                Walker(player),
-                Noclip::default(),
-                LastTick::default(),
-                Inventory::default(),
-                super::weapons::WeaponCmd::default(),
-                super::weapons::Alive(true),
-                TeamC(Team::Alpha),
-                Health(START_HEALTH),
-                Armor(0.0),
-                PlayerStats::default(),
-            ));
+        if !entity_mut.contains::<Knockback>() {
+            entity_mut.insert(Knockback::default());
+        }
+        if !entity_mut.contains::<Noclip>() {
+            entity_mut.insert(Noclip::default());
+        }
+        if !entity_mut.contains::<LastTick>() {
+            entity_mut.insert(LastTick::default());
+        }
+        if !entity_mut.contains::<Inventory>() {
+            entity_mut.insert(Inventory::default());
+        }
+        if !entity_mut.contains::<super::weapons::WeaponCmd>() {
+            entity_mut.insert(super::weapons::WeaponCmd::default());
+        }
+        if !entity_mut.contains::<Alive>() {
+            entity_mut.insert(Alive(true));
+        }
+        if !entity_mut.contains::<TeamC>() {
+            entity_mut.insert(TeamC(Team::Alpha));
+        }
+        if !entity_mut.contains::<Health>() {
+            entity_mut.insert(Health(START_HEALTH));
+        }
+        if !entity_mut.contains::<MaxHealth>() {
+            entity_mut.insert(MaxHealth(START_HEALTH));
+        }
+        if !entity_mut.contains::<Armor>() {
+            entity_mut.insert(Armor(0.0));
+        }
+        if !entity_mut.contains::<PlayerStats>() {
+            entity_mut.insert(PlayerStats::default());
+        }
+        if !entity_mut.contains::<Damageable>() {
+            entity_mut.insert(Damageable(true));
         }
     }
+    sync_slot_index(world, usize::from(slot), entity);
+}
+
+pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
+    if !world.contains_resource::<MovementLock>() {
+        world.insert_resource(MovementLock(true));
+    }
+    if !world.contains_resource::<HudState>() {
+        world.insert_resource(HudState::default());
+    }
+    if !world.contains_resource::<SlotIndex>() {
+        world.insert_resource(SlotIndex::default());
+    }
+    let slot = world.resource::<SlotIndex>().0.len();
+    let slot = u8::try_from(slot).expect("maximum player slot count exceeded");
+    spawn(world, slot, default_walker().0);
+    let entity = entity_of(world, slot).expect("spawned player must exist");
+    world.entity_mut(entity).insert((
+        TeamC(team),
+        Alive(false),
+        Damageable(false),
+        Health(0.0),
+        MaxHealth(START_HEALTH),
+        Armor(0.0),
+        Inventory::default(),
+        PlayerStats::default(),
+        Noclip(team.is_spectator()),
+    ));
+    usize::from(slot)
+}
+
+pub(super) fn player_count(world: &World) -> usize {
+    world
+        .get_resource::<SlotIndex>()
+        .map_or(0, |index| index.0.len())
+}
+
+fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
+    world.get_resource::<SlotIndex>()?.0.get(slot).copied()
+}
+
+pub(super) fn get_player(world: &World, slot: usize) -> Option<PlayerView> {
+    let entity = roster_entity(world, slot)?;
+    let walker = &world.get::<Walker>(entity)?.0;
+    Some(PlayerView {
+        team: world.get::<TeamC>(entity)?.0,
+        alive: world.get::<Alive>(entity)?.0,
+        health: world.get::<Health>(entity)?.0,
+        armor: world.get::<Armor>(entity)?.0,
+        origin: walker.state.origin,
+        velocity: walker.state.velocity,
+        yaw: walker.view_angles.yaw,
+        pitch: walker.view_angles.pitch,
+        inventory: world.get::<Inventory>(entity)?.clone(),
+        stats: world.get::<PlayerStats>(entity)?.0.clone(),
+    })
+}
+
+pub(super) fn with_player_mut<R>(
+    world: &mut World,
+    slot: usize,
+    f: impl FnOnce(&mut PlayerView) -> R,
+) -> Option<R> {
+    let entity = roster_entity(world, slot)?;
+    let mut player = get_player(world, slot)?;
+    let previous_team = player.team;
+    let result = f(&mut player);
+    if player.team.is_spectator() {
+        player.alive = false;
+    }
+    let current_noclip = world.get::<Noclip>(entity).is_some_and(|noclip| noclip.0);
+    let desired_noclip = if player.team.is_spectator() {
+        true
+    } else if previous_team.is_spectator() {
+        false
+    } else {
+        current_noclip
+    };
+    let damageable = player.alive && !desired_noclip && !player.team.is_spectator();
+    let mut entity_mut = world.entity_mut(entity);
+    entity_mut.insert(Noclip(desired_noclip));
+    entity_mut.insert((
+        TeamC(player.team),
+        Alive(player.alive),
+        Damageable(damageable),
+        Health(player.health),
+        MaxHealth(START_HEALTH),
+        Armor(player.armor),
+        player.inventory,
+        PlayerStats(player.stats),
+    ));
+    if let Some(mut walker) = entity_mut.get_mut::<Walker>() {
+        walker.0.state.origin = player.origin;
+        walker.0.state.velocity = player.velocity;
+        walker.0.view_angles = qf_math::ViewAngles::new(player.pitch, player.yaw, 0.0);
+    }
+    let hitbox = entity_mut.get::<Walker>().map(|walker| Hitbox {
+        origin: walker.0.state.origin,
+        mins: walker.0.state.mins,
+        maxs: walker.0.state.maxs,
+    });
+    if let Some(hitbox) = hitbox {
+        entity_mut.insert(hitbox);
+    }
+    Some(result)
+}
+
+pub(super) fn movement_locked(world: &World) -> Option<bool> {
+    world.get_resource::<MovementLock>().map(|lock| lock.0)
 }
 
 pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
@@ -85,11 +279,22 @@ pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
 }
 
 pub(super) fn entity_of(world: &mut World, slot: u8) -> Option<Entity> {
-    world
+    if let Some(entity) = world
+        .get_resource::<SlotIndex>()
+        .and_then(|index| index.0.get(usize::from(slot)).copied())
+        && world
+            .get::<Slot>(entity)
+            .is_some_and(|indexed| indexed.0 == slot)
+    {
+        return Some(entity);
+    }
+    let entity = world
         .query::<(Entity, &Slot)>()
         .iter(world)
-        .find(|(_, s)| s.0 == slot)
-        .map(|(entity, _)| entity)
+        .find(|(_, value)| value.0 == slot)
+        .map(|(entity, _)| entity)?;
+    sync_slot_index(world, usize::from(slot), entity);
+    Some(entity)
 }
 
 /// Players in ascending slot order.
@@ -459,12 +664,22 @@ pub(super) fn movement(world: &mut World) {
                         walker.view_angles = flier.view_angles;
                         walker.ground_entity = None;
                         walker.touched.clear();
+                        let hitbox = Hitbox {
+                            origin: walker.state.origin,
+                            mins: walker.state.mins,
+                            maxs: walker.state.maxs,
+                        };
                         world
                             .entity_mut(entity)
-                            .insert((Walker(walker), LastTick(None)));
+                            .insert((Walker(walker), hitbox, LastTick(None)));
                     }
                     Err(error) => {
-                        world.entity_mut(entity).insert(Walker(walker));
+                        let hitbox = Hitbox {
+                            origin: walker.state.origin,
+                            mins: walker.state.mins,
+                            maxs: walker.state.maxs,
+                        };
+                        world.entity_mut(entity).insert((Walker(walker), hitbox));
                         world.resource_mut::<Fault>().0.get_or_insert(error);
                     }
                 }
@@ -490,12 +705,24 @@ pub(super) fn movement(world: &mut World) {
                             movers::touched_by_player(world, lump, time_ms);
                         }
                     }
-                    world
-                        .entity_mut(entity)
-                        .insert((Walker(walker), LastTick(Some(outcome))));
+                    let hitbox = Hitbox {
+                        origin: walker.state.origin,
+                        mins: walker.state.mins,
+                        maxs: walker.state.maxs,
+                    };
+                    world.entity_mut(entity).insert((
+                        Walker(walker),
+                        hitbox,
+                        LastTick(Some(outcome)),
+                    ));
                 }
                 Err(error) => {
-                    world.entity_mut(entity).insert(Walker(walker));
+                    let hitbox = Hitbox {
+                        origin: walker.state.origin,
+                        mins: walker.state.mins,
+                        maxs: walker.state.maxs,
+                    };
+                    world.entity_mut(entity).insert((Walker(walker), hitbox));
                     let fault = &mut world.resource_mut::<Fault>().0;
                     fault.get_or_insert(error);
                 }
