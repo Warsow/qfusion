@@ -360,22 +360,14 @@ impl MapEntities {
     }
 
     pub fn publish_hud(&mut self, slot: usize, values: BTreeMap<String, Value>) {
-        if !self.world.contains_resource::<players::HudState>() {
-            self.init_roster();
-        }
-        self.world
-            .resource_mut::<players::HudState>()
-            .0
-            .insert(slot, values);
+        players::publish_hud(&mut self.world, slot, values);
     }
 
     pub fn clear_hud(&mut self) {
-        if let Some(mut hud) = self.world.get_resource_mut::<players::HudState>() {
-            hud.0.clear();
-        }
+        players::clear_hud(&mut self.world);
     }
 
     pub fn hud(&self, slot: usize) -> Option<&BTreeMap<String, Value>> {
-        self.world.get_resource::<players::HudState>()?.0.get(&slot)
+        players::hud(&self.world, slot)
     }
 }

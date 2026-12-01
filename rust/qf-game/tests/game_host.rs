@@ -208,6 +208,54 @@ fn direct_host_damage_records_world_damage_and_killed_once() {
         1
     );
 }
+
+#[test]
+fn nested_apply_damage_reflection_emits_separate_attacker_events() {
+    let script = r#"
+fn init(g) {}
+fn tick(g) {}
+fn on_player_joined(g, id) { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+fn on_damage(g, victim, attacker, amount) {
+    g.apply_damage(attacker, 250.0);
+    g.apply_damage(victim, amount);
+}
+"#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    let victim = host.add_player(Team::Alpha).unwrap();
+    let attacker = host.add_player(Team::Alpha).unwrap();
+
+    host.damage(victim, Some(attacker), 50.0).unwrap();
+
+    let victim_player = host.player(victim);
+    assert!(victim_player.alive);
+    assert!(!host.player(attacker).alive);
+
+    let events = host.take_sim_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        qf_sim::sim::SimEvent::Damage(qf_sim::combat::DamageRequest {
+            victim: event_victim,
+            ..
+        }) if *event_victim == victim
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        qf_sim::sim::SimEvent::Damage(qf_sim::combat::DamageRequest {
+            victim: event_victim,
+            cause: qf_sim::combat::DamageCause::World,
+            ..
+        }) if *event_victim == attacker
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        qf_sim::sim::SimEvent::Killed {
+            victim: event_victim,
+            cause: qf_sim::combat::DamageCause::World,
+            ..
+        } if *event_victim == attacker
+    )));
+}
+
 #[test]
 fn engine_discovers_map_explosives_with_legacy_defaults() {
     let entities = [

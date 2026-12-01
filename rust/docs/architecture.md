@@ -107,7 +107,7 @@ Physics, weapons, triggers, and Rhai scripts never traverse raw BSP nodes direct
 ### 4. Movement & Trigger Touch Seam (`pmove` + `PmoveTouch`)
 
 - `pmove` (`simulation/pmove.rs`) is a pure function `(world: &W, rules: &PmoveRules, state: &mut PmoveState, cmd: &PmoveCommand) -> PmoveResult` with no dependency on `bevy_ecs`, Rhai, or map entity types. This keeps `pmove` directly testable against procedural C++ trace fixtures and reusable for future client-side prediction.
-- Mid-move trigger interaction (jump pads, teleporters, hurt volumes) plugs in via `PmoveTouch::touch_triggers`, implemented in the ECS schedule by `TouchHook` (`simulation/entities/players.rs`) at the exact legacy `PMoveTouchTriggers` point in the step.
+- Mid-move trigger interaction (jump pads, teleporters, hurt volumes) plugs in via `PmoveTouch::touch_triggers`, implemented in the ECS schedule by `TouchHook` (`simulation/entities/players/`) at the exact legacy `PMoveTouchTriggers` point in the step.
 
 ### 5. Simulation Boundary (`Sim`, `SimView`, `SimEvent`, `SimLog`)
 

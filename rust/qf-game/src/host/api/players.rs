@@ -17,8 +17,11 @@ fn apply_damage(g: &Game, victim: usize, amount: f32) -> ScriptResult<bool> {
     }
 
     let request = match core.active_damage {
-        Some(request) => request,
-        None => {
+        Some(request) if request.victim == victim => {
+            core.active_damage = None;
+            request
+        }
+        _ => {
             let cause = if core.take_pending_blast_damage(victim, amount) {
                 DamageCause::Blast
             } else {
