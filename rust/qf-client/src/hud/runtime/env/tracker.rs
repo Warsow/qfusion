@@ -83,6 +83,7 @@ impl HudTracker {
         });
     }
 
+    #[allow(clippy::manual_clamp)]
     pub fn record_damage(
         &mut self,
         eye: Vec3,

@@ -360,7 +360,7 @@ impl Mixer {
             let spatial = !matches!(voice.params.placement, Placement::Local);
             let mut finished = false;
 
-            for frame in out.chunks_exact_mut(2) {
+            for frame in out.as_chunks_mut::<2>().0 {
                 if voice.position >= total as f64 {
                     if voice.params.looping {
                         voice.position %= total as f64;

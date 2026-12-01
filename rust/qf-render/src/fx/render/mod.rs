@@ -1,38 +1,31 @@
 //! GPU renderer for 3D weapon projectiles, impact models, billboard sprites, and beams.
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
-
-use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 use qf_content::assets::{AssetKind, AssetReference};
 use qf_content::image::Rgba8Image;
-use qf_content::md3::Md3Surface;
-use qf_content::shader::{AlphaFunc, AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Stage};
 use qf_math::{Mat4, Vec3, ViewAngles};
 use qf_sim::combat::{Projectile, WeaponId};
 
 use crate::fx::assets::{
-    BeamKind, Fx, HitModel, ProjectileModel, SpriteKind, WeaponProjectionRig, beam_start,
-    load_weapon_projection_rigs, oriented_matrix, projectile_visible,
+    BeamKind, Fx, HitModel, ProjectileModel, SpriteKind, beam_start, load_weapon_projection_rigs,
+    oriented_matrix, projectile_visible,
 };
-use crate::model::strip_extension;
 use crate::upload;
 use crate::world::material::Content;
-use crate::world::{DEPTH_FORMAT, blend_factor, tc_affine, upload_texture};
+use crate::world::upload_texture;
 
 mod geometry;
 mod loader;
 mod prepare;
 mod types;
 
-use geometry::{eval_stage_uniform, push_beam_geometry, push_quad, stage_frame};
+use geometry::push_beam_geometry;
 use loader::Loader;
 pub use types::FxRenderer;
 use types::{
-    DrawUniform, FxVertex, INITIAL_DRAWS, INITIAL_DYN_INDICES, INITIAL_DYN_VERTS, MAX_STAGES,
-    MeshRef, PreparedDraw, ViewUniform, create_draw_buffer,
+    DrawUniform, INITIAL_DRAWS, INITIAL_DYN_INDICES, INITIAL_DYN_VERTS, MeshRef, ViewUniform,
+    create_draw_buffer,
 };
 
 impl FxRenderer {
@@ -215,6 +208,7 @@ impl FxRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,

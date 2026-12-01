@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::combat::pickups::PickupEvent;
     use crate::combat::{Inventory, Projectile, WeaponEvent, WeaponId};

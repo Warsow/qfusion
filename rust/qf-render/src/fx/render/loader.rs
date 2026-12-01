@@ -1,25 +1,15 @@
 //! FX shader and texture loading.
 
-use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-use qf_content::assets::{AssetKind, AssetReference};
 use qf_content::image::Rgba8Image;
 use qf_content::md3::Md3Surface;
-use qf_content::shader::{AlphaFunc, AlphaGen, Blend, BlendFactor, MapSource, RgbGen, Stage};
-use qf_math::{Mat4, Vec3};
-use qf_sim::combat::WeaponId;
+use qf_content::shader::{Blend, BlendFactor, MapSource, Stage};
 
 pub(crate) use super::types::Loader;
 use super::types::*;
-use crate::fx::assets::{
-    BeamKind, HitModel, ProjectileModel, SpriteKind, WeaponProjectionRig, beam_start,
-    load_weapon_projection_rigs, oriented_matrix, projectile_visible,
-};
 use crate::model::strip_extension;
-use crate::upload;
-use crate::world::material::Content;
-use crate::world::{DEPTH_FORMAT, blend_factor, tc_affine, upload_texture};
+use crate::world::{DEPTH_FORMAT, blend_factor, upload_texture};
 
 impl Loader<'_> {
     fn texture(&mut self, name: &str) -> wgpu::TextureView {

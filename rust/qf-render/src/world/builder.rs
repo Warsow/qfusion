@@ -6,21 +6,15 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use qf_content::assets::AssetManager;
 use qf_content::bsp::{Bsp, WorldMesh};
 use qf_content::image::Rgba8Image;
 use qf_content::shader::{Blend, MapSource, Shader, Stage};
-use qf_math::{Mat4, Vec3};
-use qf_sim::entities::MoverPose;
+use qf_math::Mat4;
 
-use super::material::{StageUniform, stage_uniform};
+use super::material::StageUniform;
 use super::{Content, MAX_STAGES, SURF_NODRAW, SURF_SKIP, SURF_SKY};
-use super::{
-    DEPTH_FORMAT, SKY_FACES, SKY_SIZE, Sky, SkyVertex, blend_factor, tc_affine, upload_texture,
-    waveform_varies_with_time,
-};
-use crate::seams::{DynamicLight, PackedDynamicLights, pack_dynamic_lights};
-use crate::upload;
+use super::{DEPTH_FORMAT, blend_factor, upload_texture};
+use crate::seams::PackedDynamicLights;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

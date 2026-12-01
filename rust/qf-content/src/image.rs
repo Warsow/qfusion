@@ -159,7 +159,7 @@ impl Rgba8Image {
     }
 
     pub fn has_alpha(&self) -> bool {
-        self.pixels.chunks_exact(4).any(|p| p[3] != 255)
+        self.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
     }
 }
 

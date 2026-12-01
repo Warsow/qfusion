@@ -1,13 +1,11 @@
 use std::time::Duration;
 
-use qf_game::GameError;
 use qf_math::{Vec3, ViewAngles};
 use qf_sim::combat::{PlayerInput, WeaponEvent};
 use qf_sim::entities::TriggerEvent;
 use qf_sim::movement::walk::{TickLogEntry, WalkCommand};
 use qf_sim::sim::SimEvent;
 
-use crate::input::weapon::WeaponInput;
 use crate::session::types::SessionError;
 
 use super::BombFrameEvents;
@@ -142,19 +140,5 @@ impl LocalGameSession {
         self.accumulator.commit_remainder();
         self.refresh_hud();
         Ok((frame, respawned, teleported))
-    }
-
-    pub(crate) fn advance_frame(
-        &mut self,
-        elapsed: Duration,
-        command: WalkCommand,
-        weapons: &mut WeaponInput,
-    ) -> Result<(BombFrameEvents, bool), GameError> {
-        let mut take_weapon_input = || weapons.take();
-        match self.advance_core(elapsed, command, &mut take_weapon_input) {
-            Ok((frame, respawned, _)) => Ok((frame, respawned)),
-            Err(SessionError::Game(error)) => Err(error),
-            Err(SessionError::Step(error)) => Err(GameError::Script(error.to_string())),
-        }
     }
 }

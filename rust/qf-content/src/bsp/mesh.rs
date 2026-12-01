@@ -73,7 +73,7 @@ impl Bsp {
                 mesh.colors.push(v.color);
             }
             let e = &self.elements[f.first_elem as usize..(f.first_elem + f.num_elems) as usize];
-            for tri in e.chunks_exact(3) {
+            for tri in e.as_chunks::<3>().0 {
                 mesh.indices.extend(tri.iter().map(|i| base + i));
                 mesh.triangle_shaders.push(f.shader as u32);
             }
@@ -124,7 +124,7 @@ impl WorldMesh {
         for p in &self.positions {
             let _ = writeln!(s, "v {} {} {}", p[0], p[1], p[2]);
         }
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let _ = writeln!(s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
         }
         s

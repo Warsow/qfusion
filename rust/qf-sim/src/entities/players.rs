@@ -64,9 +64,9 @@ pub(super) struct HudState(
     pub std::collections::BTreeMap<usize, std::collections::BTreeMap<String, crate::value::Value>>,
 );
 
-/// Slot -> entity, dense and stable.
+/// Slot -> entity, sparse and stable.
 #[derive(Resource, Debug, Default)]
-pub(super) struct SlotIndex(pub Vec<Entity>);
+pub(super) struct SlotIndex(pub Vec<Option<Entity>>);
 
 pub(super) fn init_resources(world: &mut World) {
     world.insert_resource(MovementLock(true));
@@ -84,9 +84,9 @@ fn sync_slot_index(world: &mut World, slot: usize, entity: Entity) {
     let mut index = world.resource_mut::<SlotIndex>();
     let expected = slot + 1;
     if index.0.len() < expected {
-        index.0.resize(expected, entity);
+        index.0.resize(expected, None);
     }
-    index.0[slot] = entity;
+    index.0[slot] = Some(entity);
 }
 
 fn default_walker() -> Walker {
@@ -176,8 +176,14 @@ pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
     if !world.contains_resource::<SlotIndex>() {
         world.insert_resource(SlotIndex::default());
     }
-    let slot = world.resource::<SlotIndex>().0.len();
-    let slot = u8::try_from(slot).expect("maximum player slot count exceeded");
+    let occupied: std::collections::BTreeSet<u8> = world
+        .query::<(Entity, &Slot)>()
+        .iter(world)
+        .map(|(_, slot)| slot.0)
+        .collect();
+    let slot = (0..=u8::MAX)
+        .find(|slot| !occupied.contains(slot))
+        .expect("maximum player slot count exceeded");
     spawn(world, slot, default_walker().0);
     let entity = entity_of(world, slot).expect("spawned player must exist");
     world.entity_mut(entity).insert((
@@ -195,13 +201,33 @@ pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
 }
 
 pub(super) fn player_count(world: &World) -> usize {
-    world
-        .get_resource::<SlotIndex>()
-        .map_or(0, |index| index.0.len())
+    world.get_resource::<SlotIndex>().map_or(0, |index| {
+        index
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(slot, entity)| {
+                entity.is_some_and(|entity| {
+                    world
+                        .get::<Slot>(entity)
+                        .is_some_and(|indexed| usize::from(indexed.0) == *slot)
+                })
+            })
+            .count()
+    })
 }
 
 fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
-    world.get_resource::<SlotIndex>()?.0.get(slot).copied()
+    let entity = world
+        .get_resource::<SlotIndex>()?
+        .0
+        .get(slot)
+        .copied()
+        .flatten()?;
+    world
+        .get::<Slot>(entity)
+        .is_some_and(|indexed| usize::from(indexed.0) == slot)
+        .then_some(entity)
 }
 
 pub(super) fn get_player(world: &World, slot: usize) -> Option<PlayerView> {
@@ -275,13 +301,21 @@ pub(super) fn movement_locked(world: &World) -> Option<bool> {
 }
 
 pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
-    entity_of(world, slot).is_some_and(|entity| world.despawn(entity))
+    let removed = entity_of(world, slot).is_some_and(|entity| world.despawn(entity));
+    if removed
+        && let Some(mut index) = world.get_resource_mut::<SlotIndex>()
+        && let Some(entry) = index.0.get_mut(usize::from(slot))
+    {
+        *entry = None;
+    }
+    removed
 }
 
 pub(super) fn entity_of(world: &mut World, slot: u8) -> Option<Entity> {
     if let Some(entity) = world
         .get_resource::<SlotIndex>()
         .and_then(|index| index.0.get(usize::from(slot)).copied())
+        .flatten()
         && world
             .get::<Slot>(entity)
             .is_some_and(|indexed| indexed.0 == slot)
@@ -560,81 +594,6 @@ fn support_point(origin: Vec3, mins: Vec3, maxs: Vec3, normal: Vec3) -> Vec3 {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct EmptyWorld;
-
-    impl PmoveWorld for EmptyWorld {
-        fn trace(&self, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
-            PmTrace::miss(end)
-        }
-
-        fn point_contents(&self, _point: Vec3) -> u32 {
-            0
-        }
-    }
-
-    fn body() -> PlayerBody {
-        PlayerBody {
-            entity: PLAYER_ENTITY_BASE,
-            origin: Vec3::ZERO,
-            mins: Vec3::new(-16.0, -16.0, -24.0),
-            maxs: Vec3::new(16.0, 16.0, 40.0),
-        }
-    }
-
-    #[test]
-    fn player_body_uses_legacy_octagonal_hull() {
-        let hit = trace_player_body(
-            body(),
-            Vec3::new(0.0, -50.0, 8.0),
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Vec3::new(0.0, 50.0, 8.0),
-        );
-        assert!(hit.fraction < 1.0);
-        assert_eq!(hit.plane_normal, -Vec3::Y);
-
-        let corner = trace_player_body(
-            body(),
-            Vec3::new(-50.0, -50.0, 8.0),
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Vec3::new(50.0, 50.0, 8.0),
-        );
-        assert!(corner.fraction < 1.0);
-        assert!(
-            corner.plane_normal.x.abs() > 0.7 && corner.plane_normal.y.abs() > 0.7,
-            "{:?}",
-            corner.plane_normal
-        );
-    }
-
-    #[test]
-    fn player_world_blocks_other_bodies_only_for_body_masks() {
-        let empty = EmptyWorld;
-        let world = PlayerWorld {
-            world: &empty,
-            bodies: vec![body()],
-        };
-        let start = Vec3::new(50.0, 0.0, 8.0);
-        let end = Vec3::new(-50.0, 0.0, 8.0);
-        let block = world.trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_BODY);
-        assert!(block.fraction < 1.0);
-        assert_eq!(block.entity, PLAYER_ENTITY_BASE);
-        assert!(world.is_player_entity(block.entity));
-
-        assert_eq!(
-            world
-                .trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_BODY >> 1)
-                .fraction,
-            1.0
-        );
-    }
-}
-
 /// The `Movement` system: every player moves once, in slot order.
 pub(super) fn movement(world: &mut World) {
     profiling::scope!("qf-sim::schedule::movement");
@@ -729,4 +688,79 @@ pub(super) fn movement(world: &mut World) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyWorld;
+
+    impl PmoveWorld for EmptyWorld {
+        fn trace(&self, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
+            PmTrace::miss(end)
+        }
+
+        fn point_contents(&self, _point: Vec3) -> u32 {
+            0
+        }
+    }
+
+    fn body() -> PlayerBody {
+        PlayerBody {
+            entity: PLAYER_ENTITY_BASE,
+            origin: Vec3::ZERO,
+            mins: Vec3::new(-16.0, -16.0, -24.0),
+            maxs: Vec3::new(16.0, 16.0, 40.0),
+        }
+    }
+
+    #[test]
+    fn player_body_uses_legacy_octagonal_hull() {
+        let hit = trace_player_body(
+            body(),
+            Vec3::new(0.0, -50.0, 8.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.0, 50.0, 8.0),
+        );
+        assert!(hit.fraction < 1.0);
+        assert_eq!(hit.plane_normal, -Vec3::Y);
+
+        let corner = trace_player_body(
+            body(),
+            Vec3::new(-50.0, -50.0, 8.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(50.0, 50.0, 8.0),
+        );
+        assert!(corner.fraction < 1.0);
+        assert!(
+            corner.plane_normal.x.abs() > 0.7 && corner.plane_normal.y.abs() > 0.7,
+            "{:?}",
+            corner.plane_normal
+        );
+    }
+
+    #[test]
+    fn player_world_blocks_other_bodies_only_for_body_masks() {
+        let empty = EmptyWorld;
+        let world = PlayerWorld {
+            world: &empty,
+            bodies: vec![body()],
+        };
+        let start = Vec3::new(50.0, 0.0, 8.0);
+        let end = Vec3::new(-50.0, 0.0, 8.0);
+        let block = world.trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_BODY);
+        assert!(block.fraction < 1.0);
+        assert_eq!(block.entity, PLAYER_ENTITY_BASE);
+        assert!(world.is_player_entity(block.entity));
+
+        assert_eq!(
+            world
+                .trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_BODY >> 1)
+                .fraction,
+            1.0
+        );
+    }
 }

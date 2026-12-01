@@ -39,8 +39,7 @@ fn atom(tokens: &[HudToken], warnings: &mut Vec<String>, source: &str) -> Option
         };
         return Some((expr, used + 1));
     }
-    if text.starts_with("%") {
-        let name = &text[1..];
+    if let Some(name) = text.strip_prefix("%") {
         if let Some(stat) = HudStat::from_name(name) {
             return Some((NumExpr::Stat(stat), 1));
         }
@@ -200,9 +199,7 @@ fn string_or_expr(tokens: &[HudToken], warnings: &mut Vec<String>, source: &str)
 }
 
 fn parse_line(tokens: &[HudToken], warnings: &mut Vec<String>, source: &str) -> Option<HudStmt> {
-    let Some(command_token) = tokens.first() else {
-        return None;
-    };
+    let command_token = tokens.first()?;
     let command = command_token.text.to_ascii_lowercase();
     let values = &tokens[1..];
     let statement = match command.as_str() {
@@ -523,10 +520,10 @@ fn parse_block(
                 negated: command == "ifnot",
                 body,
             });
-        } else if command != "include" {
-            if let Some(stmt) = parse_line(line, warnings, source) {
-                result.push(stmt);
-            }
+        } else if command != "include"
+            && let Some(stmt) = parse_line(line, warnings, source)
+        {
+            result.push(stmt);
         }
     }
     result

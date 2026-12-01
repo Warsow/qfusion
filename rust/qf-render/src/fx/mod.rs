@@ -14,7 +14,6 @@ use qf_sim::combat::{Projectile, WeaponEvent, WeaponId};
 use std::collections::{HashMap, HashSet};
 
 use crate::DynamicLight;
-use lights::{EXPLOSION_LIGHT_COLOR, EXPLOSION_LIGHT_MIN_RADIUS, EXPLOSION_LIGHT_SECONDS};
 
 const MAX_BEAMS: usize = 256;
 const MAX_HITS: usize = 256;
@@ -43,15 +42,15 @@ impl Fx {
     }
 
     fn push_beam(&mut self, mut beam: BeamEffect) {
-        if beam.kind == BeamKind::LaserBeam {
-            if let Some(existing) = self.beams.iter_mut().find(|existing| {
+        if beam.kind == BeamKind::LaserBeam
+            && let Some(existing) = self.beams.iter_mut().find(|existing| {
                 existing.kind == BeamKind::LaserBeam && existing.player == beam.player
-            }) {
-                beam.id = existing.id;
-                beam.animation_age = existing.animation_age;
-                *existing = beam;
-                return;
-            }
+            })
+        {
+            beam.id = existing.id;
+            beam.animation_age = existing.animation_age;
+            *existing = beam;
+            return;
         }
         if beam.id == 0 {
             self.next_beam_id = self.next_beam_id.wrapping_add(1).max(1);
@@ -565,6 +564,5 @@ impl Fx {
 }
 
 /// Model-to-world transform mapping local `+X` to `forward`, rolled around `+X` by `roll_rad`
-
 #[cfg(test)]
 mod tests;

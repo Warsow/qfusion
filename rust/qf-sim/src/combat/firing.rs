@@ -254,6 +254,7 @@ struct Hit {
     victim: Option<CombatTarget>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn for_each_target_hit(
     players: &[Combatant],
     enemies: &[EnemyCombatant],

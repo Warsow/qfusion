@@ -335,6 +335,7 @@ impl HudEnv {
         }
     }
 
+    #[allow(clippy::if_same_then_else)]
     pub fn apply_bomb_state(&mut self, state: &BombState) {
         self.match_state = match state.match_state.as_str() {
             "warmup" => MATCH_STATE_WARMUP,

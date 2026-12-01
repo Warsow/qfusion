@@ -9,6 +9,7 @@ use super::super::widgets::{self};
 use super::cursor::{anchor_h, custom_weapon_icon};
 
 impl super::eval::HudExecutor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_pic_var(
         &self,
         env: &HudEnv,

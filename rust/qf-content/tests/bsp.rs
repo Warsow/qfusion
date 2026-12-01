@@ -399,7 +399,7 @@ fn real_wbomb1_smoke() {
     assert!(!bsp.nodes.is_empty() && !bsp.leafs.is_empty() && !bsp.brushes.is_empty());
     assert!(bsp.entities.contains("worldspawn"));
     let mesh = bsp.model_mesh(0).unwrap();
-    assert!(mesh.indices.len() >= 3 && mesh.indices.chunks_exact(3).remainder().is_empty());
+    assert!(mesh.indices.len() >= 3 && mesh.indices.as_chunks::<3>().1.is_empty());
     assert!(
         mesh.indices
             .iter()

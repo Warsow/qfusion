@@ -1,6 +1,5 @@
 use super::*;
-
-use super::*;
+use crate::fx::lights::{EXPLOSION_LIGHT_MIN_RADIUS, EXPLOSION_LIGHT_SECONDS};
 
 #[test]
 fn effects_spawn_and_expire() {

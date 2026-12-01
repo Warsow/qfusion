@@ -231,7 +231,7 @@ pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
         let xyz = r.slice(so + ofs_xyz, total * 8, "vertices")?;
         let mut positions = Vec::with_capacity(total);
         let mut normals = Vec::with_capacity(total);
-        for v in xyz.chunks_exact(8) {
+        for v in xyz.as_chunks::<8>().0 {
             let s = |i: usize| f32::from(i16::from_le_bytes([v[i], v[i + 1]])) * XYZ_SCALE;
             positions.push(Vec3::new(s(0), s(2), s(4)));
             normals.push(decode_normal(u16::from_le_bytes([v[6], v[7]])));

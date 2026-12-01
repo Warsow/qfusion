@@ -1,6 +1,6 @@
 //! Model placement and instance-buffer helpers.
 
-use qf_math::{Mat4, Vec3, Vec4};
+use qf_math::{Mat4, Vec3};
 
 use super::mesh::InstanceUniform;
 use super::{BOB_AMPLITUDE, BOB_HZ, DynamicProp, PlacedProp, Prop, SPIN_DEG_PER_SEC, point4};

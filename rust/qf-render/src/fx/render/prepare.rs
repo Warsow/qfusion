@@ -1,12 +1,10 @@
 //! FX renderer preparation helpers.
 
-use qf_content::shader::{AlphaFunc, AlphaGen, BlendFactor, RgbGen, Stage};
-use qf_math::{Mat4, Vec3, ViewAngles};
-use qf_sim::combat::WeaponId;
+use qf_math::{Mat4, Vec3};
 
-use super::geometry::{eval_stage_uniform, push_beam_geometry, push_quad, stage_frame};
+use super::geometry::{eval_stage_uniform, push_quad, stage_frame};
 use super::types::{DrawUniform, FxRenderer, FxVertex, MeshRef, PreparedDraw};
-use crate::fx::assets::{BeamKind, Fx, HitModel, ProjectileModel, SpriteKind};
+use crate::fx::assets::SpriteKind;
 
 impl FxRenderer {
     pub(super) fn vertex_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
@@ -28,7 +26,6 @@ impl FxRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-
     pub(super) fn emit_model_surface(
         &mut self,
         is_projectile: bool,

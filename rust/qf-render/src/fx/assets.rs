@@ -445,6 +445,7 @@ pub fn load_weapon_projection_rigs(content: &Content) -> HashMap<WeaponId, Weapo
     .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Projects the first-person ray through the stock hand/weapon tag hierarchy.
 pub fn beam_start(
     rig: Option<&WeaponProjectionRig>,

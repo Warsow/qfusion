@@ -11,6 +11,8 @@ use crate::shader::{Shader, ShaderLib};
 use crate::skin::{self, SkinMap};
 use crate::vfs::{Vfs, VfsError};
 
+type MipChainCache = Mutex<HashMap<String, Result<Arc<[Rgba8Image]>, AssetError>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetError {
     NotFound(String),
@@ -41,7 +43,7 @@ pub struct AssetManager {
     vfs: Vfs,
     shaders: ShaderLib,
     images: Mutex<HashMap<String, Result<Arc<Rgba8Image>, AssetError>>>,
-    mip_chains: Mutex<HashMap<String, Result<Arc<[Rgba8Image]>, AssetError>>>,
+    mip_chains: MipChainCache,
     models: Mutex<HashMap<String, Result<Arc<Md3Model>, AssetError>>>,
     iqms: Mutex<HashMap<String, Result<Arc<IqmModel>, AssetError>>>,
     skins: Mutex<HashMap<String, Result<Arc<SkinMap>, AssetError>>>,

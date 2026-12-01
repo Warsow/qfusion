@@ -174,6 +174,71 @@ fn players_are_visited_in_slot_order_and_hash_ignores_insertion_order() {
 }
 
 #[test]
+fn sparse_slot_index_does_not_fill_or_leave_dangling_slots() {
+    let mut map = map();
+    map.set_player(2, walker());
+    assert!(map.get_player(0).is_none());
+    assert!(map.get_player(1).is_none());
+    assert!(map.get_player(2).is_some());
+    assert_eq!(map.player_count(), 1);
+
+    assert!(map.remove_player(2));
+    assert!(!map.remove_player(2));
+    assert_eq!(map.player_count(), 0);
+    assert!(map.get_player(2).is_none());
+
+    let slot = map.add_roster_player(crate::combat::Team::Beta);
+    assert_eq!(slot, 0);
+    assert!(map.get_player(0).is_some());
+}
+
+#[test]
+fn slots_are_dense_and_stable() {
+    let mut map = map();
+    map.init_roster();
+    assert_eq!(map.add_roster_player(crate::combat::Team::Alpha), 0);
+    assert_eq!(map.add_roster_player(crate::combat::Team::Beta), 1);
+    map.with_player_mut(0, |player| player.health = 42.0)
+        .unwrap();
+    assert_eq!(map.player_count(), 2);
+    assert_eq!(map.get_player(0).unwrap().health, 42.0);
+    assert_eq!(map.get_player(1).unwrap().team, crate::combat::Team::Beta);
+    assert!(map.get_player(2).is_none());
+}
+
+#[test]
+fn spectator_team_updates_noclip_and_alive() {
+    let mut map = map();
+    map.init_roster();
+    assert_eq!(map.add_roster_player(crate::combat::Team::Spectator), 0);
+    let spectator = map.get_player(0).unwrap();
+    assert_eq!(spectator.team, crate::combat::Team::Spectator);
+    assert!(!spectator.alive);
+
+    map.with_player_mut(0, |player| player.team = crate::combat::Team::Alpha)
+        .unwrap();
+    assert_eq!(map.get_player(0).unwrap().team, crate::combat::Team::Alpha);
+
+    map.with_player_mut(0, |player| {
+        player.team = crate::combat::Team::Spectator;
+        player.alive = true;
+    })
+    .unwrap();
+    let spectator = map.get_player(0).unwrap();
+    assert_eq!(spectator.team, crate::combat::Team::Spectator);
+    assert!(!spectator.alive);
+}
+
+#[test]
+fn movement_starts_locked() {
+    let mut map = map();
+    map.init_roster();
+    assert!(map.movement_locked());
+    map.set_movement_locked(false);
+    assert!(!map.movement_locked());
+}
+
+#[test]
 fn walking_players_collide_with_octagonal_bodies() {
     let mut map = map();
     let mut moving = walker();

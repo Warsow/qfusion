@@ -10,21 +10,18 @@ pub use material::{
 };
 pub(crate) use sky::{SKY_FACES, SKY_SIZE, Sky, SkyVertex};
 
-use std::collections::{BTreeMap, HashMap};
-use std::num::NonZeroU64;
+use std::collections::HashMap;
 
-use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use qf_content::assets::AssetManager;
 use qf_content::bsp::{Bsp, WorldMesh};
 use qf_content::image::Rgba8Image;
 use qf_content::map::flags;
-use qf_content::shader::{Blend, MapSource, Shader, Stage};
 use qf_math::{Mat4, Vec3};
 use qf_sim::entities::MoverPose;
 
-use crate::seams::{DynamicLight, PackedDynamicLights, pack_dynamic_lights};
+use crate::seams::{DynamicLight, pack_dynamic_lights};
 use crate::upload;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -39,7 +36,7 @@ const LIGHT_SCALE: f32 = 1.0;
 pub type Content = AssetManager;
 
 use builder::{
-    Batch, Builder, MoverModel, PreparedShader, StageDraw, Vertex, ViewUniform, build_vertices,
+    Batch, Builder, MoverModel, PreparedShader, Vertex, ViewUniform, build_vertices,
     builder_slot_count, check_mesh, lightmap_view, sort_opaque_batches,
 };
 
@@ -303,6 +300,7 @@ impl WorldRenderer {
     }
 
     /// Uploads per-frame data: view, shader-stage parameters at `time` and posed movers.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         belt: &mut wgpu::util::StagingBelt,

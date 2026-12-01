@@ -1,6 +1,5 @@
 use super::*;
-
-use super::*;
+use crate::model::helpers::{prop_instance_uniform, prop_matrix};
 
 #[test]
 fn static_props_do_not_move() {

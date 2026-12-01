@@ -118,7 +118,8 @@ fn write_frames<T: Copy + cpal::Sample + FromSample<f32>>(
     channels: usize,
     stereo: &[f32],
 ) {
-    for (frame, pair) in out.chunks_exact_mut(channels).zip(stereo.chunks_exact(2)) {
+    let (pairs, _) = stereo.as_chunks::<2>();
+    for (frame, pair) in out.chunks_exact_mut(channels).zip(pairs) {
         if channels == 1 {
             frame[0] = T::from_sample(0.5 * (pair[0] + pair[1]));
         } else {

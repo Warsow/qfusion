@@ -634,8 +634,7 @@ impl ModelRenderer {
 
 mod helpers;
 use helpers::{
-    include_upload_range, prop_instance_uniform, prop_matrix, sort_dynamic_props,
-    update_entity_visibility, write_instance_uniform,
+    include_upload_range, sort_dynamic_props, update_entity_visibility, write_instance_uniform,
 };
 
 #[cfg(test)]
