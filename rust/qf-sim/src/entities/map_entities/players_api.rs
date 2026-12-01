@@ -244,6 +244,7 @@ impl MapEntities {
         self.world.resource_mut::<TickPlayer>().0 = Some(PlayerPresence {
             state: *state,
             context: *context,
+            slot: None,
         });
         self.world.resource_mut::<schedule::TouchFrame>().swept =
             logic::swept_bounds(state, context.previous_origin);

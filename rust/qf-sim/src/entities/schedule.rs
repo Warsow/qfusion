@@ -136,6 +136,7 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<MoverFrame>();
     world.init_resource::<Borrowed>();
     world.init_resource::<players::Fault>();
+    world.insert_resource(players::MovementLock(true));
     super::weapons::install(world);
 
     let mut schedule = Schedule::new(MapTick);
@@ -151,7 +152,12 @@ pub(super) fn install(world: &mut World) {
             .chain(),
     );
     schedule.add_systems((
-        players::movement
+        (
+            players::step_noclip_players,
+            players::step_walking_players,
+            players::sync_player_hitboxes,
+        )
+            .chain()
             .run_if(|run: Res<Run>| run.players)
             .in_set(Phase::Movement),
         super::weapons::step
@@ -159,7 +165,8 @@ pub(super) fn install(world: &mut World) {
             .in_set(Phase::Weapons),
         (
             thinks.run_if(|run: Res<Run>| run.thinks || run.touch),
-            pickups::step.run_if(|run: Res<Run>| run.players),
+            pickups::respawn_pickups.run_if(|run: Res<Run>| run.players),
+            pickups::touch_pickups.run_if(|run: Res<Run>| run.players),
             touch_pass.run_if(|run: Res<Run>| run.touch),
         )
             .chain()
@@ -222,11 +229,10 @@ fn movers_step(world: &mut World) {
     }
 }
 
-fn finish(world: &mut World) {
+fn finish(mut run: ResMut<Run>) {
     profiling::scope!("qf-sim::schedule::finish");
-    *world.resource_mut::<Run>() = Run::default();
+    *run = Run::default();
 }
-
 /// Moves queued predicted events out of the outbox.
 pub(super) fn take_predicted(world: &mut World, predicted: &mut Vec<PredictedEvent>) {
     predicted.append(&mut world.resource_mut::<Outbox>().predicted);
@@ -234,5 +240,9 @@ pub(super) fn take_predicted(world: &mut World, predicted: &mut Vec<PredictedEve
 
 /// Clears the local player after a pass.
 pub(super) fn take_player(world: &mut World) -> Option<super::components::PlayerPresence> {
-    world.resource_mut::<Player>().0.take()
+    let player = world.resource_mut::<Player>().0.take();
+    if let Some(player) = &player {
+        let _ = player.slot;
+    }
+    player
 }
