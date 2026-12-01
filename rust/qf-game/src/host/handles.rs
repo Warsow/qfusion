@@ -13,6 +13,9 @@ pub struct PlayerHandle(pub u8);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EntHandle(pub usize);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SiteHandle(pub u8);
+
 /// Lightweight script handle whose target is installed by [`HostScope`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Game;

@@ -32,14 +32,14 @@ pub enum WeaponState {
 
 #[derive(Clone, Debug, PartialEq, bevy_ecs::component::Component)]
 pub struct Inventory {
-    owned: [bool; WEAPON_COUNT],
-    ammo: [u32; WEAPON_COUNT],
-    powerups: [u32; POWERUP_COUNT],
-    selected: Option<WeaponId>,
-    pending: Option<WeaponId>,
-    state: WeaponState,
-    state_ms: u32,
-    infinite_ammo: bool,
+    pub(crate) owned: [bool; WEAPON_COUNT],
+    pub(crate) ammo: [u32; WEAPON_COUNT],
+    pub(crate) powerups: [u32; POWERUP_COUNT],
+    pub(crate) selected: Option<WeaponId>,
+    pub(crate) pending: Option<WeaponId>,
+    pub(crate) state: WeaponState,
+    pub(crate) state_ms: u32,
+    pub(crate) infinite_ammo: bool,
 }
 
 impl Default for Inventory {

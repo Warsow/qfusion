@@ -3,6 +3,7 @@ use rhai::{Dynamic, Engine, EvalAltResult};
 
 use super::handles::Game;
 
+pub(super) mod bomb;
 pub(super) mod enemies;
 pub(super) mod math;
 pub(super) mod players;
@@ -73,6 +74,7 @@ pub(super) fn register_api(engine: &mut Engine) {
     engine.register_type_with_name::<Game>("Game");
     super::handles::register_handles(engine);
     world::register_world_api(engine);
+    bomb::register_bomb_api(engine);
     players::register_player_api(engine);
     enemies::register_enemy_api(engine);
     math::register_math_api(engine);

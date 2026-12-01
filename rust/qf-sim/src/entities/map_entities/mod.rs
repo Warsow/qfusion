@@ -18,6 +18,7 @@ use crate::movement::pmove::PmoveWorld;
 
 mod assets_audio;
 mod enemies_api;
+mod objectives_api;
 mod players_api;
 
 pub struct MapEntities {

@@ -12,10 +12,7 @@ use qf_sim::movement::pmove::PmTrace;
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
 use qf_sim::sim::SimView;
 
-use rhai::Map;
-
 use super::GameHost;
-use super::api::to_vec3;
 use super::event::GameError;
 use super::handles::Game;
 use super::sandbox::script_error;
@@ -48,7 +45,6 @@ impl GameHost {
             ),
         );
         self.core.active_damage = previous;
-        self.sync_bomb_world_model();
         result.map(drop)
     }
 
@@ -107,48 +103,9 @@ impl GameHost {
                     core.pending_enemy_damage.clear();
                     return Err(error);
                 }
-                self.sync_bomb_world_model();
             }
         }
     }
-    pub(super) fn sync_bomb_world_model(&mut self) {
-        let has_bomb = match self.state.read_lock::<Map>() {
-            Some(state) => state.contains_key("bomb"),
-            None => false,
-        };
-        if !has_bomb {
-            return;
-        }
-        let spec = (|| {
-            let state = self.state.read_lock::<Map>()?;
-            let bomb = state.get("bomb")?.read_lock::<Map>()?;
-            let bomb_state = bomb.get("state")?.clone().into_string().ok()?;
-            let origin = bomb
-                .get("origin")?
-                .clone()
-                .into_array()
-                .ok()
-                .and_then(|origin| to_vec3(&origin).ok())?;
-            let model = match bomb_state.as_str() {
-                "dropping" | "dropped" | "planting" | "planted" | "defused" => {
-                    qf_content::assets::paths::models::BOMB
-                }
-                "armed" => qf_content::assets::paths::models::BOMB_ACTIVE,
-                _ => return None,
-            };
-            Some((
-                origin,
-                0.0,
-                vec![qf_content::assets::EntityModelReference {
-                    model: model.to_owned(),
-                    attach_to_tag: None,
-                    animated: false,
-                }],
-            ))
-        })();
-        self.core.sim.set_dynamic_model(0, spec);
-    }
-
     /// Number of hook invocations that errored or overran their budget. A hook fault
     /// aborts only that invocation; earlier writes stand and a `script_fault` event is
     /// queued. What to do after repeated faults (disable the gametype on a server) is
@@ -159,20 +116,17 @@ impl GameHost {
         amount: f32,
         remaining_health: f32,
     ) -> Result<(), GameError> {
-        let result = self
-            .call(
-                "on_enemy_damage",
-                (
-                    Game,
-                    enemy_id as i64,
-                    attacker,
-                    f64::from(amount),
-                    f64::from(remaining_health),
-                ),
-            )
-            .map(drop);
-        self.sync_bomb_world_model();
-        result
+        self.call(
+            "on_enemy_damage",
+            (
+                Game,
+                enemy_id as i64,
+                attacker,
+                f64::from(amount),
+                f64::from(remaining_health),
+            ),
+        )
+        .map(drop)
     }
 
     /// Spawns or replaces an enemy with the default Viciious model and skin.

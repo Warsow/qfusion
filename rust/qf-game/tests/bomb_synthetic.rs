@@ -441,4 +441,4 @@ fn golden_checkpoint_hashes_are_platform_independent() {
 }
 
 // ECS-unified clock/RNG and canonical state hash.
-const GOLDEN: [u64; 3] = [0xcf7353e0a0a4b2ca, 0xaf89d5c613daeed3, 0x509b56e3160383e2];
+const GOLDEN: [u64; 3] = [0x079b204aa6c9ef37, 0xddba64d46e7738f1, 0x1e77ffeadf99c5c3];

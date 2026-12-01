@@ -39,23 +39,6 @@ fn swap_roles(round_count, score_limit) {
     round_count == limit || round_count >= limit * 2
 }
 
-fn new_bomb() {
-    #{
-        state: "idle",
-        origin: [0.0, 0.0, 0.0],
-        velocity: [0.0, 0.0, 0.0],
-        carrier: -1,
-        site: -1,
-        since: 0,
-        explode_at: 0,
-        arm: 0,
-        defuse: 0,
-        dropper: -1,
-        retake_at: 0,
-        hurry: false,
-    }
-}
-
 fn overlaps(a_mins, a_maxs, b_mins, b_maxs) {
     for axis in 0..3 {
         if a_mins[axis] > b_maxs[axis] || a_maxs[axis] < b_mins[axis] {
@@ -120,15 +103,15 @@ fn init(g) {
     this.attacker = 0;
     this.scores = [0, 0];
     this.team_at_start = [0, 0];
-    this.bomb = new_bomb();
-    this.pending = [];
+    g.reset_bomb();
+    g.clear_timers();
     this.winner = -1;
     this.loads = #{};
     this.atk_spawns = [];
     this.def_spawns = [];
-    this.sites = [];
+    g.clear_bomb_sites();
     this.scan_map(g);
-    if this.atk_spawns.len() == 0 || this.def_spawns.len() == 0 || this.sites.len() == 0 {
+    if this.atk_spawns.len() == 0 || this.def_spawns.len() == 0 || g.bomb_site_count() == 0 {
         throw "map needs team_CTF_alphaspawn, team_CTF_betaspawn and misc_capture_area_indicator";
     }
 }
@@ -146,7 +129,7 @@ fn scan_map(g) {
         if e.origin == () {
             continue;
         }
-        if this.sites.len() >= 2 {
+        if g.bomb_site_count() >= 2 {
             break;
         }
         let origin = e.origin;
@@ -174,7 +157,7 @@ fn scan_map(g) {
         if e.target != () {
             explosions = g.explosives(e.target);
         }
-        this.sites.push(#{ letter: letters[this.sites.len()], indicator: origin, triggers: triggers, explosions: explosions });
+        g.add_bomb_site(letters[g.bomb_site_count()], origin, triggers, explosions);
     }
 }
 
@@ -277,7 +260,7 @@ fn team_size(g, team) {
 
 fn on_command(g, id, name, args) {
     if name == "drop" {
-        if this.bomb.carrier == id && this.round_state == "round" {
+        if g.bomb_carrier() == id && this.round_state == "round" {
             this.release_bomb(g, id, true);
         }
         return true;
@@ -406,7 +389,7 @@ fn on_team_change(g, id, team) {
     if g.team(id) == team {
         return;
     }
-    if this.bomb.carrier == id {
+    if g.bomb_carrier() == id {
         this.release_bomb(g, id, false);
     }
     g.set_team(id, team);
@@ -505,9 +488,11 @@ fn after_death(g, victim, attacker) {
         g.set_stat(attacker, "kills", g.stat(attacker, "kills") + 1);
     }
     g.emit("killed", #{ victim: victim, attacker: attacker });
-    if this.bomb.carrier == victim {
+    if g.bomb_carrier() == victim {
         this.release_bomb(g, victim, true);
-        this.bomb.velocity[2] *= 0.5;
+        let velocity = g.bomb_velocity();
+        velocity[2] *= 0.5;
+        g.set_bomb_velocity(velocity);
     }
     if this.round_state == "round" {
         this.check_elimination(g);
@@ -531,7 +516,7 @@ fn check_elimination(g) {
     let defenders_out = this.team_at_start[defender] > 0 && this.team_alive(g, defender) == 0;
     if defenders_out {
         this.round_won(g, attacker, "elimination");
-    } else if attackers_out && this.bomb.state != "armed" {
+    } else if attackers_out && g.bomb_state() != "armed" {
         this.round_won(g, defender, "elimination");
     }
 }
@@ -574,8 +559,8 @@ fn begin_pre(g) {
     this.match_state = "playing";
     this.round_state = "pre";
     this.state_since = g.now();
-    this.pending = [];
-    this.bomb = new_bomb();
+    g.clear_timers();
+    g.reset_bomb();
     g.reset_explosives();
     for p in g.players() {
         let id = p.id;
@@ -613,8 +598,8 @@ fn give_bomb(g) {
         pool = preferred;
     }
     let carrier = pool[g.rand(pool.len())];
-    this.bomb.state = "carried";
-    this.bomb.carrier = carrier;
+    g.set_bomb_state("carried");
+    g.set_bomb_carrier(carrier);
     g.emit("bomb_given", #{ player: carrier });
 }
 
@@ -670,7 +655,7 @@ fn tick_round(g) {
     if this.round_state != "round" {
         return;
     }
-    if g.now() - this.round_started >= this.cfg.round && this.bomb.state != "armed" {
+    if g.now() - this.round_started >= this.cfg.round && g.bomb_state() != "armed" {
         this.round_won(g, 1 - this.attacker, "timeout");
     }
 }
@@ -678,13 +663,13 @@ fn tick_round(g) {
 // ---------------------------------------------------------------- bomb
 
 fn tick_bomb(g) {
-    let state = this.bomb.state;
+    let state = g.bomb_state();
     if state == "carried" {
-        if this.bomb.carrier < 0 {
+        if g.bomb_carrier() < 0 {
             return;
         }
-        this.bomb.origin = g.origin(this.bomb.carrier);
-        this.try_plant(g, this.bomb.carrier);
+        g.set_bomb_origin(g.origin(g.bomb_carrier()));
+        this.try_plant(g, g.bomb_carrier());
     } else if state == "dropping" {
         this.step_dropping(g);
         this.check_lost(g);
@@ -693,8 +678,8 @@ fn tick_bomb(g) {
         this.check_lost(g);
         this.try_pickup(g);
     } else if state == "planting" || state == "planted" {
-        if state == "planting" && g.now() - this.bomb.since >= 300 {
-            this.bomb.state = "planted";
+        if state == "planting" && g.now() - g.bomb_since() >= 300 {
+            g.set_bomb_state("planted");
         }
         this.tick_arming(g);
     } else if state == "armed" {
@@ -705,69 +690,69 @@ fn tick_bomb(g) {
 fn release_bomb(g, id, toss) {
     let o = g.origin(id);
     let f = g.forward(id);
-    this.bomb.carrier = -1;
-    this.bomb.dropper = id;
-    this.bomb.retake_at = g.now() + 1000;
-    this.bomb.since = g.now();
+    g.set_bomb_carrier(-1);
+    g.set_bomb_dropper(id);
+    g.set_bomb_retake_at(g.now() + 1000);
+    g.set_bomb_since(g.now());
     if toss {
         let eye = vadd(o, [0.0, 0.0, 30.0]);
-        this.bomb.origin = vadd(vadd(eye, vscale(f, 24.0)), [0.0, 0.0, -16.0]);
+        g.set_bomb_origin(vadd(vadd(eye, vscale(f, 24.0)), [0.0, 0.0, -16.0]));
         let throw_velocity = vadd(g.velocity(id), vscale(f, 200.0));
         throw_velocity[2] = 300.0;
-        this.bomb.velocity = throw_velocity;
-        this.bomb.state = "dropping";
+        g.set_bomb_velocity(throw_velocity);
+        g.set_bomb_state("dropping");
     } else {
-        this.bomb.origin = o;
-        this.bomb.velocity = [0.0, 0.0, 0.0];
-        this.bomb.state = "dropped";
+        g.set_bomb_origin(o);
+        g.set_bomb_velocity([0.0, 0.0, 0.0]);
+        g.set_bomb_state("dropped");
     }
-    g.emit("bomb_dropped", #{ origin: this.bomb.origin });
+    g.emit("bomb_dropped", #{ origin: g.bomb_origin() });
 }
 
 // A bomb that leaves the world is lost, which hands the round to the defenders.
 fn check_lost(g) {
-    if !g.in_world(this.bomb.origin) {
+    if !g.in_world(g.bomb_origin()) {
         this.round_won(g, 1 - this.attacker, "bomb_lost");
     }
 }
 
 fn step_dropping(g) {
     let dt = 0.008;
-    let v = this.bomb.velocity;
+    let v = g.bomb_velocity();
     v[2] -= 850.0 * dt;
-    let end = vadd(this.bomb.origin, vscale(v, dt));
-    let t = g.trace(this.bomb.origin, end, [-16.0, -16.0, -8.0], [16.0, 16.0, 48.0]);
-    this.bomb.origin = t.end;
-    this.bomb.velocity = v;
-    let settled = g.now() - this.bomb.since >= 10000;
+    let end = vadd(g.bomb_origin(), vscale(v, dt));
+    let t = g.trace(g.bomb_origin(), end, [-16.0, -16.0, -8.0], [16.0, 16.0, 48.0]);
+    g.set_bomb_origin(t.end);
+    g.set_bomb_velocity(v);
+    let settled = g.now() - g.bomb_since() >= 10000;
     if t.fraction < 1.0 || t.start_solid {
         if t.normal[2] > 0.7 || settled || t.start_solid {
-            this.bomb.velocity = [0.0, 0.0, 0.0];
-            this.bomb.state = "dropped";
+            g.set_bomb_velocity([0.0, 0.0, 0.0]);
+            g.set_bomb_state("dropped");
         } else {
             let into = vdot(v, t.normal);
-            this.bomb.velocity = vscale(vsub(v, vscale(t.normal, into * 1.5)), 0.5);
+            g.set_bomb_velocity(vscale(vsub(v, vscale(t.normal, into * 1.5)), 0.5));
         }
     } else if settled {
-        this.bomb.velocity = [0.0, 0.0, 0.0];
-        this.bomb.state = "dropped";
+        g.set_bomb_velocity([0.0, 0.0, 0.0]);
+        g.set_bomb_state("dropped");
     }
 }
 
 fn try_pickup(g) {
-    let b = bomb_bounds(this.bomb.origin);
+    let b = bomb_bounds(g.bomb_origin());
     for p in g.players() {
         let id = p.id;
         if !g.alive(id) || g.team(id) != this.attacker {
             continue;
         }
-        if this.bomb.dropper == id && g.now() < this.bomb.retake_at {
+        if g.bomb_dropper() == id && g.now() < g.bomb_retake_at() {
             continue;
         }
         let p = player_bounds(g.origin(id));
         if overlaps(p.mins, p.maxs, b.mins, b.maxs) {
-            this.bomb.state = "carried";
-            this.bomb.carrier = id;
+            g.set_bomb_state("carried");
+            g.set_bomb_carrier(id);
             g.emit("bomb_picked_up", #{ player: id });
             return;
         }
@@ -784,8 +769,8 @@ fn on_ground(g, origin) {
 fn plant_site(g, carrier) {
     let origin = g.origin(carrier);
     let body = player_bounds(origin);
-    for i in 0..this.sites.len() {
-        let site = this.sites[i];
+    for i in 0..g.bomb_site_count() {
+        let site = g.bomb_sites()[i];
         if site.triggers.len() == 0 {
             if vdist(site.indicator, origin) <= 400.0 && g.los(vadd(site.indicator, [0.0, 0.0, 96.0]), origin) {
                 return i;
@@ -814,20 +799,20 @@ fn try_plant(g, carrier) {
         return;
     }
     let t = g.trace(origin, vadd(origin, [0.0, 0.0, -512.0]), [-16.0, -16.0, -8.0], [16.0, 16.0, 48.0]);
-    this.bomb.origin = t.end;
-    this.bomb.carrier = -1;
-    this.bomb.site = site;
-    this.bomb.state = "planting";
-    this.bomb.since = g.now();
-    this.bomb.arm = 0;
-    this.bomb.defuse = 0;
+    g.set_bomb_origin(t.end);
+    g.set_bomb_carrier(-1);
+    g.set_bomb_site(site);
+    g.set_bomb_state("planting");
+    g.set_bomb_since(g.now());
+    g.set_bomb_arm(0);
+    g.set_bomb_defuse(0);
     g.set_stat(carrier, "plants", g.stat(carrier, "plants") + 1);
-    g.emit("bomb_planted", #{ site: site, letter: this.sites[site].letter });
+    g.emit("bomb_planted", #{ site: site, letter: g.bomb_sites()[site].letter });
 }
 
 // Living players of `team` within 100 units of the bomb with a clear line to it.
 fn nearby(g, team) {
-    let center = vadd(this.bomb.origin, [0.0, 0.0, 8.0]);
+    let center = vadd(g.bomb_origin(), [0.0, 0.0, 8.0]);
     let found = [];
     for p in g.players() {
         let id = p.id;
@@ -840,73 +825,60 @@ fn nearby(g, team) {
 
 fn tick_arming(g) {
     if this.nearby(g, this.attacker).len() > 0 {
-        this.bomb.arm += 8;
+        g.set_bomb_arm(g.bomb_arm() + 8);
     } else {
-        this.bomb.arm = max(this.bomb.arm - 8, 0);
+        g.set_bomb_arm(max(g.bomb_arm() - 8, 0));
     }
-    if this.bomb.arm >= this.cfg.arm {
-        this.bomb.state = "armed";
-        this.bomb.explode_at = g.now() + this.cfg.bomb;
-        this.bomb.defuse = 0;
-        g.emit("bomb_armed", #{ site: this.bomb.site, letter: this.sites[this.bomb.site].letter });
+    if g.bomb_arm() >= this.cfg.arm {
+        g.set_bomb_state("armed");
+        g.set_bomb_explode_at(g.now() + this.cfg.bomb);
+        g.set_bomb_defuse(0);
+        g.emit("bomb_armed", #{ site: g.bomb_site(), letter: g.bomb_sites()[g.bomb_site()].letter });
         this.check_elimination(g);
     }
 }
 
 fn tick_armed(g) {
-    let site = this.bomb.site;
-    let letter = this.sites[site].letter;
+    let site = g.bomb_site();
+    let letter = g.bomb_sites()[site].letter;
     let defenders = this.nearby(g, 1 - this.attacker);
     if defenders.len() == 0 {
-        this.bomb.defuse = max(this.bomb.defuse - 8, 0);
+        g.set_bomb_defuse(max(g.bomb_defuse() - 8, 0));
     } else {
-        this.bomb.defuse += 8;
+        g.set_bomb_defuse(g.bomb_defuse() + 8);
     }
     // Defusing is checked before exploding so a tie goes to the defenders.
-    if this.bomb.defuse >= this.cfg.defuse {
+    if g.bomb_defuse() >= this.cfg.defuse {
         for id in defenders {
             g.set_stat(id, "defuses", g.stat(id, "defuses") + 1);
         }
-        this.bomb.state = "defused";
+        g.set_bomb_state("defused");
         g.emit("bomb_defused", #{ site: site, letter: letter });
         this.round_won(g, 1 - this.attacker, "bomb_defused");
         return;
     }
-    if this.bomb.explode_at - g.now() <= 12000 && !this.bomb.hurry {
-        this.bomb.hurry = true;
+    if g.bomb_explode_at() - g.now() <= 12000 && !g.bomb_hurry() {
+        g.set_bomb_hurry(true);
         g.emit("hurry_up", #{ team: 1 - this.attacker });
     }
-    if g.now() >= this.bomb.explode_at {
+    if g.now() >= g.bomb_explode_at() {
         this.explode(g, site);
     }
 }
 
 fn explode(g, site) {
-    this.bomb.state = "exploded";
-    g.emit("bomb_exploded", #{ site: site, letter: this.sites[site].letter });
+    g.set_bomb_state("exploded");
+    g.emit("bomb_exploded", #{ site: site, letter: g.bomb_sites()[site].letter });
     // Score first so the blast's own kills cannot end the round a second time.
     this.round_won(g, this.attacker, "bomb_exploded");
-    this.radius_damage(g, vadd(this.bomb.origin, [0.0, 0.0, 8.0]), 9001.0, 9001.0, false);
-    for e in this.sites[site].explosions {
-        this.pending.push(#{ at: g.now() + e.delay, origin: e.origin, radius: e.radius, damage: e.damage, mover: e.mover });
+    this.radius_damage(g, vadd(g.bomb_origin(), [0.0, 0.0, 8.0]), 9001.0, 9001.0, false);
+    for e in g.bomb_sites()[site].explosions {
+        g.schedule_explosion_timer(g.now() + e.delay, e.origin, e.radius, e.damage, e.mover);
     }
 }
 
 fn run_pending(g) {
-    if this.pending.len() == 0 {
-        return;
-    }
-    let due = [];
-    let later = [];
-    for e in this.pending {
-        if e.at <= g.now() {
-            due.push(e);
-        } else {
-            later.push(e);
-        }
-    }
-    this.pending = later;
-    for e in due {
+    for e in g.take_due_timers() {
         if e.mover != () {
             g.destroy_explosive(e.mover);
         }
@@ -926,28 +898,28 @@ fn hud(g, id) {
         if this.round_state == "pre" {
             clock = max(this.state_since + 5000 - now, 0);
         } else if this.round_state == "round" {
-            if this.bomb.state == "armed" {
-                clock = max(this.bomb.explode_at - now, 0);
+            if g.bomb_state() == "armed" {
+                clock = max(g.bomb_explode_at() - now, 0);
             } else {
                 clock = max(this.round_started + this.cfg.round - now, 0);
             }
         }
     }
     let progress = 0.0;
-    if this.bomb.state == "planting" || this.bomb.state == "planted" {
-        progress = this.bomb.arm.to_float() / this.cfg.arm.to_float();
-    } else if this.bomb.state == "armed" {
-        progress = this.bomb.defuse.to_float() / this.cfg.defuse.to_float();
+    if g.bomb_state() == "planting" || g.bomb_state() == "planted" {
+        progress = g.bomb_arm().to_float() / this.cfg.arm.to_float();
+    } else if g.bomb_state() == "armed" {
+        progress = g.bomb_defuse().to_float() / this.cfg.defuse.to_float();
     }
     let letter = "";
-    if this.bomb.site >= 0 {
-        letter = this.sites[this.bomb.site].letter;
+    if g.bomb_site() >= 0 {
+        letter = g.bomb_sites()[g.bomb_site()].letter;
     }
     let plant_letter = "";
-    if this.bomb.carrier == id && this.bomb.state == "carried" {
+    if g.bomb_carrier() == id && g.bomb_state() == "carried" {
         let s = this.plant_site(g, id);
         if s >= 0 {
-            plant_letter = this.sites[s].letter;
+            plant_letter = g.bomb_sites()[s].letter;
         }
     }
     let can_shoot = g.alive(id) && !g.is_spectator(id) && (this.match_state == "warmup" || (this.match_state == "playing" && this.round_state == "round"));
@@ -966,9 +938,9 @@ fn hud(g, id) {
         alive: g.alive(id),
         health: g.health(id),
         armor: g.armor(id),
-        carrying: this.bomb.carrier == id,
-        bomb: this.bomb.state,
-        bomb_origin: this.bomb.origin,
+        carrying: g.bomb_carrier() == id,
+        bomb: g.bomb_state(),
+        bomb_origin: g.bomb_origin(),
         bomb_site: letter,
         progress: min(max(progress, 0.0), 1.0),
         winner: this.winner,

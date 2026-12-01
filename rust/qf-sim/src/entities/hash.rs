@@ -1,134 +1,297 @@
-//! Canonical state hash of the entity world, for determinism checks.
-//!
-//! Entities are visited in lump order and ECS entity ids are never hashed, so the
-//! result does not depend on spawn layout, archetype order or query iteration order.
-
-use std::fmt::Debug;
-use std::fmt::Write;
+//! Canonical, allocation-free binary state hash of the entity world.
 
 use bevy_ecs::prelude::*;
+use qf_math::{Bounds, Vec3};
 
-use super::components::{
-    Alive, Classname, Damageable, DynamicModelId, Enabled, EnemyId, EntityAssets, EntitySkin,
-    EntityVisible, Health, Hitbox, Level, Links, LumpIndex, MaxHealth, Occupants, Outbox,
-    PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing, TouchKind, UseKind,
-    Volume,
+use super::components::*;
+use super::movers::MoverIndex;
+use super::objectives::{
+    BombObjective, BombSiteComp, DueTimers, ScheduledTimerComp, SiteIndex, TimerId, TimerIds,
 };
-use super::movers::{Mover, MoverIndex};
+
+#[path = "hash_types.rs"]
+mod hash_types;
 
 const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
-struct Fnv(u64);
-
-impl std::fmt::Write for Fnv {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.bytes(s.as_bytes());
-        Ok(())
-    }
-}
+pub(in crate::entities) struct Fnv(pub(in crate::entities) u64);
 
 impl Fnv {
-    fn bytes(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(FNV_PRIME);
+    fn new() -> Self {
+        Self(FNV_OFFSET)
+    }
+
+    pub(in crate::entities) fn u8_ref(&mut self, value: &u8) {
+        self.u8(*value);
+    }
+    pub(in crate::entities) fn bool_ref(&mut self, value: &bool) {
+        self.bool(*value);
+    }
+    pub(in crate::entities) fn i32_ref(&mut self, value: &i32) {
+        self.i32(*value);
+    }
+    pub(in crate::entities) fn u32_ref(&mut self, value: &u32) {
+        self.u32(*value);
+    }
+    pub(in crate::entities) fn i64_ref(&mut self, value: &i64) {
+        self.i64(*value);
+    }
+
+    pub(in crate::entities) fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
         }
     }
 
-    fn text(&mut self, value: &impl Debug) {
-        let _ = write!(self, "{value:?}");
-        // Field separator so adjacent values cannot run together.
-        self.bytes(&[0xFF]);
+    pub(in crate::entities) fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
     }
-}
+    pub(in crate::entities) fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+    pub(in crate::entities) fn i8(&mut self, value: i8) {
+        self.u8(value as u8);
+    }
+    pub(in crate::entities) fn i16(&mut self, value: i16) {
+        self.bytes(&value.to_le_bytes());
+    }
+    pub(in crate::entities) fn u32(&mut self, value: u32) {
+        self.bytes(&value.to_le_bytes());
+    }
+    pub(in crate::entities) fn i32(&mut self, value: i32) {
+        self.bytes(&value.to_le_bytes());
+    }
+    pub(in crate::entities) fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+    pub(in crate::entities) fn i64(&mut self, value: i64) {
+        self.bytes(&value.to_le_bytes());
+    }
 
-fn component<T: Component + Debug>(hash: &mut Fnv, world: &World, entity: Entity) {
-    match world.get::<T>(entity) {
-        Some(value) => hash.text(value),
-        None => hash.bytes(&[0]),
+    pub(in crate::entities) fn f32_bits(&mut self, value: f32) {
+        self.u32(if value == 0.0 { 0 } else { value.to_bits() });
+    }
+
+    pub(in crate::entities) fn f64_bits(&mut self, value: f64) {
+        self.u64(if value == 0.0 { 0 } else { value.to_bits() });
+    }
+
+    pub(in crate::entities) fn str(&mut self, value: &str) {
+        self.u64(value.len() as u64);
+        self.bytes(value.as_bytes());
+    }
+
+    pub(in crate::entities) fn vec2(&mut self, value: [f32; 2]) {
+        self.f32_bits(value[0]);
+        self.f32_bits(value[1]);
+    }
+
+    pub(in crate::entities) fn vec3(&mut self, value: Vec3) {
+        let components = value.to_array();
+        self.vec2([components[0], components[1]]);
+        self.f32_bits(components[2]);
+    }
+
+    pub(in crate::entities) fn angles(&mut self, value: Vec3) {
+        self.vec3(value);
+    }
+
+    pub(in crate::entities) fn bounds(&mut self, value: Bounds) {
+        self.vec3(value.mins);
+        self.vec3(value.maxs);
+    }
+
+    pub(in crate::entities) fn opt<T: ?Sized>(
+        &mut self,
+        value: Option<&T>,
+        mut field: impl FnMut(&mut Self, &T),
+    ) {
+        self.bool(value.is_some());
+        if let Some(value) = value {
+            field(self, value);
+        }
+    }
+
+    pub(in crate::entities) fn slice<T>(
+        &mut self,
+        values: &[T],
+        mut field: impl FnMut(&mut Self, &T),
+    ) {
+        self.u64(values.len() as u64);
+        for value in values {
+            field(self, value);
+        }
+    }
+
+    pub(in crate::entities) fn component<T: Component>(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        field: impl FnOnce(&mut Self, &T),
+    ) {
+        match world.get::<T>(entity) {
+            Some(value) => {
+                self.bool(true);
+                field(self, value);
+            }
+            None => self.bool(false),
+        }
     }
 }
 
 pub(super) fn state_hash(world: &World) -> u64 {
-    let mut hash = Fnv(FNV_OFFSET);
+    let mut hash = Fnv::new();
     let level = world.resource::<Level>();
-    hash.text(&(level.time_ms, level.tick, level.gravity.to_bits()));
-    hash.text(&world.resource::<ScriptRng>().rng.state());
+    hash.i64(level.time_ms);
+    hash.u64(level.tick);
+    hash.f32_bits(level.gravity);
+    hash.u64(world.resource::<SimRng>().seed);
+    hash.u64(world.resource::<ScriptRng>().rng.state());
 
+    let mover_lumps = world
+        .get_resource::<MoverIndex>()
+        .map(|index| index.mover_lumps.as_slice())
+        .unwrap_or_default();
     for slot in &world.resource::<Registry>().by_lump {
         let Some(entity) = *slot else {
-            hash.bytes(&[1]);
+            hash.bool(false);
             continue;
         };
-        component::<LumpIndex>(&mut hash, world, entity);
-        component::<Classname>(&mut hash, world, entity);
-        component::<Links>(&mut hash, world, entity);
-        component::<Placement>(&mut hash, world, entity);
-        component::<Volume>(&mut hash, world, entity);
-        component::<Timing>(&mut hash, world, entity);
-        component::<Enabled>(&mut hash, world, entity);
-        match world.get::<TouchKind>(entity) {
-            Some(TouchKind::MoverTrigger { owner, plat }) => {
-                let owner = world
-                    .resource::<MoverIndex>()
-                    .mover_lumps
-                    .binary_search(owner)
-                    .expect("mover index");
-                hash.text(&TouchKind::MoverTrigger { owner, plat: *plat });
-            }
-            Some(value) => hash.text(value),
-            None => hash.bytes(&[0]),
-        }
-        match world.get::<UseKind>(entity) {
-            Some(UseKind::Mover(lump)) => {
-                let index = world
-                    .resource::<MoverIndex>()
-                    .mover_lumps
-                    .binary_search(lump)
-                    .expect("mover index");
-                hash.text(&UseKind::Mover(index));
-            }
-            Some(value) => hash.text(value),
-            None => hash.bytes(&[0]),
-        }
-        component::<Think>(&mut hash, world, entity);
-        component::<PickupItem>(&mut hash, world, entity);
-        component::<EntityVisible>(&mut hash, world, entity);
-        match world.get::<SpeakerComp>(entity) {
-            Some(speaker) => hash.text(&speaker.0.looping_on),
-            None => hash.bytes(&[0]),
-        }
+        hash.bool(true);
+        hash.component(world, entity, |hash, value: &LumpIndex| {
+            hash.u64(value.0 as u64)
+        });
+        hash.component(world, entity, |hash, value: &Classname| hash.str(&value.0));
+        hash.component(world, entity, hash_types::links);
+        hash.component(world, entity, hash_types::placement);
+        hash.component(world, entity, hash_types::volume);
+        hash.component(world, entity, hash_types::timing);
+        hash.component(world, entity, |hash, value: &Enabled| hash.bool(value.0));
+        hash.component(world, entity, |hash, value: &TouchKind| {
+            hash_types::touch(hash, value, mover_lumps)
+        });
+        hash.component(world, entity, |hash, value: &UseKind| {
+            hash_types::use_kind(hash, value, mover_lumps)
+        });
+        hash.component(world, entity, hash_types::think);
+        hash.component(world, entity, hash_types::pickup);
+        hash.component(world, entity, |hash, value: &EntityVisible| {
+            hash.bool(value.0)
+        });
+        hash.component(world, entity, hash_types::speaker);
     }
 
-    let mut dynamic = Vec::new();
-    if let Some(mut query) =
+    hash_dynamic_models(world, &mut hash);
+    hash_enemies(world, &mut hash);
+    if let Some(movers) = world.get_resource::<MoverIndex>() {
+        hash.u64(movers.mover_lumps.len() as u64);
+        for &lump in &movers.mover_lumps {
+            let entity = world.resource::<Registry>().by_lump[lump].expect("mover entity");
+            super::movers::hash::state(
+                &mut hash,
+                world
+                    .get::<super::movers::Mover>(entity)
+                    .expect("mover component"),
+                &movers.mover_lumps,
+            );
+        }
+    } else {
+        hash.u64(0);
+    }
+
+    hash.slice(&world.resource::<Occupants>().0, hash_types::occupant);
+    hash_types::outbox(&mut hash, world.resource::<Outbox>());
+    hash.bool(super::players::movement_locked(world).unwrap_or(false));
+    if let Some(mut players) = world.try_query::<(Entity, &super::components::Slot)>() {
+        hash.u64(players.iter(world).count() as u64);
+        for slot in 0..=u8::MAX {
+            let Some(entity) = players
+                .iter(world)
+                .find_map(|(entity, indexed)| (indexed.0 == slot).then_some(entity))
+            else {
+                continue;
+            };
+            hash.u8(slot);
+            hash.component(world, entity, hash_types::command);
+            hash.component(world, entity, hash_types::walker);
+            hash.component(world, entity, hash_types::hitbox);
+            hash.component(world, entity, |hash, value: &Knockback| hash.vec3(value.0));
+            hash.component(world, entity, |hash, value: &super::players::Noclip| {
+                hash.bool(value.0)
+            });
+            hash.component(world, entity, hash_types::last_tick);
+            hash.component(world, entity, hash_types::team);
+            hash.component(world, entity, |hash, value: &Health| hash.f32_bits(value.0));
+            hash.component(world, entity, |hash, value: &MaxHealth| {
+                hash.f32_bits(value.0)
+            });
+            hash.component(world, entity, |hash, value: &super::players::Armor| {
+                hash.f32_bits(value.0)
+            });
+            hash.component(world, entity, |hash, value: &Damageable| hash.bool(value.0));
+            hash.component(world, entity, hash_types::stats);
+            hash.component(world, entity, hash_types::inventory);
+            hash.component(world, entity, hash_types::weapon_cmd);
+            hash.component(world, entity, |hash, value: &Alive| hash.bool(value.0));
+        }
+    } else {
+        hash.u64(0);
+    }
+
+    hash.opt(
+        world.get_resource::<super::weapons::ShotIds>(),
+        |hash, value| hash.u32(value.0),
+    );
+    hash_shots(world, &mut hash);
+    hash.opt(
+        world.get_resource::<super::weapons::PendingShots>(),
+        |hash, value| hash.slice(&value.0, hash_types::projectile),
+    );
+    hash.opt(world.get_resource::<BombObjective>(), |hash, value| {
+        hash.opt(value.0.as_ref(), hash_types::bomb_state)
+    });
+    hash_bomb_sites(world, &mut hash);
+    hash.opt(world.get_resource::<TimerIds>(), |hash, value| {
+        hash.u32(value.0)
+    });
+    hash_timers(world, &mut hash);
+    hash.opt(world.get_resource::<DueTimers>(), |hash, value| {
+        hash.slice(&value.0, hash_types::scheduled_timer)
+    });
+    hash.0
+}
+
+fn hash_dynamic_models(world: &World, hash: &mut Fnv) {
+    let Some(mut query) =
         world.try_query::<(&DynamicModelId, &Placement, &EntityAssets, &EntityVisible)>()
+    else {
+        hash.u64(0);
+        return;
+    };
+    let count = query.iter(world).count();
+    hash.u64(count as u64);
+    let mut previous = None;
+    while let Some(id) = query
+        .iter(world)
+        .filter_map(|(id, _, _, _)| (previous.is_none_or(|old| id.0 > old)).then_some(id.0))
+        .min()
     {
-        dynamic.extend(
-            query.iter(world).map(|(id, placement, assets, visible)| {
-                (id.0, *placement, assets.clone(), *visible)
-            }),
-        );
+        for (current, placement, assets, visible) in query.iter(world) {
+            if current.0 == id {
+                hash.u32(id);
+                hash_types::placement(hash, placement);
+                hash_types::assets(hash, assets);
+                hash.bool(visible.0);
+                break;
+            }
+        }
+        previous = Some(id);
     }
-    dynamic.sort_unstable_by_key(|(id, ..)| *id);
-    for (id, placement, assets, visible) in dynamic {
-        hash.text(&id);
-        hash.text(&(
-            placement.origin[0].to_bits(),
-            placement.origin[1].to_bits(),
-            placement.origin[2].to_bits(),
-        ));
-        hash.text(&(
-            placement.angles[0].to_bits(),
-            placement.angles[1].to_bits(),
-            placement.angles[2].to_bits(),
-        ));
-        hash.text(&assets.models);
-        hash.text(&visible);
-    }
+}
 
-    let mut enemies = Vec::new();
-    if let Some(mut query) = world.try_query::<(
+fn hash_enemies(world: &World, hash: &mut Fnv) {
+    let Some(mut query) = world.try_query::<(
         &EnemyId,
         &Placement,
         &Hitbox,
@@ -139,138 +302,140 @@ pub(super) fn state_hash(world: &World) -> u64 {
         &EntityVisible,
         &EntityAssets,
         &EntitySkin,
-    )>() {
-        enemies.extend(query.iter(world).map(
-            |(
-                id,
-                placement,
-                hitbox,
-                health,
-                max_health,
-                alive,
-                damageable,
-                visible,
-                assets,
-                skin,
-            )| {
-                (
-                    id.0,
-                    *placement,
-                    *hitbox,
-                    *health,
-                    *max_health,
-                    *alive,
-                    *damageable,
-                    *visible,
-                    assets.clone(),
-                    skin.clone(),
-                )
-            },
-        ));
-    }
-    enemies.sort_unstable_by_key(|(id, ..)| *id);
-    for (id, placement, hitbox, health, max_health, alive, damageable, visible, assets, skin) in
-        enemies
+    )>() else {
+        hash.u64(0);
+        return;
+    };
+    hash.u64(query.iter(world).count() as u64);
+    let mut previous = None;
+    while let Some(id) = query
+        .iter(world)
+        .filter_map(|(id, ..)| (previous.is_none_or(|old| id.0 > old)).then_some(id.0))
+        .min()
     {
-        hash.text(&id);
-        hash.text(&(
-            placement.origin[0].to_bits(),
-            placement.origin[1].to_bits(),
-            placement.origin[2].to_bits(),
-            placement.angles[1].to_bits(),
-        ));
-        hash.text(&(
-            hitbox.mins[0].to_bits(),
-            hitbox.mins[1].to_bits(),
-            hitbox.mins[2].to_bits(),
-            hitbox.maxs[0].to_bits(),
-            hitbox.maxs[1].to_bits(),
-            hitbox.maxs[2].to_bits(),
-        ));
-        hash.text(&(
-            health.0.to_bits(),
-            max_health.0.to_bits(),
-            alive.0,
-            damageable.0,
-        ));
-        hash.text(&visible);
-        hash.text(&assets.models[0]);
-        hash.text(&skin.0);
-    }
-
-    if let Some(movers) = world.get_resource::<MoverIndex>() {
-        for &lump in &movers.mover_lumps {
-            let entity = world.resource::<Registry>().by_lump[lump].expect("mover entity");
-            hash.text(
-                &world
-                    .get::<Mover>(entity)
-                    .expect("mover component")
-                    .canonical(&movers.mover_lumps),
-            );
+        for (
+            current,
+            placement,
+            hitbox,
+            health,
+            max_health,
+            alive,
+            damageable,
+            visible,
+            assets,
+            skin,
+        ) in query.iter(world)
+        {
+            if current.0 == id {
+                hash.u32(id);
+                hash_types::placement(hash, placement);
+                hash_types::hitbox(hash, hitbox);
+                hash.f32_bits(health.0);
+                hash.f32_bits(max_health.0);
+                hash.bool(alive.0);
+                hash.bool(damageable.0);
+                hash.bool(visible.0);
+                hash_types::assets(hash, assets);
+                hash.opt(skin.0.as_deref(), Fnv::str);
+                break;
+            }
         }
+        previous = Some(id);
     }
-    hash.text(&world.resource::<Occupants>().0);
-    let outbox = world.resource::<Outbox>();
-    hash.text(&outbox.events);
-    hash.text(&outbox.pickups);
-    hash.text(&outbox.sounds);
-    hash.text(&super::players::movement_locked(world));
-    for (slot, entity) in super::players::in_slot_order_ro(world) {
-        hash.text(&slot);
-        component::<super::players::Cmd>(&mut hash, world, entity);
-        component::<super::players::Walker>(&mut hash, world, entity);
-        component::<super::players::Noclip>(&mut hash, world, entity);
-        component::<super::players::LastTick>(&mut hash, world, entity);
-        component::<super::players::TeamC>(&mut hash, world, entity);
-        hash.text(&world.get::<Health>(entity).map(|v| v.0.to_bits()));
-        hash.text(
-            &world
-                .get::<super::players::Armor>(entity)
-                .map(|v| v.0.to_bits()),
-        );
-        component::<super::players::PlayerStats>(&mut hash, world, entity);
-        component::<crate::combat::Inventory>(&mut hash, world, entity);
-        component::<super::weapons::WeaponCmd>(&mut hash, world, entity);
-        component::<Alive>(&mut hash, world, entity);
+}
+
+fn hash_shots(world: &World, hash: &mut Fnv) {
+    let Some(mut query) = world.try_query::<&super::weapons::Shot>() else {
+        hash.u64(0);
+        return;
+    };
+    hash.u64(query.iter(world).count() as u64);
+    let mut previous = None;
+    while let Some(id) = query
+        .iter(world)
+        .filter_map(|shot| (previous.is_none_or(|old| shot.0.id > old)).then_some(shot.0.id))
+        .min()
+    {
+        for shot in query.iter(world) {
+            if shot.0.id == id {
+                hash_types::projectile(hash, &shot.0);
+                break;
+            }
+        }
+        previous = Some(id);
     }
-    hash.text(&world.get_resource::<super::weapons::ShotIds>().map(|s| s.0));
-    hash.text(&super::weapons::shots(world));
-    hash.0
+}
+
+fn hash_bomb_sites(world: &World, hash: &mut Fnv) {
+    let Some(mut query) = world.try_query::<(&SiteIndex, &BombSiteComp)>() else {
+        hash.u64(0);
+        return;
+    };
+    hash.u64(query.iter(world).count() as u64);
+    let mut previous = None;
+    while let Some(id) = query
+        .iter(world)
+        .filter_map(|(index, _)| (previous.is_none_or(|old| index.0 > old)).then_some(index.0))
+        .min()
+    {
+        for (index, site) in query.iter(world) {
+            if index.0 == id {
+                hash.u8(id);
+                hash_types::bomb_site(hash, &site.0);
+                break;
+            }
+        }
+        previous = Some(id);
+    }
+}
+
+fn hash_timers(world: &World, hash: &mut Fnv) {
+    let Some(mut query) = world.try_query::<(&TimerId, &ScheduledTimerComp)>() else {
+        hash.u64(0);
+        return;
+    };
+    hash.u64(query.iter(world).count() as u64);
+    let mut previous = None;
+    while let Some(id) = query
+        .iter(world)
+        .filter_map(|(index, _)| (previous.is_none_or(|old| index.0 > old)).then_some(index.0))
+        .min()
+    {
+        for (index, timer) in query.iter(world) {
+            if index.0 == id {
+                hash.u32(id);
+                hash_types::scheduled_timer(hash, &timer.0);
+                break;
+            }
+        }
+        previous = Some(id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FNV_OFFSET, Fnv};
+    use super::Fnv;
 
     #[test]
-    fn text_matches_allocated_debug_formatting() {
-        #[allow(dead_code)]
-        #[derive(Debug)]
-        struct Composite {
-            name: &'static str,
-            values: Vec<Option<(i32, f64, bool)>>,
-        }
+    fn binary_hash_is_deterministic() {
+        let encode = || {
+            let mut hash = Fnv::new();
+            hash.str("objective");
+            hash.slice(&[1_i64, 2, 3], Fnv::i64_ref);
+            hash.vec2([12.5, -3.25]);
+            hash.0
+        };
+        assert_eq!(encode(), encode());
+    }
 
-        let values = [
-            Composite {
-                name: "first",
-                values: vec![Some((7, 12.5, true)), None],
-            },
-            Composite {
-                name: "second",
-                values: vec![None, Some((-3, -0.25, false))],
-            },
-        ];
-
-        for value in values {
-            let mut streamed = Fnv(FNV_OFFSET);
-            streamed.text(&value);
-
-            let mut allocated = Fnv(FNV_OFFSET);
-            allocated.bytes(format!("{value:?}").as_bytes());
-            allocated.bytes(&[0xFF]);
-
-            assert_eq!(streamed.0, allocated.0);
-        }
+    #[test]
+    fn signed_zero_has_canonical_float_bits() {
+        let mut positive = Fnv::new();
+        positive.f32_bits(0.0);
+        positive.f64_bits(0.0);
+        let mut negative = Fnv::new();
+        negative.f32_bits(-0.0);
+        negative.f64_bits(-0.0);
+        assert_eq!(positive.0, negative.0);
     }
 }

@@ -34,6 +34,7 @@ mod core;
 mod dispatch;
 mod event;
 mod handles;
+mod hash;
 mod lifecycle;
 mod sandbox;
 mod world;
@@ -42,7 +43,7 @@ mod world;
 mod tests;
 
 pub use event::{GameError, GameEvent};
-pub use handles::{EntHandle, Game, PlayerHandle};
+pub use handles::{EntHandle, Game, PlayerHandle, SiteHandle};
 pub use sandbox::MAX_HOOK_OPERATIONS;
 pub use world::{GameModels, GameWorld, OwnedBspWorld};
 
@@ -217,7 +218,6 @@ impl GameHost {
             }
         }
         host.call("init", (Game,)).map(drop)?;
-        host.sync_bomb_world_model();
         Ok(host)
     }
     fn call(&mut self, name: &str, args: impl FuncArgs) -> Result<Dynamic, GameError> {
@@ -309,7 +309,6 @@ impl GameHost {
         self.reloads += 1;
         let result = self.call("on_reload", (Game, old_version)).map(drop);
         self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
         if result.is_ok() {
             tracing::info!(version = self.reloads, "gametype script reloaded");
         }
@@ -325,7 +324,6 @@ impl GameHost {
     pub fn start_match(&mut self) -> Result<(), GameError> {
         let result = self.call("start_match", (Game,)).map(drop);
         self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
         result
     }
 
@@ -401,7 +399,6 @@ impl GameHost {
         }
         let result = self.call("tick", (Game,)).map(drop);
         self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
         result
     }
 
@@ -424,16 +421,9 @@ impl GameHost {
     /// FNV-1a hash of the canonical simulation state and the script's private state.
     /// `GameEvent`s are outputs, not state, and are not hashed.
     pub fn state_hash(&self) -> u64 {
-        let core = &self.core;
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        let mut feed = |bytes: &[u8]| {
-            for byte in bytes {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        feed(&core.sim.state_hash().to_le_bytes());
-        feed(format!("{:?}", self.state).as_bytes());
-        hash
+        let mut hash = self::hash::ScriptHash::new(self.core.sim.state_hash());
+        hash.dynamic(&self.state);
+        hash.finish()
     }
 
     pub fn player(&self, id: usize) -> Player {

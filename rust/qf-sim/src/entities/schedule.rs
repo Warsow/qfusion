@@ -30,6 +30,7 @@ enum Phase {
     Weapons,
     Touch,
     Movers,
+    Objectives,
     Finish,
 }
 
@@ -147,6 +148,7 @@ pub(super) fn install(world: &mut World) {
             Phase::Weapons,
             Phase::Touch,
             Phase::Movers,
+            Phase::Objectives,
             Phase::Finish,
         )
             .chain(),
@@ -174,6 +176,7 @@ pub(super) fn install(world: &mut World) {
             pickups::respawn_pickups.run_if(|run: Res<Run>| run.players),
             pickups::touch_pickups.run_if(|run: Res<Run>| run.players),
             touch_pass.run_if(|run: Res<Run>| run.touch),
+            super::objectives::step_scheduled_timers,
         )
             .chain()
             .in_set(Phase::Touch),
@@ -183,6 +186,9 @@ pub(super) fn install(world: &mut World) {
         )
             .chain()
             .in_set(Phase::Movers),
+        (super::objectives::sync_bomb_world_model, ApplyDeferred)
+            .chain()
+            .in_set(Phase::Objectives),
         finish.in_set(Phase::Finish),
     ));
     world.add_schedule(schedule);

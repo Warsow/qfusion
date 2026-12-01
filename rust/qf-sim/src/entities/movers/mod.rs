@@ -148,28 +148,6 @@ pub(super) struct Mover {
     initial_max_health: i32,
 }
 
-impl Mover {
-    /// Debug text without the ECS entity id, which depends on spawn layout.
-    pub(super) fn canonical(&self, mover_lumps: &[usize]) -> String {
-        let canonical = Self {
-            entity: Entity::PLACEHOLDER,
-            leader_lump: mover_lumps
-                .binary_search(&self.leader_lump)
-                .expect("mover team leader"),
-            next_lump: self.next_lump.map(|lump| {
-                mover_lumps
-                    .binary_search(&lump)
-                    .expect("mover team follower")
-            }),
-            ..self.clone()
-        };
-
-        format!("{canonical:?}")
-            .replace("leader_lump:", "leader:")
-            .replace("next_lump:", "next:")
-    }
-}
-
 /// Stable mover lookup and the team captain whose frame is running.
 #[derive(Resource, Default)]
 pub(in crate::entities) struct MoverIndex {
@@ -242,6 +220,7 @@ struct Ctx<'a, 'b, 'p> {
     players: &'b mut [PushedPlayer<'p>],
 }
 
+pub(super) mod hash;
 mod push;
 mod spawn;
 mod step;

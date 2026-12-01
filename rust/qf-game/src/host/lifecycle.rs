@@ -36,7 +36,6 @@ impl GameHost {
             .call("on_team_change", (Game, id as i64, team.index() as i64))
             .map(drop);
         self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
         result
     }
 
@@ -48,7 +47,6 @@ impl GameHost {
             (Game, id as i64, name.to_owned(), args.to_owned()),
         );
         self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
         let handled = result?.as_bool().unwrap_or(false);
         Ok(handled)
     }

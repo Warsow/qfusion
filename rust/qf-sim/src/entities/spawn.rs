@@ -85,6 +85,9 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
         references: std::sync::Arc::from(stock_asset_references()),
     });
     schedule::install(&mut world);
+    world.init_resource::<super::objectives::BombObjective>();
+    world.init_resource::<super::objectives::TimerIds>();
+    world.init_resource::<super::objectives::DueTimers>();
 
     let alive: Vec<bool> = lump
         .iter()

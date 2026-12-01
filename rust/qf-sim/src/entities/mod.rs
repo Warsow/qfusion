@@ -41,6 +41,7 @@ mod map_entities;
 #[cfg(test)]
 mod mover_tests;
 mod movers;
+mod objectives;
 mod parse;
 mod pickups;
 #[cfg(test)]
@@ -58,6 +59,10 @@ pub use events::{Destination, MoverPose, Occupant, SpawnWarning, TriggerEvent, V
 pub use gametype::Gametype;
 pub use map_entities::MapEntities;
 pub use movers::{MoverWorld, PushedPlayer};
+pub use objectives::{
+    BombObjectiveState, BombPhase, BombSiteSpec, BombStateData, DueTimer, ScheduledTimerSpec,
+    SiteExplosionSpec,
+};
 pub use touch::PlayerTouch;
 pub use weapons::ProjectileView;
 
