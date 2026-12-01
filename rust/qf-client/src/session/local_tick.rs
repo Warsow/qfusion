@@ -88,7 +88,7 @@ impl LocalGameSession {
                             ));
                     }
                     SimEvent::Sound(sound) => frame.sounds.push(sound),
-                    SimEvent::Pmove { .. } => {}
+                    SimEvent::Pmove { .. } | SimEvent::Damage(_) | SimEvent::Killed { .. } => {}
                 }
             }
 

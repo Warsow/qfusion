@@ -119,6 +119,7 @@ fn ecs_movement_is_bit_identical_to_the_direct_path() {
             &Floor,
             time,
             Some(PushedPlayer {
+                slot: None,
                 state: &mut direct.state,
                 ground_entity: direct.ground_entity,
             }),

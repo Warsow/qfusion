@@ -15,12 +15,14 @@ use qf_math::Vec3;
 use qf_math::ViewAngles;
 
 use super::entities::{
-    BrushModels, EnemySpec, EnemyView, MapEntities, MoverPose, ProjectileView, TriggerEvent,
+    BrushModels, EnemySpec, EnemyView, MapEntities, MoverPose, MoverWorld, ProjectileView,
+    TriggerEvent,
 };
 use super::movement::player::{StepError, TICK_DURATION};
 use super::movement::pmove::{PmoveWorld, PredictedEvent};
 use super::movement::walk::{WalkCommand, WalkPlayer};
-use crate::combat::{PlayerInput, Projectile, WeaponEvent, WeaponId};
+use crate::combat::firing::eval_radius_damage_player;
+use crate::combat::{DamageCause, DamageRequest, PlayerInput, Projectile, WeaponEvent, WeaponId};
 
 /// Everything the simulation reports, in the order it happened within a tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +31,14 @@ pub enum SimEvent {
     Pmove {
         slot: u8,
         event: PredictedEvent,
+    },
+    /// A normalized request to apply player damage.
+    Damage(DamageRequest),
+    /// A player transitioned from alive to dead after applying damage.
+    Killed {
+        victim: usize,
+        attacker: Option<usize>,
+        cause: DamageCause,
     },
     /// A map entity fired.
     Trigger(TriggerEvent),
@@ -261,14 +271,30 @@ impl Sim {
                 .into_iter()
                 .map(SimEvent::from),
         );
-        self.events.extend(
-            self.map
-                .take_weapon_events()
-                .into_iter()
-                .map(SimEvent::from),
-        );
-        self.events
-            .extend(self.map.drain_events().into_iter().map(SimEvent::from));
+        for event in self.map.take_weapon_events() {
+            let request = match event {
+                WeaponEvent::Damage {
+                    victim,
+                    attacker,
+                    amount,
+                    ..
+                } => self.map.player_damage_request(
+                    victim,
+                    Some(attacker),
+                    amount,
+                    DamageCause::Weapon,
+                ),
+                _ => None,
+            };
+            self.events.push(SimEvent::Weapon(event));
+            self.events.extend(request.map(SimEvent::Damage));
+        }
+        for event in self.map.drain_events() {
+            let requests = self.map.damage_requests(&event);
+            self.events.push(SimEvent::Trigger(event));
+            self.events
+                .extend(requests.into_iter().map(SimEvent::Damage));
+        }
         self.events.extend(
             self.map
                 .drain_pickup_events()
@@ -284,6 +310,34 @@ impl Sim {
         result
     }
 
+    pub fn radius_damage(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        origin: Vec3,
+        radius: f64,
+        damage: f64,
+        falloff: bool,
+    ) -> Vec<(usize, f64)> {
+        let world = MoverWorld::new(collision, models, self.map.mover_poses());
+        self.map
+            .player_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let player = self.map.get_player(usize::from(slot))?;
+                if !player.alive || !player.team.is_playing() {
+                    return None;
+                }
+                let target = player.origin + Vec3::new(0.0, 0.0, 8.0);
+                eval_radius_damage_player(origin, target, radius, damage, falloff, &world)
+                    .map(|amount| (usize::from(slot), amount))
+            })
+            .collect()
+    }
+
+    pub fn apply_player_damage(&mut self, slot: usize, amount: f32) -> Option<bool> {
+        self.map.apply_player_damage(slot, amount)
+    }
     /// The weapon buttons the player of `slot` applies on every following tick (the
     /// attack button stays held until replaced; select and cycle apply once).
     pub fn push_weapon_input(&mut self, slot: u8, input: PlayerInput) {

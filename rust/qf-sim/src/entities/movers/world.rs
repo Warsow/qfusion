@@ -79,6 +79,7 @@ impl PmoveWorld for MoverWorld<'_> {
 
 /// A player as seen by the pushers.
 pub struct PushedPlayer<'a> {
+    pub slot: Option<u8>,
     pub state: &'a mut PmoveState,
     /// Entity standing on after the last movement command.
     pub ground_entity: Option<i32>,

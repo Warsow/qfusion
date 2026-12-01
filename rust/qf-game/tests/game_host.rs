@@ -686,3 +686,239 @@ fn last_movement_outcome_distinguishes_walkers_and_noclip_spectators() {
     spectator_host.tick().unwrap();
     assert!(spectator_host.last_outcome(spectator).is_none());
 }
+
+struct Boxes(Vec<(Vec3, Vec3)>);
+
+impl qf_sim::entities::BrushModels for Boxes {
+    fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
+        self.0.get(index).copied()
+    }
+
+    fn box_touches_model(&self, index: usize, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
+        self.0.get(index).is_some_and(|(lo, hi)| {
+            (0..3).all(|axis| {
+                maxs[axis] > lo[axis] + origin[axis] && mins[axis] < hi[axis] + origin[axis]
+            })
+        })
+    }
+}
+
+struct FloorWall;
+
+impl PmoveWorld for FloorWall {
+    fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
+        let wall_min = Vec3::new(100.0, -64.0, 0.0);
+        let wall_max = Vec3::new(164.0, 64.0, 256.0);
+        let overlaps = |point: Vec3| {
+            (0..3).all(|axis| {
+                point[axis] + maxs[axis] > wall_min[axis]
+                    && point[axis] + mins[axis] < wall_max[axis]
+            })
+        };
+        let mut trace = PmTrace::miss(end);
+        if overlaps(start) {
+            trace.start_solid = true;
+            trace.all_solid = true;
+            trace.fraction = 0.0;
+            trace.end_position = start;
+        } else if overlaps(end) {
+            trace.fraction = 0.5;
+            trace.end_position = start.lerp(end, 0.5);
+            trace.plane_normal = -Vec3::X;
+        } else {
+            let (from, to) = (start[2] + mins[2], end[2] + mins[2]);
+            if from < 0.0 {
+                trace.start_solid = true;
+                trace.fraction = 0.0;
+                trace.end_position = start;
+            } else if to < 0.0 {
+                let fraction = from / (from - to);
+                trace.fraction = fraction;
+                trace.plane_normal = Vec3::Z;
+                trace.end_position = start.lerp(end, fraction);
+            }
+        }
+        trace
+    }
+
+    fn point_contents(&self, point: Vec3) -> u32 {
+        u32::from(point[2] < 0.0)
+    }
+}
+
+fn damage_script(use_line: &str) -> String {
+    format!(
+        r#"fn init(g) {{}}
+fn on_player_joined(g, id) {{ g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }}
+fn tick(g) {{ {use_line} }}
+fn on_damage(g, victim, attacker, amount) {{
+    g.emit("damage", #{{ victim: victim, attacker: attacker, amount: amount }});
+    g.apply_damage(victim, amount);
+}}"#
+    )
+}
+
+fn model_host(script: &str, entities: &[Entity], world: Arc<dyn qf_game::GameWorld>) -> GameHost {
+    let boxes: Arc<Boxes> = Arc::new(Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-32.0, -32.0, -32.0), Vec3::new(32.0, 32.0, 32.0)),
+        (Vec3::new(0.0, -32.0, 0.0), Vec3::new(64.0, 32.0, 128.0)),
+    ]));
+    GameHost::with_models(script, world, boxes, entities, &[], None, 1).unwrap()
+}
+
+#[test]
+fn trigger_hurt_damage_is_attributed_to_the_real_slot() {
+    let hurt = relay(&[
+        ("classname", "trigger_hurt"),
+        ("model", "*1"),
+        ("dmg", "10"),
+    ]);
+    let mut host = model_host(&damage_script(""), &[hurt], Arc::new(Floor));
+    host.add_player(Team::Alpha).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    host.set_player_motion(0, Vec3::new(-200.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(0.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+
+    host.tick().unwrap();
+
+    let damage = host
+        .take_events()
+        .into_iter()
+        .find(|event| event.kind == "damage")
+        .expect("slot 1 hurt callback");
+    assert_eq!(damage.int("victim"), Some(1));
+    assert_eq!(damage.int("attacker"), Some(-1));
+    assert_eq!(host.player(0).health, 100.0);
+    assert!(host.player(1).health < 100.0);
+}
+
+#[test]
+fn mover_crush_damage_is_attributed_to_the_real_slot() {
+    let door = relay(&[
+        ("classname", "func_door"),
+        ("model", "*2"),
+        ("speed", "100"),
+        ("dmg", "2"),
+    ]);
+    let script = damage_script("if g.now() == 8 { g.use_entity(0); }");
+    let mut host = model_host(&script, &[door], Arc::new(FloorWall));
+    host.add_player(Team::Alpha).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    host.set_player_motion(0, Vec3::new(-500.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(84.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+
+    for _ in 0..40 {
+        host.tick().unwrap();
+    }
+
+    let damages: Vec<_> = host
+        .take_events()
+        .into_iter()
+        .filter(|event| event.kind == "damage")
+        .collect();
+    assert!(!damages.is_empty(), "slot 1 should be crushed");
+    assert!(damages.iter().all(|event| event.int("victim") == Some(1)));
+    assert_eq!(host.player(0).health, 100.0);
+}
+
+#[test]
+fn teleporting_slot_zero_telefrags_the_other_slot() {
+    let teleport = relay(&[
+        ("classname", "trigger_teleport"),
+        ("model", "*1"),
+        ("target", "destination"),
+    ]);
+    let destination = relay(&[
+        ("classname", "info_teleport_destination"),
+        ("targetname", "destination"),
+        ("origin", "100 0 24"),
+    ]);
+    let mut host = model_host(
+        &damage_script(""),
+        &[teleport, destination],
+        Arc::new(Floor),
+    );
+    host.add_player(Team::Alpha).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    host.set_player_motion(0, Vec3::new(0.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(100.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+
+    host.tick().unwrap();
+
+    let events = host.take_sim_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        qf_sim::sim::SimEvent::Damage(qf_sim::combat::DamageRequest {
+            victim: 1,
+            cause: qf_sim::combat::DamageCause::Telefrag,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn script_kill_entity_dispatches_damage_and_records_killed_synchronously() {
+    let kill = relay(&[("classname", "target_kill")]);
+    let script = damage_script("if g.now() == 8 { g.use_entity(0); }");
+    let mut host = model_host(&script, &[kill], Arc::new(Floor));
+    host.add_player(Team::Alpha).unwrap();
+
+    host.tick().unwrap();
+
+    let damage = host
+        .take_events()
+        .into_iter()
+        .find(|event| event.kind == "damage")
+        .expect("use_entity damage callback in the same tick");
+    assert_eq!(damage.int("victim"), Some(0));
+    assert!(!host.player(0).alive);
+    assert!(host.take_sim_events().iter().any(|event| matches!(
+        event,
+        qf_sim::sim::SimEvent::Killed {
+            victim: 0,
+            attacker: None,
+            cause: qf_sim::combat::DamageCause::World,
+        }
+    )));
+}
+
+#[test]
+fn script_killbox_dispatches_all_players_in_slot_order_synchronously() {
+    let killbox = relay(&[("classname", "func_killbox"), ("model", "*1")]);
+    let script = damage_script("if g.now() == 8 { g.use_entity(0); }");
+    let mut host = model_host(&script, &[killbox], Arc::new(Floor));
+    host.add_player(Team::Alpha).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    host.set_player_motion(0, Vec3::new(-25.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(25.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+
+    host.tick().unwrap();
+
+    let victims: Vec<_> = host
+        .take_events()
+        .into_iter()
+        .filter(|event| event.kind == "damage")
+        .map(|event| event.int("victim").unwrap())
+        .collect();
+    assert_eq!(
+        victims,
+        [0, 1],
+        "killbox damage is synchronous and slot ordered"
+    );
+    assert!(!host.player(0).alive);
+    assert!(!host.player(1).alive);
+    let killed: Vec<_> = host
+        .take_sim_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            qf_sim::sim::SimEvent::Killed {
+                victim,
+                cause: qf_sim::combat::DamageCause::Telefrag,
+                ..
+            } => Some(victim),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(killed, [0, 1]);
+}

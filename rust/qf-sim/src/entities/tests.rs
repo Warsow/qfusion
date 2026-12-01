@@ -430,12 +430,14 @@ fn hurt_volume_reports_damage_every_wait_interval() {
         vec![
             TriggerEvent::Hurt {
                 entity: 0,
+                victim: None,
                 damage: 10,
                 kill: false,
                 no_protection: false
             },
             TriggerEvent::Hurt {
                 entity: 1,
+                victim: None,
                 damage: 500,
                 kill: true,
                 no_protection: false
@@ -682,7 +684,10 @@ fn trigger_multiple_fires_chain_and_honours_wait() {
             },
             used(0, 1),
             used(1, 2),
-            TriggerEvent::Kill { entity: 2 },
+            TriggerEvent::Kill {
+                entity: 2,
+                victim: None,
+            },
         ]
     );
     // Default wait of 0.2 s.

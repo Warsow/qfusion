@@ -170,8 +170,19 @@ pub(super) fn use_entity(world: &mut World, entity: Entity) {
             });
         }
         UseKind::Kill => {
-            if world.resource::<Player>().0.is_some() {
-                emit(world, TriggerEvent::Kill { entity: lump });
+            let active = world.resource::<Player>().0;
+            let victims = match active {
+                Some(player) => vec![player.slot],
+                None => living_slots(world).into_iter().map(Some).collect(),
+            };
+            for victim in victims {
+                emit(
+                    world,
+                    TriggerEvent::Kill {
+                        entity: lump,
+                        victim,
+                    },
+                );
             }
         }
         UseKind::Teleporter { spectator_only } => target_teleporter(world, entity, spectator_only),
@@ -303,16 +314,57 @@ fn absolute_box(state: &PmoveState) -> Bounds {
     Bounds::at(state.origin, state.mins, state.maxs)
 }
 
+fn living_slots(world: &mut World) -> Vec<u8> {
+    let mut slots: Vec<_> = world
+        .query::<(
+            &super::components::Slot,
+            &super::components::Alive,
+            &super::players::TeamC,
+        )>()
+        .iter(world)
+        .filter(|(_, alive, team)| alive.0 && !team.0.is_spectator())
+        .map(|(slot, _, _)| slot.0)
+        .collect();
+    slots.sort_unstable();
+    slots
+}
+
 /// `KillBox`: every other solid player inside the box is telefragged. Touching
 /// faces do not count. `include_player` also reports the local player.
 fn kill_box(world: &mut World, source: usize, mins: Vec3, maxs: Vec3, include_player: bool) {
     let kill_bounds = Bounds::new(mins, maxs);
+    let active_slot = world.resource::<Player>().0.and_then(|player| player.slot);
     let mut victims = Vec::new();
+    {
+        let mut query = world.query::<(
+            &super::components::Slot,
+            &super::components::Alive,
+            &super::players::TeamC,
+            &super::components::Hitbox,
+        )>();
+        let mut slots: Vec<_> = query
+            .iter(world)
+            .filter(|(slot, alive, team, hitbox)| {
+                alive.0
+                    && !team.0.is_spectator()
+                    && (include_player || active_slot != Some(slot.0))
+                    && kill_bounds.overlaps_open(&Bounds::at(
+                        hitbox.origin,
+                        hitbox.mins,
+                        hitbox.maxs,
+                    ))
+            })
+            .map(|(slot, _, _, _)| slot.0)
+            .collect();
+        slots.sort_unstable();
+        victims.extend(slots.into_iter().map(|slot| Victim::Player(Some(slot))));
+    }
     if include_player
+        && active_slot.is_none()
         && let Some(player) = world.resource::<Player>().0
         && kill_bounds.overlaps_open(&absolute_box(&player.state))
     {
-        victims.push(Victim::Player);
+        victims.push(Victim::Player(None));
     }
     victims.extend(
         world
@@ -338,7 +390,6 @@ fn kill_box(world: &mut World, source: usize, mins: Vec3, maxs: Vec3, include_pl
         );
     }
 }
-
 /// Runs due thinks in (time, lump, entity) order.
 pub(super) fn run_thinks(world: &mut World) {
     let time_ms = now(world);
@@ -469,6 +520,7 @@ fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
                     world,
                     TriggerEvent::Hurt {
                         entity: lump,
+                        victim: player.slot,
                         damage,
                         kill,
                         no_protection,

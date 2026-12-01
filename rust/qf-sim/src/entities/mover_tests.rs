@@ -120,6 +120,7 @@ impl Rig {
             &self.solids,
             self.time,
             Some(PushedPlayer {
+                slot: None,
                 state: &mut self.state,
                 ground_entity: self.ground,
             }),
@@ -255,6 +256,7 @@ fn blocked_door_crushes_and_reverses() {
                 event,
                 TriggerEvent::Crush {
                     entity: 1,
+                    victim: None,
                     damage: 2
                 }
             )

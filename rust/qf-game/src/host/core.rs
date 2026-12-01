@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use qf_math::{Bounds, Vec3};
-use qf_sim::combat::player::Player;
+use qf_sim::combat::player::{DamageRequest, Player};
 use qf_sim::entities::{MoverWorld, TriggerEvent};
 use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
 use qf_sim::sim::{Sim, SimEvent};
@@ -20,7 +20,9 @@ pub(super) struct Core {
     pub(super) world_bounds: Bounds,
     pub(super) events: Vec<GameEvent>,
     pub(super) sim_events: Vec<SimEvent>,
+    pub(super) pending_damage: Vec<DamageRequest>,
     pub(super) pending_enemy_damage: Vec<(u32, i64, f32, f32)>,
+    pub(super) active_damage: Option<DamageRequest>,
 }
 
 impl Core {
@@ -41,18 +43,20 @@ impl Core {
 
     pub(super) fn forward_map_events(&mut self) {
         for event in self.sim.map_mut().drain_events() {
-            let (kind, fields) = match event {
-                TriggerEvent::Used { source, target } => (
-                    "use",
-                    [("source", source), ("target", target)]
-                        .map(|(k, v)| (k.to_owned(), Value::Int(v as i64))),
-                ),
-                _ => continue,
-            };
-            self.events.push(GameEvent {
-                kind: kind.into(),
-                fields: fields.into_iter().collect(),
-            });
+            let requests = self.sim.map().damage_requests(&event);
+            self.sim_events.push(SimEvent::Trigger(event.clone()));
+            for request in requests {
+                self.pending_damage.push(request);
+                self.sim_events.push(SimEvent::Damage(request));
+            }
+            if let TriggerEvent::Used { source, target } = event {
+                let fields = [("source", source), ("target", target)]
+                    .map(|(key, value)| (key.to_owned(), Value::Int(value as i64)));
+                self.events.push(GameEvent {
+                    kind: "use".into(),
+                    fields: fields.into_iter().collect(),
+                });
+            }
         }
     }
 }

@@ -383,30 +383,21 @@ pub(super) fn register_api(engine: &mut Engine) {
          falloff: bool|
          -> ScriptResult<rhai::Array> {
             let origin = to_vec3(&origin)?;
-            let mut core = g.core();
-            let mut hits = rhai::Array::new();
-            for slot in 0..core.sim.map_mut().player_count() {
-                let Some(player) = core.sim.map_mut().get_player(slot).filter(|p| p.alive) else {
-                    continue;
-                };
-                let target = player.origin + Vec3::new(0.0, 0.0, 8.0);
-                let dist = f64::from(origin.distance(target));
-                if dist > radius
-                    || core.trace(origin, Vec3::ZERO, Vec3::ZERO, target).fraction < 1.0
-                {
-                    continue;
-                }
-                let amount = if falloff {
-                    (damage * (1.0 - dist / radius)).max(1.0)
-                } else {
-                    damage
-                };
-                let mut hit = Map::new();
-                hit.insert("victim".into(), Dynamic::from(slot as i64));
-                hit.insert("amount".into(), Dynamic::from_float(amount));
-                hits.push(Dynamic::from(hit));
-            }
-            Ok(hits)
+            let core = g.core();
+            let world = core.world.clone();
+            let models = core.models.clone();
+            let hits = core
+                .sim
+                .radius_damage(&*world, &*models, origin, radius, damage, falloff);
+            Ok(hits
+                .into_iter()
+                .map(|(victim, amount)| {
+                    let mut hit = Map::new();
+                    hit.insert("victim".into(), Dynamic::from(victim as i64));
+                    hit.insert("amount".into(), Dynamic::from_float(amount));
+                    Dynamic::from(hit)
+                })
+                .collect())
         },
     );
     engine.register_fn(
@@ -563,8 +554,21 @@ pub(super) fn register_api(engine: &mut Engine) {
     engine.register_fn(
         "apply_damage",
         |g: &mut Game, id: i64, amount: Dynamic| -> ScriptResult<bool> {
+            let slot = usize::try_from(id).map_err(|_| format!("no such player {id}"))?;
             let amount = number(&amount)?;
-            g.player_mut(id, |p| p.take_damage(amount))
+            let mut core = g.core();
+            let died = core
+                .sim
+                .apply_player_damage(slot, amount)
+                .ok_or_else(|| format!("no such player {id}"))?;
+            if died && let Some(request) = core.active_damage {
+                core.sim_events.push(qf_sim::sim::SimEvent::Killed {
+                    victim: slot,
+                    attacker: request.attacker,
+                    cause: request.cause,
+                });
+            }
+            Ok(died)
         },
     );
     engine.register_fn(

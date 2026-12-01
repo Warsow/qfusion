@@ -294,7 +294,10 @@ mod tests {
         let sounds = sounds_for_trigger_event(&tele, Vec3::ONE, Vec3::splat(2.0));
         assert_eq!(sounds[0], teleport_sound(Vec3::ONE, false));
         assert_eq!(sounds[1], teleport_sound(Vec3::splat(2.0), true));
-        let kill = TriggerEvent::Kill { entity: 0 };
+        let kill = TriggerEvent::Kill {
+            entity: 0,
+            victim: None,
+        };
         assert!(sounds_for_trigger_event(&kill, Vec3::ZERO, Vec3::ZERO).is_empty());
     }
 

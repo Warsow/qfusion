@@ -208,10 +208,10 @@ fn movers_step(world: &mut World) {
     }
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let run_players = world.resource::<Run>().players;
-    let mut frames: Vec<(Entity, PmoveState, Option<i32>)> = if run_players {
+    let mut frames: Vec<(Entity, Option<u8>, PmoveState, Option<i32>)> = if run_players {
         players::in_slot_order(world)
             .into_iter()
-            .filter_map(|(_, entity)| {
+            .filter_map(|(slot, entity)| {
                 let alive = world.get::<Alive>(entity)?.0;
                 let noclip = world.get::<players::Noclip>(entity)?.0;
                 let spectator = world.get::<players::TeamC>(entity)?.0.is_spectator();
@@ -219,19 +219,20 @@ fn movers_step(world: &mut World) {
                     return None;
                 }
                 let walker = world.get::<players::Walker>(entity)?;
-                Some((entity, walker.0.state, walker.0.ground_entity))
+                Some((entity, Some(slot), walker.0.state, walker.0.ground_entity))
             })
             .collect()
     } else {
         std::mem::take(&mut world.resource_mut::<MoverFrame>().player)
-            .map(|(state, ground)| (Entity::PLACEHOLDER, state, ground))
+            .map(|(state, ground)| (Entity::PLACEHOLDER, None, state, ground))
             .into_iter()
             .collect()
     };
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         let mut pushed: Vec<PushedPlayer<'_>> = frames
             .iter_mut()
-            .map(|(_, state, ground)| PushedPlayer {
+            .map(|(_, slot, state, ground)| PushedPlayer {
+                slot: *slot,
                 state,
                 ground_entity: *ground,
             })
@@ -245,7 +246,7 @@ fn movers_step(world: &mut World) {
         );
     });
     if run_players {
-        for (entity, state, _) in frames {
+        for (entity, _, state, _) in frames {
             if let Some(mut walker) = world.get_mut::<players::Walker>(entity) {
                 walker.0.state = state;
             }
@@ -259,7 +260,7 @@ fn movers_step(world: &mut World) {
         world.resource_mut::<MoverFrame>().player = frames
             .into_iter()
             .next()
-            .map(|(_, state, ground)| (state, ground));
+            .map(|(_, _, state, ground)| (state, ground));
     }
 }
 fn finish(mut run: ResMut<Run>) {

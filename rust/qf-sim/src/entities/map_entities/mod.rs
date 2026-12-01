@@ -10,9 +10,10 @@ use super::hash;
 use super::logic;
 use super::schedule;
 use super::{
-    BrushModels, Gametype, MoverPose, Occupant, PushedPlayer, SpawnWarning, TriggerEvent, movers,
-    spawn,
+    BrushModels, Gametype, MoverPose, Occupant, PushedPlayer, SpawnWarning, TriggerEvent, Victim,
+    movers, players, spawn,
 };
+use crate::combat::{DamageCause, DamageRequest};
 use crate::movement::pmove::PmoveWorld;
 
 mod assets_audio;
@@ -146,6 +147,65 @@ impl MapEntities {
             .filter(|&entity| self.world.get::<LumpIndex>(entity).is_some())
     }
 
+    pub fn player_damage_request(
+        &self,
+        victim: usize,
+        attacker: Option<usize>,
+        amount: f32,
+        cause: DamageCause,
+    ) -> Option<DamageRequest> {
+        let player = players::get_player(&self.world, victim)?;
+        (player.alive && player.team.is_playing() && amount.is_finite() && amount > 0.0).then_some(
+            DamageRequest {
+                victim,
+                attacker,
+                amount,
+                cause,
+            },
+        )
+    }
+
+    pub fn damage_requests(&self, event: &TriggerEvent) -> Vec<DamageRequest> {
+        let (victim, amount, cause, lethal) = match event {
+            TriggerEvent::Hurt {
+                victim,
+                damage,
+                kill,
+                ..
+            } => (
+                victim.map_or(0, usize::from),
+                *damage as f32,
+                DamageCause::Trigger,
+                *kill,
+            ),
+            TriggerEvent::Kill { victim, .. } => {
+                (victim.map_or(0, usize::from), 1.0, DamageCause::World, true)
+            }
+            TriggerEvent::Crush { victim, damage, .. } => (
+                victim.map_or(0, usize::from),
+                *damage as f32,
+                DamageCause::Crush,
+                false,
+            ),
+            TriggerEvent::Telefrag { victim, .. } => {
+                let victim = match victim {
+                    Victim::Player(slot) => slot.map_or(0, usize::from),
+                    Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
+                };
+                (victim, 1.0, DamageCause::Telefrag, true)
+            }
+            _ => return Vec::new(),
+        };
+        let amount = if lethal {
+            players::get_player(&self.world, victim)
+                .map_or(1.0, |player| player.health + player.armor + 1.0)
+        } else {
+            amount
+        };
+        self.player_damage_request(victim, None, amount, cause)
+            .into_iter()
+            .collect()
+    }
     /// Takes the events produced since the last call.
     pub fn drain_events(&mut self) -> Vec<TriggerEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)

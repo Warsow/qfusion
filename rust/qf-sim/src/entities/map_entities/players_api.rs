@@ -164,8 +164,8 @@ impl MapEntities {
     }
 
     /// Slots of all players, ascending.
-    pub fn player_slots(&mut self) -> Vec<u8> {
-        players::in_slot_order(&mut self.world)
+    pub fn player_slots(&self) -> Vec<u8> {
+        players::in_slot_order_ro(&self.world)
             .into_iter()
             .map(|(slot, _)| slot)
             .collect()
@@ -214,6 +214,11 @@ impl MapEntities {
                 movers::touched_by_player(&mut self.world, lump, time_ms);
             }
         }
+    }
+
+    /// Applies player damage through the authoritative ECS health and armor state.
+    pub fn apply_player_damage(&mut self, slot: usize, amount: f32) -> Option<bool> {
+        players::with_player_mut(&mut self.world, slot, |player| player.take_damage(amount))
     }
 
     /// Damages a shootable door or button (`health` key). Returns whether the

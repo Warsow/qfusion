@@ -221,6 +221,7 @@ impl SessionEvents {
                     ));
             }
             SimEvent::Sound(sound) => self.sounds.push(sound),
+            SimEvent::Damage(_) | SimEvent::Killed { .. } => {}
         }
         false
     }

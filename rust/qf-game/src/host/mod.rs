@@ -15,7 +15,7 @@ use qf_math::{Bounds, Vec3};
 use qf_sim::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use qf_sim::combat::player::{DamageCause, DamageRequest, Player, Team};
 use qf_sim::combat::weapons::WeaponId;
-use qf_sim::entities::{Gametype, MapEntities, MoverPose, TriggerEvent, Victim};
+use qf_sim::entities::{Gametype, MapEntities, MoverPose, TriggerEvent};
 use qf_sim::movement::player::NoclipPlayer;
 use qf_sim::movement::pmove::PmTrace;
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
@@ -30,7 +30,7 @@ use self::sandbox::{sandboxed_engine, script_error};
 use self::world::ModelBounds;
 
 pub const TICK_MS: u64 = 8;
-const MAX_ENEMY_DAMAGE_DISPATCHES: usize = 4096;
+const MAX_DAMAGE_DISPATCHES: usize = 4096;
 
 mod api;
 mod core;
@@ -207,7 +207,9 @@ impl GameHost {
             }),
             events: Vec::new(),
             sim_events: Vec::new(),
+            pending_damage: Vec::new(),
             pending_enemy_damage: Vec::new(),
+            active_damage: None,
         })));
         let mut host = Self {
             game,
@@ -236,11 +238,13 @@ impl GameHost {
         let result = match self.call_raw(name, args) {
             Ok(result) => result,
             Err(error) => {
-                self.game.core().pending_enemy_damage.clear();
+                let mut core = self.game.core();
+                core.pending_damage.clear();
+                core.pending_enemy_damage.clear();
                 return Err(error);
             }
         };
-        self.flush_pending_enemy_damage()?;
+        self.flush_pending_dispatches()?;
         Ok(result)
     }
 
@@ -281,16 +285,60 @@ impl GameHost {
         Ok(result)
     }
 
-    fn flush_pending_enemy_damage(&mut self) -> Result<(), GameError> {
+    fn dispatch_player_damage(&mut self, request: DamageRequest) -> Result<(), GameError> {
+        let previous = self.game.core().active_damage.replace(request);
+        let result = self.call_raw(
+            "on_damage",
+            (
+                self.game.clone(),
+                request.victim as i64,
+                request.attacker.map_or(-1, |attacker| attacker as i64),
+                f64::from(request.amount),
+            ),
+        );
+        self.game.core().active_damage = previous;
+        self.sync_bomb_world_model();
+        result.map(drop)
+    }
+
+    fn flush_pending_dispatches(&mut self) -> Result<(), GameError> {
         let mut dispatched = 0;
-        let mut pending = std::mem::take(&mut self.game.core().pending_enemy_damage);
-        while !pending.is_empty() {
-            for (enemy_id, attacker, amount, remaining_health) in pending {
+        loop {
+            let (players, enemies) = {
+                let mut core = self.game.core();
+                (
+                    std::mem::take(&mut core.pending_damage),
+                    std::mem::take(&mut core.pending_enemy_damage),
+                )
+            };
+            if players.is_empty() && enemies.is_empty() {
+                return Ok(());
+            }
+            for request in players {
                 dispatched += 1;
-                if dispatched > MAX_ENEMY_DAMAGE_DISPATCHES {
-                    self.game.core().pending_enemy_damage.clear();
+                if dispatched > MAX_DAMAGE_DISPATCHES {
+                    let mut core = self.game.core();
+                    core.pending_damage.clear();
+                    core.pending_enemy_damage.clear();
                     return Err(script_error(
-                        "enemy damage callbacks exceeded the per-call dispatch limit",
+                        "damage callbacks exceeded the per-call dispatch limit",
+                    ));
+                }
+                if let Err(error) = self.dispatch_player_damage(request) {
+                    let mut core = self.game.core();
+                    core.pending_damage.clear();
+                    core.pending_enemy_damage.clear();
+                    return Err(error);
+                }
+            }
+            for (enemy_id, attacker, amount, remaining_health) in enemies {
+                dispatched += 1;
+                if dispatched > MAX_DAMAGE_DISPATCHES {
+                    let mut core = self.game.core();
+                    core.pending_damage.clear();
+                    core.pending_enemy_damage.clear();
+                    return Err(script_error(
+                        "damage callbacks exceeded the per-call dispatch limit",
                     ));
                 }
                 if let Err(error) = self.call_raw(
@@ -303,16 +351,15 @@ impl GameHost {
                         f64::from(remaining_health),
                     ),
                 ) {
-                    self.game.core().pending_enemy_damage.clear();
+                    let mut core = self.game.core();
+                    core.pending_damage.clear();
+                    core.pending_enemy_damage.clear();
                     return Err(error);
                 }
                 self.sync_bomb_world_model();
             }
-            pending = std::mem::take(&mut self.game.core().pending_enemy_damage);
         }
-        Ok(())
     }
-
     fn sync_bomb_world_model(&mut self) {
         let has_bomb = match self.state.read_lock::<Map>() {
             Some(state) => state.contains_key("bomb"),
@@ -430,18 +477,8 @@ impl GameHost {
             let mut damage_dispatches = Vec::new();
             for event in core.sim.drain_events() {
                 match &event {
-                    SimEvent::Weapon(WeaponEvent::Damage {
-                        victim,
-                        attacker,
-                        amount,
-                        ..
-                    }) => {
-                        damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                            victim: *victim,
-                            attacker: Some(*attacker),
-                            amount: *amount,
-                            cause: DamageCause::Weapon,
-                        }));
+                    SimEvent::Damage(request) => {
+                        damage_dispatches.push(DamageDispatch::Player(*request));
                     }
                     SimEvent::Weapon(WeaponEvent::EnemyDamage {
                         victim,
@@ -472,86 +509,6 @@ impl GameHost {
                             fields,
                         });
                     }
-                    SimEvent::Trigger(TriggerEvent::Hurt { damage, kill, .. }) => {
-                        if !core
-                            .sim
-                            .map_mut()
-                            .get_player(0)
-                            .is_some_and(|player| player.team.is_spectator())
-                        {
-                            let amount = if *kill {
-                                core.sim
-                                    .map_mut()
-                                    .get_player(0)
-                                    .map_or(1.0, |player| player.health + player.armor + 1.0)
-                            } else {
-                                *damage as f32
-                            };
-                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                                victim: 0,
-                                attacker: None,
-                                amount,
-                                cause: DamageCause::Trigger,
-                            }));
-                        }
-                    }
-                    SimEvent::Trigger(TriggerEvent::Crush { damage, .. }) => {
-                        if !core
-                            .sim
-                            .map_mut()
-                            .get_player(0)
-                            .is_some_and(|player| player.team.is_spectator())
-                        {
-                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                                victim: 0,
-                                attacker: None,
-                                amount: *damage as f32,
-                                cause: DamageCause::Crush,
-                            }));
-                        }
-                    }
-                    SimEvent::Trigger(TriggerEvent::Kill { .. }) => {
-                        if !core
-                            .sim
-                            .map_mut()
-                            .get_player(0)
-                            .is_some_and(|player| player.team.is_spectator())
-                        {
-                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                                victim: 0,
-                                attacker: None,
-                                amount: core
-                                    .sim
-                                    .map_mut()
-                                    .get_player(0)
-                                    .map_or(1.0, |player| player.health + player.armor + 1.0),
-                                cause: DamageCause::World,
-                            }));
-                        }
-                    }
-                    SimEvent::Trigger(TriggerEvent::Telefrag { victim, .. }) => {
-                        let victim = match victim {
-                            Victim::Player => 0,
-                            Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
-                        };
-                        if !core
-                            .sim
-                            .map_mut()
-                            .get_player(victim)
-                            .is_some_and(|player| player.team.is_spectator())
-                        {
-                            damage_dispatches.push(DamageDispatch::Player(DamageRequest {
-                                victim,
-                                attacker: None,
-                                amount: core
-                                    .sim
-                                    .map_mut()
-                                    .get_player(victim)
-                                    .map_or(1.0, |player| player.health + player.armor + 1.0),
-                                cause: DamageCause::Telefrag,
-                            }));
-                        }
-                    }
                     _ => {}
                 }
                 core.sim_events.push(event);
@@ -561,7 +518,8 @@ impl GameHost {
         for dispatch in damage_dispatches {
             match dispatch {
                 DamageDispatch::Player(request) => {
-                    self.damage(request.victim, request.attacker, request.amount)?;
+                    self.dispatch_player_damage(request)?;
+                    self.flush_pending_dispatches()?;
                 }
                 DamageDispatch::Enemy {
                     enemy_id,
@@ -641,20 +599,13 @@ impl GameHost {
         attacker: Option<usize>,
         amount: f32,
     ) -> Result<(), GameError> {
-        let attacker = attacker.map_or(-1, |a| a as i64);
-        let result = self
-            .call(
-                "on_damage",
-                (
-                    self.game.clone(),
-                    victim as i64,
-                    attacker,
-                    f64::from(amount),
-                ),
-            )
-            .map(drop);
-        self.sync_bomb_world_model();
-        result
+        self.dispatch_player_damage(DamageRequest {
+            victim,
+            attacker,
+            amount,
+            cause: DamageCause::World,
+        })?;
+        self.flush_pending_dispatches()
     }
 
     fn enemy_damage_hook(
@@ -836,7 +787,13 @@ impl GameHost {
                     amount,
                     ..
                 } => {
-                    self.damage(*victim, Some(*attacker), *amount)?;
+                    self.dispatch_player_damage(DamageRequest {
+                        victim: *victim,
+                        attacker: Some(*attacker),
+                        amount: *amount,
+                        cause: DamageCause::Weapon,
+                    })?;
+                    self.flush_pending_dispatches()?;
                 }
                 WeaponEvent::EnemyDamage {
                     victim,

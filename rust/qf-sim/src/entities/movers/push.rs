@@ -16,22 +16,22 @@ pub(super) fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], t
             Some(linear) => linear_position(linear, time_ms) - m.origin,
             None => m.velocity * FRAME_S,
         };
-        let ok = if m.pushes {
+        let result = if m.pushes {
             push(world, ctx, part, delta, amove)
         } else {
             let m = mv(world, part);
             m.origin += delta;
             m.angles += amove;
             refresh_mover_poses(world);
-            true
+            Ok(())
         };
-        if !ok {
-            blocked = Some(part);
+        if let Err(victim) = result {
+            blocked = Some((part, victim));
             break;
         }
         moved.push((part, delta, amove));
     }
-    let Some(obstacle_of) = blocked else {
+    let Some((obstacle_of, victim)) = blocked else {
         return;
     };
     for (part, delta, amove) in moved {
@@ -45,11 +45,11 @@ pub(super) fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], t
             *due += FRAME_MS;
         }
     }
-    blocked_by_player(world, obstacle_of);
+    blocked_by_player(world, obstacle_of, victim);
 }
 
 /// `moveinfo.blocked` with the player as the obstacle.
-fn blocked_by_player(world: &mut World, i: usize) {
+fn blocked_by_player(world: &mut World, i: usize, victim: Option<u8>) {
     let m = mv(world, i);
     let (lump, dmg, kind, state, flags, wait) =
         (m.lump, m.dmg, m.kind, m.state, m.spawnflags, m.wait_s);
@@ -61,6 +61,7 @@ fn blocked_by_player(world: &mut World, i: usize) {
         .events
         .push(TriggerEvent::Crush {
             entity: lump,
+            victim,
             damage: dmg,
         });
     match kind {
@@ -97,7 +98,13 @@ fn blocked_at(world: &World, ctx: &Ctx, origin: Vec3, mins: Vec3, maxs: Vec3) ->
 }
 
 /// `SV_Push` for one pusher; false when a player blocks it.
-fn push(world: &mut World, ctx: &mut Ctx, i: usize, delta: Vec3, amove: Vec3) -> bool {
+fn push(
+    world: &mut World,
+    ctx: &mut Ctx,
+    i: usize,
+    delta: Vec3,
+    amove: Vec3,
+) -> Result<(), Option<u8>> {
     let m = mv(world, i);
     let (old_origin, old_angles) = (m.origin, m.angles);
     m.origin += delta;
@@ -156,7 +163,7 @@ fn push(world: &mut World, ctx: &mut Ctx, i: usize, delta: Vec3, amove: Vec3) ->
         m.origin = old_origin;
         m.angles = old_angles;
         refresh_mover_poses(world);
-        return false;
+        return Err(ctx.players[index].slot);
     }
-    true
+    Ok(())
 }

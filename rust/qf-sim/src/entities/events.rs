@@ -20,8 +20,8 @@ pub struct Occupant {
 /// Who a telefrag kills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Victim {
-    /// The local player.
-    Player,
+    /// The local player, with its engine slot when one is known.
+    Player(Option<u8>),
     /// An [`Occupant`] by its id.
     Occupant(u32),
 }
@@ -42,6 +42,7 @@ pub enum TriggerEvent {
     /// Damage to apply to the player; `kill` means lethal regardless of health.
     Hurt {
         entity: usize,
+        victim: Option<u8>,
         damage: i32,
         kill: bool,
         no_protection: bool,
@@ -59,6 +60,7 @@ pub enum TriggerEvent {
     /// `target_kill`: the local player dies, regardless of health.
     Kill {
         entity: usize,
+        victim: Option<u8>,
     },
     /// `KillBox` found `victim` inside the box of `entity`.
     Telefrag {
@@ -68,6 +70,7 @@ pub enum TriggerEvent {
     /// A mover pushed against the player and deals crush damage (`MOD_CRUSH`).
     Crush {
         entity: usize,
+        victim: Option<u8>,
         damage: i32,
     },
 }
