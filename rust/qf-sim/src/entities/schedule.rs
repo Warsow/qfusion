@@ -160,7 +160,13 @@ pub(super) fn install(world: &mut World) {
             .chain()
             .run_if(|run: Res<Run>| run.players)
             .in_set(Phase::Movement),
-        super::weapons::step
+        (
+            super::weapons::step_weapon_state_and_fire,
+            super::weapons::step_projectiles,
+            super::weapons::apply_knockback,
+            ApplyDeferred,
+        )
+            .chain()
             .run_if(|run: Res<Run>| run.players)
             .in_set(Phase::Weapons),
         (
