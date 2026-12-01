@@ -88,11 +88,7 @@ fn blocked_by_player(world: &mut World, i: usize, victim: Option<u8>) {
 }
 
 fn blocked_at(world: &World, ctx: &Ctx, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
-    let all = MoverWorld::new(
-        ctx.world,
-        ctx.models,
-        world.resource::<MoverPoseCache>().0.clone(),
-    );
+    let all = MoverWorld::new(ctx.world, ctx.models, &world.resource::<MoverPoseCache>().0);
     let trace = all.trace(origin, mins, maxs, origin, MASK_PLAYERSOLID);
     trace.start_solid || trace.all_solid
 }
@@ -116,10 +112,13 @@ fn push(
     );
     refresh_mover_poses(world);
 
-    let mut pushed_players = Vec::new();
+    let mut pushed_players: [Option<(usize, Vec3)>; 64] = [None; 64];
+    let mut pushed_count = 0;
     for index in 0..ctx.players.len() {
         let (pm_type, origin, mins, maxs, ground) = {
-            let player = &ctx.players[index];
+            let Some(player) = &ctx.players[index] else {
+                continue;
+            };
             (
                 player.state.pm_type,
                 player.state.origin,
@@ -148,22 +147,23 @@ fn push(
             pushed += rotated - relative;
         }
         if !blocked_at(world, ctx, pushed, mins, maxs) {
-            ctx.players[index].state.origin = pushed;
-            pushed_players.push((index, origin));
+            ctx.players[index].as_mut().unwrap().state.origin = pushed;
+            pushed_players[pushed_count] = Some((index, origin));
+            pushed_count += 1;
             continue;
         }
         // Staying put is fine when the old position is still free.
         if !blocked_at(world, ctx, origin, mins, maxs) {
             continue;
         }
-        for (index, origin) in pushed_players {
-            ctx.players[index].state.origin = origin;
+        for (index, origin) in pushed_players.into_iter().take(pushed_count).flatten() {
+            ctx.players[index].as_mut().unwrap().state.origin = origin;
         }
         let m = mv(world, i);
         m.origin = old_origin;
         m.angles = old_angles;
         refresh_mover_poses(world);
-        return Err(ctx.players[index].slot);
+        return Err(ctx.players[index].as_ref().unwrap().slot);
     }
     Ok(())
 }

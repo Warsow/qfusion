@@ -145,6 +145,9 @@ pub(super) fn step_scheduled_timers(
     timers: Query<(Entity, &TimerId, &ScheduledTimerComp)>,
 ) {
     profiling::scope!("qf-sim::schedule::timers");
+    if timers.is_empty() {
+        return;
+    }
     scratch.clear();
     scratch.extend(
         timers

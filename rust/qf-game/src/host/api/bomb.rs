@@ -1,10 +1,38 @@
 use qf_math::Bounds;
 use qf_sim::entities::{BombObjectiveState, BombPhase, BombSiteSpec, SiteExplosionSpec};
-use rhai::{Array, Dynamic, Engine, Map};
+use rhai::{Array, Dynamic, Engine, ImmutableString, Map};
 
 use super::{ScriptResult, from_vec3, to_vec3};
 use crate::host::handles::{Game, SiteHandle};
 
+thread_local! {
+    static BOMB_PHASE_NAMES: [ImmutableString; 9] = [
+        "idle".into(),
+        "carried".into(),
+        "dropping".into(),
+        "dropped".into(),
+        "planting".into(),
+        "planted".into(),
+        "armed".into(),
+        "defused".into(),
+        "exploded".into(),
+    ];
+}
+
+fn bomb_phase_name(phase: BombPhase) -> ImmutableString {
+    let index = match phase {
+        BombPhase::Idle => 0,
+        BombPhase::Carried => 1,
+        BombPhase::Dropping => 2,
+        BombPhase::Dropped => 3,
+        BombPhase::Planting => 4,
+        BombPhase::Planted => 5,
+        BombPhase::Armed => 6,
+        BombPhase::Defused => 7,
+        BombPhase::Exploded => 8,
+    };
+    BOMB_PHASE_NAMES.with(|names| names[index].clone())
+}
 fn optional_id(value: i64, field: &str) -> ScriptResult<Option<u8>> {
     if value == -1 {
         Ok(None)
@@ -185,9 +213,12 @@ pub(super) fn register_bomb_api(engine: &mut Engine) {
     engine.register_fn("bomb", |g: &mut Game| -> ScriptResult<Map> {
         with_bomb(g, bomb_map)
     });
-    engine.register_fn("bomb_state", |g: &mut Game| -> ScriptResult<String> {
-        with_bomb(g, |state| state.phase.as_str().to_owned())
-    });
+    engine.register_fn(
+        "bomb_state",
+        |g: &mut Game| -> ScriptResult<ImmutableString> {
+            with_bomb(g, |state| bomb_phase_name(state.phase))
+        },
+    );
     engine.register_fn(
         "set_bomb_state",
         |g: &mut Game, name: &str| -> ScriptResult<()> {

@@ -108,6 +108,16 @@ pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {
     shots
 }
 
+#[allow(clippy::extend_with_drain)]
+pub(super) fn take_events_into(world: &mut World, out: &mut Vec<WeaponEvent>) {
+    out.extend(
+        world
+            .resource_mut::<super::components::Outbox>()
+            .weapons
+            .drain(..),
+    );
+}
+
 pub(super) fn take_events(world: &mut World) -> Vec<WeaponEvent> {
     std::mem::take(&mut world.resource_mut::<super::components::Outbox>().weapons)
 }

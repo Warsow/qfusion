@@ -333,12 +333,11 @@ impl GameHost {
         profiling::scope!("qf-game::GameHost::tick");
         let damage_dispatches = {
             let core = &mut self.core;
-            let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
-            for enemy in core.sim.map_mut().enemies() {
-                if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
-                    enemy_health.insert(enemy.id, health);
-                }
-            }
+            let mut enemy_health = if core.sim.map().has_enemies() {
+                core.sim.map().enemy_healths()
+            } else {
+                BTreeMap::new()
+            };
             let world = core.world.clone();
             let models = core.models.clone();
             core.sim.tick(&*world, &*models).map_err(script_error)?;

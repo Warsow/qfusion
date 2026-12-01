@@ -584,7 +584,7 @@ pub(in crate::entities) fn step(
     models: &dyn BrushModels,
     static_world: &dyn PmoveWorld,
     time_ms: i64,
-    players: &mut [PushedPlayer<'_>],
+    players: &mut [Option<PushedPlayer<'_>>],
 ) {
     world.resource_mut::<Level>().set_time(time_ms);
     let mut ctx = Ctx {

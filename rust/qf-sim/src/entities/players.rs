@@ -68,6 +68,9 @@ pub(super) struct HudState(
 #[derive(Resource, Debug, Default)]
 pub(super) struct SlotIndex(pub Vec<Option<Entity>>);
 
+pub(super) const SLOT_CAPACITY: usize = 64;
+pub(super) type SlotOrder = [Option<Entity>; SLOT_CAPACITY];
+
 pub(super) fn init_resources(world: &mut World) {
     world.insert_resource(MovementLock(true));
     world.insert_resource(HudState::default());
@@ -99,6 +102,10 @@ fn default_walker() -> Walker {
 }
 
 pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
+    assert!(
+        usize::from(slot) < SLOT_CAPACITY,
+        "player slot exceeds supported capacity"
+    );
     let origin = player.state.origin;
     let mins = player.state.mins;
     let maxs = player.state.maxs;
@@ -196,7 +203,7 @@ pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
         .iter(world)
         .map(|(_, slot)| slot.0)
         .collect();
-    let slot = (0..=u8::MAX)
+    let slot = (0..SLOT_CAPACITY as u8)
         .find(|slot| !occupied.contains(slot))
         .expect("maximum player slot count exceeded");
     spawn(world, slot, default_walker().0);
@@ -361,17 +368,33 @@ pub(super) fn in_slot_order(world: &mut World) -> Vec<(u8, Entity)> {
     players
 }
 
+/// Stable indexed players in ascending slot order, without allocation.
+pub(super) fn slot_order(world: &World) -> SlotOrder {
+    let mut slots = [None; SLOT_CAPACITY];
+    let Some(index) = world.get_resource::<SlotIndex>() else {
+        return slots;
+    };
+    for (slot, entity) in index.0.iter().copied().take(SLOT_CAPACITY).enumerate() {
+        let Some(entity) = entity else {
+            continue;
+        };
+        if world
+            .get::<Slot>(entity)
+            .is_some_and(|value| usize::from(value.0) == slot)
+        {
+            slots[slot] = Some(entity);
+        }
+    }
+    slots
+}
+
 /// Players in ascending slot order, without needing `&mut World`.
 pub(super) fn in_slot_order_ro(world: &World) -> Vec<(u8, Entity)> {
-    let Some(mut query) = world.try_query::<(Entity, &Slot)>() else {
-        return Vec::new();
-    };
-    let mut players: Vec<(u8, Entity)> = query
-        .iter(world)
-        .map(|(entity, slot)| (slot.0, entity))
-        .collect();
-    players.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
-    players
+    slot_order(world)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
+        .collect()
 }
 
 /// Touch hook run inside `pmove`: thinks and the touch pass for the moving player.
@@ -417,7 +440,7 @@ struct PlayerBody {
 
 struct PlayerWorld<'a> {
     world: &'a dyn PmoveWorld,
-    bodies: Vec<PlayerBody>,
+    bodies: &'a [Option<PlayerBody>; SLOT_CAPACITY],
 }
 
 impl PmoveWorld for PlayerWorld<'_> {
@@ -426,7 +449,7 @@ impl PmoveWorld for PlayerWorld<'_> {
         if mask & CONTENTS_BODY == 0 || (best.fraction == 0.0 && best.entity == 0) {
             return best;
         }
-        for &body in &self.bodies {
+        for body in self.bodies.iter().flatten().copied() {
             let trace = trace_player_body(body, start, mins, maxs, end);
             if trace.all_solid || trace.fraction < best.fraction {
                 best = trace;
@@ -442,6 +465,7 @@ impl PmoveWorld for PlayerWorld<'_> {
         if self
             .bodies
             .iter()
+            .flatten()
             .any(|&body| trace_player_body(body, point, Vec3::ZERO, Vec3::ZERO, point).start_solid)
         {
             contents |= CONTENTS_BODY;
@@ -454,28 +478,31 @@ impl PmoveWorld for PlayerWorld<'_> {
     }
 }
 
-fn player_bodies(world: &mut World, exclude: Entity) -> Vec<PlayerBody> {
-    let mut bodies: Vec<(u8, Entity, PlayerBody)> = world
-        .query::<(Entity, &Slot, &Walker, &Alive, Option<&Noclip>)>()
-        .iter(world)
-        .filter(|(entity, _, _, alive, noclip)| {
-            *entity != exclude && alive.0 && noclip.is_none_or(|value| !value.0)
-        })
-        .map(|(entity, slot, walker, _, _)| {
-            (
-                slot.0,
-                entity,
-                PlayerBody {
-                    entity: PLAYER_ENTITY_BASE + i32::from(slot.0),
-                    origin: walker.0.state.origin,
-                    mins: walker.0.state.mins,
-                    maxs: walker.0.state.maxs,
-                },
-            )
-        })
-        .collect();
-    bodies.sort_unstable_by_key(|&(slot, entity, _)| (slot, entity));
-    bodies.into_iter().map(|(_, _, body)| body).collect()
+fn player_bodies(
+    world: &World,
+    slots: &SlotOrder,
+    exclude: Entity,
+) -> [Option<PlayerBody>; SLOT_CAPACITY] {
+    let mut bodies = [None; SLOT_CAPACITY];
+    for (slot, entity) in slots.iter().copied().enumerate() {
+        let Some(entity) = entity.filter(|entity| *entity != exclude) else {
+            continue;
+        };
+        let (Some(walker), Some(alive)) = (world.get::<Walker>(entity), world.get::<Alive>(entity))
+        else {
+            continue;
+        };
+        if !alive.0 || world.get::<Noclip>(entity).is_some_and(|value| value.0) {
+            continue;
+        }
+        bodies[slot] = Some(PlayerBody {
+            entity: PLAYER_ENTITY_BASE + slot as i32,
+            origin: walker.0.state.origin,
+            mins: walker.0.state.mins,
+            maxs: walker.0.state.maxs,
+        });
+    }
+    bodies
 }
 #[derive(Clone, Copy)]
 struct CollisionPlane {
@@ -627,22 +654,27 @@ fn support_point(origin: Vec3, mins: Vec3, maxs: Vec3, normal: Vec3) -> Vec3 {
 /// Advances noclip players in ascending slot order without an exclusive world borrow.
 pub(super) fn step_noclip_players(
     locked: Res<MovementLock>,
+    slot_index: Res<SlotIndex>,
     mut fault: ResMut<Fault>,
     mut scratch: Local<Vec<(u8, Entity)>>,
-    mut players: Query<(Entity, &Slot, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
+    mut players: Query<(Entity, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
 ) {
     profiling::scope!("qf-sim::schedule::noclip");
     let _ = locked.0;
     scratch.clear();
-    for (entity, slot, _, noclip, _, _) in &players {
-        if noclip.0 {
-            scratch.push((slot.0, entity));
+    for (slot, entity) in slot_index.0.iter().copied().enumerate() {
+        let Some(entity) = entity else {
+            continue;
+        };
+        if players
+            .get(entity)
+            .is_ok_and(|(_, _, noclip, _, _)| noclip.0)
+        {
+            scratch.push((slot as u8, entity));
         }
     }
-    scratch.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
-
     for &(slot, entity) in scratch.iter() {
-        let Ok((_, _, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
+        let Ok((_, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
             continue;
         };
         let _ = slot;
@@ -673,10 +705,18 @@ pub(super) fn step_noclip_players(
 pub(super) fn step_walking_players(world: &mut World) {
     profiling::scope!("qf-sim::schedule::movement");
     let time_ms = world.resource::<super::components::Level>().time_ms;
-    let players = in_slot_order(world);
+    let slots = slot_order(world);
+    let mover_cache = world
+        .remove_resource::<movers::MoverPoseCache>()
+        .expect("mover pose cache");
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         let (models, collision) = (borrowed.models(), borrowed.world());
-        for (slot, entity) in players {
+        for (slot, entity) in slots
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
+        {
             let Some(mut walker) = world.get::<Walker>(entity).map(|w| w.0.clone()) else {
                 continue;
             };
@@ -686,15 +726,11 @@ pub(super) fn step_walking_players(world: &mut World) {
             let command = world
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
-            let bodies = player_bodies(world, entity);
-            let movers = MoverWorld::new(
-                collision,
-                models,
-                world.resource::<movers::MoverPoseCache>().0.clone(),
-            );
+            let bodies = player_bodies(world, &slots, entity);
+            let movers = MoverWorld::new(collision, models, &mover_cache.0);
             let solid = PlayerWorld {
                 world: &movers,
-                bodies,
+                bodies: &bodies,
             };
             let result = {
                 let mut hook = TouchHook {
@@ -734,6 +770,7 @@ pub(super) fn step_walking_players(world: &mut World) {
             }
         }
     });
+    world.insert_resource(mover_cache);
 }
 
 /// Synchronizes ECS hitboxes and damageability from the authoritative walk state.
@@ -814,9 +851,11 @@ mod tests {
     #[test]
     fn player_world_blocks_other_bodies_only_for_body_masks() {
         let empty = EmptyWorld;
+        let mut bodies = [None; SLOT_CAPACITY];
+        bodies[0] = Some(body());
         let world = PlayerWorld {
             world: &empty,
-            bodies: vec![body()],
+            bodies: &bodies,
         };
         let start = Vec3::new(50.0, 0.0, 8.0);
         let end = Vec3::new(-50.0, 0.0, 8.0);

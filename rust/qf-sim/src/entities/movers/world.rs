@@ -12,14 +12,14 @@ use super::{BrushModels, LumpIndex, Mover, MoverPose, MoverPoseCache, pose_of};
 pub struct MoverWorld<'a> {
     world: &'a dyn PmoveWorld,
     models: &'a dyn BrushModels,
-    poses: Vec<MoverPose>,
+    poses: &'a [MoverPose],
 }
 
 impl<'a> MoverWorld<'a> {
     pub fn new(
         world: &'a dyn PmoveWorld,
         models: &'a dyn BrushModels,
-        poses: Vec<MoverPose>,
+        poses: &'a [MoverPose],
     ) -> Self {
         Self {
             world,
@@ -35,7 +35,7 @@ impl PmoveWorld for MoverWorld<'_> {
         if best.fraction == 0.0 {
             return best;
         }
-        for pose in &self.poses {
+        for pose in self.poses {
             let Some(trace) =
                 self.models
                     .trace_model(pose.model, &pose_of(pose), (start, end, mins, maxs), mask)
@@ -62,7 +62,7 @@ impl PmoveWorld for MoverWorld<'_> {
 
     fn point_contents(&self, point: Vec3) -> u32 {
         let mut contents = self.world.point_contents(point);
-        for pose in &self.poses {
+        for pose in self.poses {
             if let Some(trace) = self.models.trace_model(
                 pose.model,
                 &pose_of(pose),
@@ -111,7 +111,9 @@ pub(in crate::entities) fn refresh_mover_poses(world: &mut World) {
         }
     }
     ordered.sort_unstable_by_key(|&(lump, _)| lump);
-    world.resource_mut::<MoverPoseCache>().0 = active_poses(&ordered).collect();
+    if let Some(mut cache) = world.get_resource_mut::<MoverPoseCache>() {
+        cache.0 = active_poses(&ordered).collect();
+    }
 }
 
 pub(in crate::entities) fn sync_mover_poses(

@@ -35,7 +35,11 @@ impl MapEntities {
     /// Movement events of every player since the last call, in slot order.
     pub fn take_player_events(&mut self) -> Vec<(u8, PredictedEvent)> {
         let mut out = Vec::new();
-        for (slot, entity) in players::in_slot_order(&mut self.world) {
+        for (slot, entity) in players::slot_order(&self.world)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
+        {
             if let Some(mut walker) = self.world.get_mut::<players::Walker>(entity) {
                 out.extend(walker.0.events.drain(..).map(|event| (slot, event)));
             }
@@ -149,6 +153,10 @@ impl MapEntities {
     }
 
     /// Weapon events (shots, impacts, damage) since the last call.
+    pub(crate) fn take_weapon_events_into(&mut self, out: &mut Vec<WeaponEvent>) {
+        weapons::take_events_into(&mut self.world, out);
+    }
+
     pub fn take_weapon_events(&mut self) -> Vec<WeaponEvent> {
         weapons::take_events(&mut self.world)
     }

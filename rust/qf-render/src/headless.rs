@@ -131,7 +131,7 @@ fn screenshot_scene_inner(
             let map_entities =
                 MapEntities::spawn_for_gametype(&bsp.parsed_entities, bsp, &gametype);
             (
-                map_entities.mover_poses(),
+                map_entities.mover_poses().to_vec(),
                 map_entities.entity_asset_requirements(),
                 map_entities.static_asset_references().unwrap_or_default(),
             )

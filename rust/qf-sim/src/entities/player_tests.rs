@@ -108,7 +108,8 @@ fn ecs_movement_is_bit_identical_to_the_direct_path() {
         let time = (tick as i64 + 1) * 8;
         let command = command(tick);
 
-        let solid = MoverWorld::new(&Floor, &Models, direct_map.mover_poses());
+        let poses = direct_map.mover_poses().to_vec();
+        let solid = MoverWorld::new(&Floor, &Models, &poses);
         let mut touch = direct_map.player_touch(&Models, time);
         let outcome = direct
             .step_with_outcome(&solid, command, Some(&mut touch))

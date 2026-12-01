@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use qf_content::assets::{AssetManager, AssetReference};
@@ -239,7 +238,7 @@ impl GameHost {
     }
 
     fn enemy_exists(&self, id: u32) -> bool {
-        self.enemies().iter().any(|enemy| enemy.id == id)
+        self.core.sim.map().enemy_health(id).is_some()
     }
 
     /// Applies script-originated damage once in the simulation, then invokes
@@ -266,15 +265,7 @@ impl GameHost {
     /// player `on_damage` or enemy `on_enemy_damage` rule; other event kinds are
     /// for rendering and audio.
     pub fn apply_weapon_events(&mut self, events: &[WeaponEvent]) -> Result<(), GameError> {
-        let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
-        {
-            let core = &mut self.core;
-            for enemy in core.sim.map_mut().enemies() {
-                if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
-                    enemy_health.insert(enemy.id, health);
-                }
-            }
-        }
+        let mut enemy_health = self.core.sim.map().enemy_healths();
         for event in events {
             match event {
                 WeaponEvent::Damage {
@@ -397,7 +388,7 @@ impl GameHost {
     }
 
     pub fn movers(&self) -> Vec<MoverPose> {
-        self.core.sim.map().mover_poses()
+        self.core.sim.map().mover_poses().to_vec()
     }
 
     pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {

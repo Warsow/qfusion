@@ -169,6 +169,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     }
 
     super::movers::spawn_all(&mut world, lump, models);
+    schedule::initialize(&mut world);
 
     Spawned {
         world,

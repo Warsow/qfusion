@@ -100,7 +100,8 @@ impl Rig {
 
     fn tick(&mut self) {
         self.time += 8;
-        let world = MoverWorld::new(&self.solids, &self.models, self.map.mover_poses());
+        let poses = self.map.mover_poses().to_vec();
+        let world = MoverWorld::new(&self.solids, &self.models, &poses);
         let command = PmoveCommand {
             msec: 8,
             ..PmoveCommand::default()
@@ -131,7 +132,8 @@ impl Rig {
     fn mover(&self, lump: usize) -> MoverPose {
         self.map
             .mover_poses()
-            .into_iter()
+            .iter()
+            .copied()
             .find(|pose| pose.entity == lump)
             .unwrap()
     }

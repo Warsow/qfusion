@@ -217,7 +217,7 @@ fn abs_bounds(origin: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> Bounds {
 struct Ctx<'a, 'b, 'p> {
     models: &'a dyn BrushModels,
     world: &'a dyn PmoveWorld,
-    players: &'b mut [PushedPlayer<'p>],
+    players: &'b mut [Option<PushedPlayer<'p>>],
 }
 
 pub(super) mod hash;

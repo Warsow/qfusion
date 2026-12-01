@@ -10,9 +10,9 @@ use crate::combat::inventory::Inventory;
 use crate::movement::player::TICK_DURATION;
 use crate::rng::Rng;
 
-use super::super::components::{Level, Outbox, SimRng, Slot};
+use super::super::components::{Level, Outbox, SimRng};
 use super::super::movers::{MoverPoseCache, MoverWorld};
-use super::super::players::Walker;
+use super::super::players::{SlotIndex, Walker};
 use super::super::schedule::Borrowed;
 use super::super::weapons::{PendingShots, ShotIds, TargetQuery, WeaponCmd};
 use super::projectiles::detonate_on_targets;
@@ -52,11 +52,12 @@ pub(super) fn target_of(
         .find_map(|&(kind, id, entity)| ((kind, id) == key).then_some(entity))
 }
 
-pub(super) fn target_bounds(
+pub(super) fn fill_target_bounds(
+    bounds: &mut Vec<TargetBounds>,
     target_order: &[(u8, u32, Entity)],
     targets: &mut TargetQuery<'_, '_>,
-) -> Vec<TargetBounds> {
-    let mut bounds = Vec::with_capacity(target_order.len());
+) {
+    bounds.clear();
     for &(kind, id, entity) in target_order {
         let Ok((_, hitbox, _, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
             continue;
@@ -73,7 +74,6 @@ pub(super) fn target_bounds(
             bounds: qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs),
         });
     }
-    bounds
 }
 
 pub(super) fn target_active(
@@ -101,7 +101,7 @@ pub(super) fn collision_world<'a>(
     borrowed: &'a Borrowed,
     movers: &'a MoverPoseCache,
 ) -> MoverWorld<'a> {
-    MoverWorld::new(borrowed.world(), borrowed.models(), movers.0.clone())
+    MoverWorld::new(borrowed.world(), borrowed.models(), &movers.0)
 }
 #[allow(clippy::too_many_arguments)]
 fn fire_weapon(
@@ -111,6 +111,7 @@ fn fire_weapon(
     forward: Vec3,
     targets: &mut TargetQuery<'_, '_>,
     target_order: &[(u8, u32, Entity)],
+    active: &mut Vec<TargetBounds>,
     world: &dyn crate::movement::pmove::PmoveWorld,
     rng: &mut Rng,
     shot_ids: &mut ShotIds,
@@ -126,14 +127,8 @@ fn fire_weapon(
     });
     if def.is_projectile() {
         let spawn_end = start + forward * PROJECTILE_PRESTEP;
-        let active = target_bounds(target_order, targets);
-        let spawn_hit = sweep_targets(
-            &active,
-            world,
-            CombatTarget::Player(owner),
-            start,
-            spawn_end,
-        );
+        fill_target_bounds(active, target_order, targets);
+        let spawn_hit = sweep_targets(active, world, CombatTarget::Player(owner), start, spawn_end);
         let mut origin = spawn_hit.point;
         let mut velocity = forward * def.speed;
         if spawn_hit.fraction < 1.0 {
@@ -182,7 +177,7 @@ fn fire_weapon(
         let (r, u) = spread_offsets(weapon, pellet, riot_phase, rng);
         let end = start + forward * def.ray_range + right * r + up * u;
         let direction = (end - start).normalized_or(Vec3::Z);
-        let active = target_bounds(target_order, targets);
+        fill_target_bounds(active, target_order, targets);
         let (terminal, hits) = if is_continuous_beam(weapon) {
             let target_pad = if weapon == crate::combat::WeaponId::Lasergun {
                 LASERGUN_TRACE_EXTENT
@@ -190,7 +185,7 @@ fn fire_weapon(
                 0.0
             };
             sweep_penetrating_targets(
-                &active,
+                active,
                 world,
                 CombatTarget::Player(owner),
                 start,
@@ -198,7 +193,7 @@ fn fire_weapon(
                 target_pad,
             )
         } else {
-            let hit = sweep_targets(&active, world, CombatTarget::Player(owner), start, end);
+            let hit = sweep_targets(active, world, CombatTarget::Player(owner), start, end);
             let hits = hit.victim.map(|_| vec![hit]).unwrap_or_default();
             (hit, hits)
         };
@@ -239,27 +234,30 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     sim_rng: Res<SimRng>,
     borrowed: Res<Borrowed>,
     movers: Res<MoverPoseCache>,
+    slot_index: Res<SlotIndex>,
     mut shot_ids: ResMut<ShotIds>,
     mut pending_shots: ResMut<PendingShots>,
     mut outbox: ResMut<Outbox>,
     mut shooter_order: Local<Vec<(u8, Entity)>>,
     mut target_order: Local<Vec<(u8, u32, Entity)>>,
-    mut shooters: Query<(Entity, &Slot, &Walker, &mut Inventory, &mut WeaponCmd)>,
+    mut active: Local<Vec<TargetBounds>>,
+    mut shooters: Query<(Entity, &Walker, &mut Inventory, &mut WeaponCmd)>,
     mut targets: TargetQuery,
 ) {
     profiling::scope!("qf-sim::schedule::weapons");
     shooter_order.clear();
     shooter_order.extend(
-        shooters
+        slot_index
+            .0
             .iter()
-            .map(|(entity, slot, _, _, _)| (slot.0, entity)),
+            .copied()
+            .enumerate()
+            .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity))),
     );
-    shooter_order.sort_unstable_by_key(|&(slot, _)| slot);
-    collect_target_order(&mut target_order, &mut targets);
-    let spatial = collision_world(&borrowed, &movers);
+    let mut target_order_ready = false;
     let dt_ms = TICK_DURATION.as_millis() as u32;
     for &(slot, entity) in shooter_order.iter() {
-        let Ok((_, _, walker, mut inventory, mut command)) = shooters.get_mut(entity) else {
+        let Ok((_, walker, mut inventory, mut command)) = shooters.get_mut(entity) else {
             continue;
         };
         if !shooter_alive(&targets, entity) {
@@ -270,6 +268,11 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
         let Some(weapon) = advance_shooter_weapon(&mut inventory, &mut command.0, dt_ms) else {
             continue;
         };
+        if !target_order_ready {
+            collect_target_order(&mut target_order, &mut targets);
+            target_order_ready = true;
+        }
+        let spatial = collision_world(&borrowed, &movers);
         let angles = walker.0.view_angles.to_entity();
         let forward = qf_math::Angles::new(angles.pitch, angles.yaw, 0.0)
             .to_vectors()
@@ -283,6 +286,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             forward,
             &mut targets,
             &target_order,
+            &mut active,
             &spatial,
             &mut rng,
             &mut shot_ids,

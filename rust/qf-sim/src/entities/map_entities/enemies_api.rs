@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use qf_content::assets::EntityModelReference;
 use qf_math::Vec3;
 
@@ -126,6 +128,22 @@ impl MapEntities {
         };
         self.world.entity_mut(entity).insert(EntityVisible(visible));
         true
+    }
+
+    pub fn has_enemies(&self) -> bool {
+        self.world
+            .try_query::<&EnemyId>()
+            .is_some_and(|mut query| query.iter(&self.world).next().is_some())
+    }
+
+    pub fn enemy_healths(&self) -> BTreeMap<u32, f32> {
+        let Some(mut query) = self.world.try_query::<(&EnemyId, &Health)>() else {
+            return BTreeMap::new();
+        };
+        query
+            .iter(&self.world)
+            .map(|(id, health)| (id.0, health.0))
+            .collect()
     }
 
     pub fn enemy_health(&self, id: u32) -> Option<f32> {

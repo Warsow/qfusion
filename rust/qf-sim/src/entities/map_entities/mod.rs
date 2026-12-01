@@ -232,12 +232,45 @@ impl MapEntities {
     }
 
     /// Takes the events produced since the last call.
+    #[allow(clippy::extend_with_drain)]
+    pub(crate) fn drain_events_into(&mut self, out: &mut Vec<TriggerEvent>) {
+        out.extend(
+            self.world
+                .resource_mut::<components::Outbox>()
+                .events
+                .drain(..),
+        );
+    }
+
     pub fn drain_events(&mut self) -> Vec<TriggerEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)
     }
 
+    #[allow(clippy::extend_with_drain)]
+    pub(crate) fn drain_pickup_events_into(
+        &mut self,
+        out: &mut Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
+    ) {
+        out.extend(
+            self.world
+                .resource_mut::<components::Outbox>()
+                .pickups
+                .drain(..),
+        );
+    }
+
     pub fn drain_pickup_events(&mut self) -> Vec<(crate::combat::pickups::PickupEvent, Vec3)> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().pickups)
+    }
+
+    #[allow(clippy::extend_with_drain)]
+    pub(crate) fn drain_sound_events_into(&mut self, out: &mut Vec<crate::sound::SoundEvent>) {
+        out.extend(
+            self.world
+                .resource_mut::<components::Outbox>()
+                .sounds
+                .drain(..),
+        );
     }
 
     pub fn drain_sound_events(&mut self) -> Vec<crate::sound::SoundEvent> {
@@ -298,8 +331,8 @@ impl MapEntities {
     }
 
     /// Current pose of every brush mover, in lump order.
-    pub fn mover_poses(&self) -> Vec<MoverPose> {
-        self.world.resource::<movers::MoverPoseCache>().0.clone()
+    pub fn mover_poses(&self) -> &[MoverPose] {
+        &self.world.resource::<movers::MoverPoseCache>().0
     }
 
     /// Destroys/hides a `func_explosive` brush model by lump index.

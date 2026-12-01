@@ -665,11 +665,12 @@ fn tick_round(g) {
 fn tick_bomb(g) {
     let state = g.bomb_state();
     if state == "carried" {
-        if g.bomb_carrier() < 0 {
+        let carrier = g.bomb_carrier();
+        if carrier < 0 {
             return;
         }
-        g.set_bomb_origin(g.origin(g.bomb_carrier()));
-        this.try_plant(g, g.bomb_carrier());
+        g.set_bomb_origin(g.origin(carrier));
+        this.try_plant(g, carrier);
     } else if state == "dropping" {
         this.step_dropping(g);
         this.check_lost(g);
@@ -890,6 +891,9 @@ fn run_pending(g) {
 // ---------------------------------------------------------------- HUD
 
 fn hud(g, id) {
+    let b_state = g.bomb_state();
+    let b_carrier = g.bomb_carrier();
+    let b_origin = g.bomb_origin();
     let now = g.now();
     let clock = 0;
     if this.match_state == "countdown" {
@@ -898,7 +902,7 @@ fn hud(g, id) {
         if this.round_state == "pre" {
             clock = max(this.state_since + 5000 - now, 0);
         } else if this.round_state == "round" {
-            if g.bomb_state() == "armed" {
+            if b_state == "armed" {
                 clock = max(g.bomb_explode_at() - now, 0);
             } else {
                 clock = max(this.round_started + this.cfg.round - now, 0);
@@ -906,9 +910,9 @@ fn hud(g, id) {
         }
     }
     let progress = 0.0;
-    if g.bomb_state() == "planting" || g.bomb_state() == "planted" {
+    if b_state == "planting" || b_state == "planted" {
         progress = g.bomb_arm().to_float() / this.cfg.arm.to_float();
-    } else if g.bomb_state() == "armed" {
+    } else if b_state == "armed" {
         progress = g.bomb_defuse().to_float() / this.cfg.defuse.to_float();
     }
     let letter = "";
@@ -916,7 +920,7 @@ fn hud(g, id) {
         letter = g.bomb_sites()[g.bomb_site()].letter;
     }
     let plant_letter = "";
-    if g.bomb_carrier() == id && g.bomb_state() == "carried" {
+    if b_carrier == id && b_state == "carried" {
         let s = this.plant_site(g, id);
         if s >= 0 {
             plant_letter = g.bomb_sites()[s].letter;
@@ -938,9 +942,9 @@ fn hud(g, id) {
         alive: g.alive(id),
         health: g.health(id),
         armor: g.armor(id),
-        carrying: g.bomb_carrier() == id,
-        bomb: g.bomb_state(),
-        bomb_origin: g.bomb_origin(),
+        carrying: b_carrier == id,
+        bomb: b_state,
+        bomb_origin: b_origin,
         bomb_site: letter,
         progress: min(max(progress, 0.0), 1.0),
         winner: this.winner,

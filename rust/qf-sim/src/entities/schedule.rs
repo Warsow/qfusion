@@ -137,6 +137,7 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<MoverFrame>();
     world.init_resource::<Borrowed>();
     world.init_resource::<players::Fault>();
+    world.init_resource::<players::SlotIndex>();
     world.insert_resource(players::MovementLock(true));
     super::weapons::install(world);
 
@@ -194,6 +195,12 @@ pub(super) fn install(world: &mut World) {
     world.add_schedule(schedule);
 }
 
+pub(super) fn initialize(world: &mut World) {
+    let _ = world.try_schedule_scope(MapTick, |world, schedule| {
+        let _ = schedule.initialize(world);
+    });
+}
+
 fn thinks(world: &mut World) {
     profiling::scope!("qf-sim::schedule::thinks");
     logic::run_thinks(world);
@@ -214,45 +221,58 @@ fn movers_step(world: &mut World) {
     }
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let run_players = world.resource::<Run>().players;
-    let mut frames: Vec<(Entity, Option<u8>, PmoveState, Option<i32>)> = if run_players {
-        players::in_slot_order(world)
+    type Frame = (Entity, Option<u8>, PmoveState, Option<i32>);
+    let mut frames: [Option<Frame>; 64] = [None; 64];
+    let mut frame_count = 0;
+    if run_players {
+        for (slot, entity) in players::slot_order(world)
             .into_iter()
-            .filter_map(|(slot, entity)| {
-                let alive = world.get::<Alive>(entity)?.0;
-                let noclip = world.get::<players::Noclip>(entity)?.0;
-                let spectator = world.get::<players::TeamC>(entity)?.0.is_spectator();
-                if !alive || noclip || spectator {
-                    return None;
-                }
-                let walker = world.get::<players::Walker>(entity)?;
-                Some((entity, Some(slot), walker.0.state, walker.0.ground_entity))
-            })
-            .collect()
-    } else {
-        std::mem::take(&mut world.resource_mut::<MoverFrame>().player)
-            .map(|(state, ground)| (Entity::PLACEHOLDER, None, state, ground))
-            .into_iter()
-            .collect()
-    };
+            .enumerate()
+            .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
+        {
+            let Some(alive) = world.get::<Alive>(entity).map(|value| value.0) else {
+                continue;
+            };
+            let noclip = world
+                .get::<players::Noclip>(entity)
+                .is_some_and(|value| value.0);
+            let spectator = world
+                .get::<players::TeamC>(entity)
+                .is_some_and(|team| team.0.is_spectator());
+            if !alive || noclip || spectator {
+                continue;
+            }
+            let Some(walker) = world.get::<players::Walker>(entity) else {
+                continue;
+            };
+            frames[frame_count] =
+                Some((entity, Some(slot), walker.0.state, walker.0.ground_entity));
+            frame_count += 1;
+        }
+    } else if let Some((state, ground)) = world.resource_mut::<MoverFrame>().player.take() {
+        frames[0] = Some((Entity::PLACEHOLDER, None, state, ground));
+        frame_count = 1;
+    }
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
-        let mut pushed: Vec<PushedPlayer<'_>> = frames
-            .iter_mut()
-            .map(|(_, slot, state, ground)| PushedPlayer {
+        let mut pushed: [Option<PushedPlayer<'_>>; 64] = std::array::from_fn(|_| None);
+        for (index, frame) in frames.iter_mut().take(frame_count).enumerate() {
+            let (_, slot, state, ground) = frame.as_mut().unwrap();
+            pushed[index] = Some(PushedPlayer {
                 slot: *slot,
                 state,
                 ground_entity: *ground,
-            })
-            .collect();
+            });
+        }
         movers::step(
             world,
             borrowed.models(),
             borrowed.world(),
             time_ms,
-            &mut pushed,
+            &mut pushed[..frame_count],
         );
     });
     if run_players {
-        for (entity, _, state, _) in frames {
+        for (entity, _, state, _) in frames.into_iter().take(frame_count).flatten() {
             if let Some(mut walker) = world.get_mut::<players::Walker>(entity) {
                 walker.0.state = state;
             }
@@ -265,6 +285,7 @@ fn movers_step(world: &mut World) {
     } else {
         world.resource_mut::<MoverFrame>().player = frames
             .into_iter()
+            .flatten()
             .next()
             .map(|(_, _, state, ground)| (state, ground));
     }
@@ -274,8 +295,11 @@ fn finish(mut run: ResMut<Run>) {
     *run = Run::default();
 }
 /// Moves queued predicted events out of the outbox.
+#[allow(clippy::extend_with_drain)]
 pub(super) fn take_predicted(world: &mut World, predicted: &mut Vec<PredictedEvent>) {
-    predicted.append(&mut world.resource_mut::<Outbox>().predicted);
+    for event in world.resource_mut::<Outbox>().predicted.drain(..) {
+        predicted.push(event);
+    }
 }
 
 /// Clears the local player after a pass.

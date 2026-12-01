@@ -2,8 +2,8 @@ use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use crate::combat::firing::{
-    CombatTarget, Hit, ProjectileStepOutcome, WeaponEvent, eval_splash_target, knockback_delta,
-    step_projectile,
+    CombatTarget, Hit, ProjectileStepOutcome, TargetBounds, WeaponEvent, eval_splash_target,
+    knockback_delta, step_projectile,
 };
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
@@ -12,7 +12,7 @@ use super::super::components::{Knockback, Outbox, Slot};
 use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
 use super::super::schedule::Borrowed;
-use super::fire::{collision_world, target_active, target_bounds, target_of};
+use super::fire::{collision_world, fill_target_bounds, target_active, target_of};
 use super::{PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery};
 
 pub(super) fn apply_instant_hit(
@@ -216,11 +216,15 @@ pub(in crate::entities) fn step_projectiles(
     mut outbox: ResMut<Outbox>,
     mut shot_order: Local<Vec<(u32, Entity)>>,
     mut target_order: Local<Vec<(u8, u32, Entity)>>,
+    mut active: Local<Vec<TargetBounds>>,
     mut commands: Commands,
     mut shots: ShotQuery,
     mut targets: TargetQuery,
 ) {
     profiling::scope!("qf-sim::schedule::projectiles");
+    if shots.is_empty() && pending_shots.0.is_empty() {
+        return;
+    }
     target_order.clear();
     target_order.extend(targets.iter().filter_map(
         |(entity, _, slot, enemy, health, alive, damageable, _)| {
@@ -242,7 +246,7 @@ pub(in crate::entities) fn step_projectiles(
             let Ok((_, mut shot)) = shots.get_mut(entity) else {
                 continue;
             };
-            let active = target_bounds(&target_order, &mut targets);
+            fill_target_bounds(&mut active, &target_order, &mut targets);
             step_projectile(&mut shot.0, &active, &spatial, dt_ms)
         };
         if let ProjectileStepOutcome::Detonate {
@@ -273,8 +277,8 @@ pub(in crate::entities) fn step_projectiles(
     pending_shots
         .0
         .sort_unstable_by_key(|projectile| projectile.id);
-    for mut projectile in std::mem::take(&mut pending_shots.0) {
-        let active = target_bounds(&target_order, &mut targets);
+    for mut projectile in pending_shots.0.drain(..) {
+        fill_target_bounds(&mut active, &target_order, &mut targets);
         let outcome = step_projectile(&mut projectile, &active, &spatial, dt_ms);
         match outcome {
             ProjectileStepOutcome::Alive => {

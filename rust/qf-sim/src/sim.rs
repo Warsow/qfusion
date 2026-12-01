@@ -209,6 +209,10 @@ impl SimLog {
 pub struct Sim {
     map: MapEntities,
     events: Vec<SimEvent>,
+    weapon_events: Vec<WeaponEvent>,
+    trigger_events: Vec<crate::entities::TriggerEvent>,
+    pickup_events: Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
+    sound_events: Vec<crate::sound::SoundEvent>,
     log: Option<SimLog>,
 }
 
@@ -219,6 +223,10 @@ impl Sim {
         Self {
             map,
             events: Vec::new(),
+            weapon_events: Vec::new(),
+            trigger_events: Vec::new(),
+            pickup_events: Vec::new(),
+            sound_events: Vec::new(),
             log: None,
         }
     }
@@ -271,7 +279,8 @@ impl Sim {
                 .into_iter()
                 .map(SimEvent::from),
         );
-        for event in self.map.take_weapon_events() {
+        self.map.take_weapon_events_into(&mut self.weapon_events);
+        for event in self.weapon_events.drain(..) {
             let request = match event {
                 WeaponEvent::Damage {
                     victim,
@@ -289,24 +298,22 @@ impl Sim {
             self.events.push(SimEvent::Weapon(event));
             self.events.extend(request.map(SimEvent::Damage));
         }
-        for event in self.map.drain_events() {
+        self.map.drain_events_into(&mut self.trigger_events);
+        for event in self.trigger_events.drain(..) {
             let requests = self.map.damage_requests(&event);
             self.events.push(SimEvent::Trigger(event));
             self.events
                 .extend(requests.into_iter().map(SimEvent::Damage));
         }
+        self.map.drain_pickup_events_into(&mut self.pickup_events);
         self.events.extend(
-            self.map
-                .drain_pickup_events()
-                .into_iter()
+            self.pickup_events
+                .drain(..)
                 .map(|(event, origin)| SimEvent::Pickup { event, origin }),
         );
-        self.events.extend(
-            self.map
-                .drain_sound_events()
-                .into_iter()
-                .map(SimEvent::Sound),
-        );
+        self.map.drain_sound_events_into(&mut self.sound_events);
+        self.events
+            .extend(self.sound_events.drain(..).map(SimEvent::Sound));
         result
     }
 
@@ -488,7 +495,7 @@ impl Sim {
             tick: self.map.tick(),
             players,
             enemies: self.map.enemies(),
-            movers: self.map.mover_poses(),
+            movers: self.map.mover_poses().to_vec(),
             projectiles: projectile_views
                 .iter()
                 .map(|view| view.projectile.clone())
