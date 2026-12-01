@@ -19,19 +19,18 @@ use crate::session::types::{
 
 pub enum ActiveSession {
     Local(Box<LocalGameSession>),
-    Bomb(Box<LocalGameSession>),
-    Freeplay(Box<LocalGameSession>),
 }
 
 impl ActiveSession {
     fn session(&self) -> &LocalGameSession {
         match self {
-            Self::Local(s) | Self::Bomb(s) | Self::Freeplay(s) => s,
+            Self::Local(session) => session,
         }
     }
+
     fn session_mut(&mut self) -> &mut LocalGameSession {
         match self {
-            Self::Local(s) | Self::Bomb(s) | Self::Freeplay(s) => s,
+            Self::Local(session) => session,
         }
     }
 
@@ -81,7 +80,7 @@ impl ClientSession for ActiveSession {
         self.session_mut().walk_state()
     }
     fn is_walking(&mut self) -> bool {
-        self.session_mut().is_walking()
+        self.session().is_walking()
     }
     fn can_shoot(&self) -> bool {
         self.session().can_shoot()
