@@ -1,0 +1,316 @@
+use bevy_ecs::prelude::*;
+use qf_math::Vec3;
+
+use crate::combat::firing::{
+    CombatTarget, Hit, ProjectileStepOutcome, WeaponEvent, eval_splash_target, knockback_delta,
+    step_projectile,
+};
+use crate::combat::weapons::WeaponId;
+use crate::movement::player::TICK_DURATION;
+
+use super::super::components::{Knockback, Outbox, Slot};
+use super::super::movers::Movers;
+use super::super::players::Walker;
+use super::super::schedule::Borrowed;
+use super::fire::{collision_world, target_active, target_bounds, target_of};
+use super::{PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery};
+
+pub(super) fn apply_instant_hit(
+    targets: &mut TargetQuery<'_, '_>,
+    target_order: &[(u8, u32, Entity)],
+    owner: usize,
+    weapon: WeaponId,
+    direction: Vec3,
+    hit: &Hit,
+    events: &mut Vec<WeaponEvent>,
+) {
+    let def = weapon.def();
+    match hit.victim {
+        Some(target @ CombatTarget::Player(victim)) => {
+            if !target_active(target_order, targets, target) {
+                return;
+            }
+            let Some(entity) = target_of(target_order, target) else {
+                return;
+            };
+            if let Ok((_, _, _, _, _, _, _, knockback)) = targets.get_mut(entity)
+                && let Some(mut knockback) = knockback
+            {
+                knockback.0 = knockback_delta(knockback.0, direction, def.knockback);
+            }
+            events.push(WeaponEvent::Damage {
+                victim,
+                attacker: owner,
+                weapon,
+                amount: def.damage,
+            });
+            events.push(WeaponEvent::Impact {
+                weapon,
+                origin: hit.point,
+                normal: hit.normal,
+                victim: Some(victim),
+            });
+        }
+        Some(target @ CombatTarget::Enemy(victim)) => {
+            if !apply_enemy_damage(targets, target_order, target, def.damage) {
+                return;
+            }
+            events.push(WeaponEvent::EnemyDamage {
+                victim,
+                attacker: owner,
+                weapon,
+                amount: def.damage,
+            });
+            events.push(WeaponEvent::EnemyImpact {
+                weapon,
+                origin: hit.point,
+                normal: hit.normal,
+                victim,
+            });
+        }
+        None => events.push(WeaponEvent::Impact {
+            weapon,
+            origin: hit.point,
+            normal: hit.normal,
+            victim: None,
+        }),
+    }
+}
+
+fn apply_enemy_damage(
+    targets: &mut TargetQuery<'_, '_>,
+    target_order: &[(u8, u32, Entity)],
+    target: CombatTarget,
+    amount: f32,
+) -> bool {
+    if !amount.is_finite() || amount <= 0.0 || !target_active(target_order, targets, target) {
+        return false;
+    }
+    let Some(entity) = target_of(target_order, target) else {
+        return false;
+    };
+    let Ok((_, _, _, _, mut health, mut alive, mut damageable, _)) = targets.get_mut(entity) else {
+        return false;
+    };
+    health.0 = (health.0 - amount).max(0.0);
+    if health.0 <= 0.0 {
+        health.0 = 0.0;
+        alive.0 = false;
+        damageable.0 = false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn splash_on_targets(
+    targets: &mut TargetQuery<'_, '_>,
+    target_order: &[(u8, u32, Entity)],
+    world: &dyn crate::movement::pmove::PmoveWorld,
+    weapon: WeaponId,
+    owner: usize,
+    center: Vec3,
+    skip: Option<CombatTarget>,
+    events: &mut Vec<WeaponEvent>,
+) {
+    if weapon.def().splash_radius <= 0.0 {
+        return;
+    }
+    for &(kind, id, entity) in target_order {
+        let target = if kind == 0 {
+            CombatTarget::Player(id as usize)
+        } else {
+            CombatTarget::Enemy(id)
+        };
+        let bounds = {
+            let Ok((_, hitbox, _, _, health, alive, damageable, _)) = targets.get_mut(entity)
+            else {
+                continue;
+            };
+            if !alive.0 || !damageable.0 || health.0 <= 0.0 {
+                continue;
+            }
+            qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs)
+        };
+        let Some(effect) = eval_splash_target(bounds, world, weapon, owner, center, target, skip)
+        else {
+            continue;
+        };
+        match target {
+            CombatTarget::Player(victim) => {
+                if effect.knockback > 0.0
+                    && let Ok((_, _, _, _, _, _, _, Some(mut knockback))) = targets.get_mut(entity)
+                {
+                    knockback.0 =
+                        knockback_delta(knockback.0, effect.push_direction, effect.knockback);
+                }
+                if effect.damage > 0.0 {
+                    events.push(WeaponEvent::Damage {
+                        victim,
+                        attacker: owner,
+                        weapon,
+                        amount: effect.damage,
+                    });
+                }
+            }
+            CombatTarget::Enemy(victim) => {
+                if effect.damage > 0.0
+                    && apply_enemy_damage(targets, target_order, target, effect.damage)
+                {
+                    events.push(WeaponEvent::EnemyDamage {
+                        victim,
+                        attacker: owner,
+                        weapon,
+                        amount: effect.damage,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn detonate_on_targets(
+    targets: &mut TargetQuery<'_, '_>,
+    target_order: &[(u8, u32, Entity)],
+    world: &dyn crate::movement::pmove::PmoveWorld,
+    weapon: WeaponId,
+    owner: usize,
+    point: Vec3,
+    normal: Vec3,
+    direction: Vec3,
+    victim: Option<CombatTarget>,
+    events: &mut Vec<WeaponEvent>,
+) {
+    let hit = Hit {
+        fraction: 1.0,
+        point,
+        normal,
+        victim,
+    };
+    apply_instant_hit(
+        targets,
+        target_order,
+        owner,
+        weapon,
+        direction,
+        &hit,
+        events,
+    );
+    splash_on_targets(
+        targets,
+        target_order,
+        world,
+        weapon,
+        owner,
+        point + normal,
+        victim,
+        events,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::entities) fn step_projectiles(
+    borrowed: Res<Borrowed>,
+    movers: Res<Movers>,
+    mut pending_shots: ResMut<PendingShots>,
+    mut outbox: ResMut<Outbox>,
+    mut shot_order: Local<Vec<(u32, Entity)>>,
+    mut target_order: Local<Vec<(u8, u32, Entity)>>,
+    mut commands: Commands,
+    mut shots: ShotQuery,
+    mut targets: TargetQuery,
+) {
+    profiling::scope!("qf-sim::schedule::projectiles");
+    target_order.clear();
+    target_order.extend(targets.iter().filter_map(
+        |(entity, _, slot, enemy, health, alive, damageable, _)| {
+            if !alive.0 || !damageable.0 || health.0 <= 0.0 {
+                return None;
+            }
+            slot.map(|slot| (0, u32::from(slot.0), entity))
+                .or_else(|| enemy.map(|enemy| (1, enemy.0, entity)))
+        },
+    ));
+    target_order.sort_unstable_by_key(|&(kind, id, _)| (kind, id));
+    shot_order.clear();
+    shot_order.extend(shots.iter().map(|(entity, shot)| (shot.0.id, entity)));
+    shot_order.sort_unstable_by_key(|&(id, _)| id);
+    let spatial = collision_world(&borrowed, &movers);
+    let dt_ms = TICK_DURATION.as_millis() as u32;
+    for &(_, entity) in shot_order.iter() {
+        let outcome = {
+            let Ok((_, mut shot)) = shots.get_mut(entity) else {
+                continue;
+            };
+            let active = target_bounds(&target_order, &mut targets);
+            step_projectile(&mut shot.0, &active, &spatial, dt_ms)
+        };
+        if let ProjectileStepOutcome::Detonate {
+            point,
+            normal,
+            direction,
+            victim,
+        } = outcome
+        {
+            let Ok((_, shot)) = shots.get(entity) else {
+                continue;
+            };
+            detonate_on_targets(
+                &mut targets,
+                &target_order,
+                &spatial,
+                shot.0.weapon,
+                shot.0.owner,
+                point,
+                normal,
+                direction,
+                victim,
+                &mut outbox.weapons,
+            );
+            commands.entity(entity).despawn();
+        }
+    }
+    pending_shots
+        .0
+        .sort_unstable_by_key(|projectile| projectile.id);
+    for mut projectile in std::mem::take(&mut pending_shots.0) {
+        let active = target_bounds(&target_order, &mut targets);
+        let outcome = step_projectile(&mut projectile, &active, &spatial, dt_ms);
+        match outcome {
+            ProjectileStepOutcome::Alive => {
+                let assets = ShotAssets::for_weapon(projectile.weapon)
+                    .expect("projectile weapon has no asset metadata");
+                commands.spawn((Shot(projectile), assets));
+            }
+            ProjectileStepOutcome::Detonate {
+                point,
+                normal,
+                direction,
+                victim,
+            } => detonate_on_targets(
+                &mut targets,
+                &target_order,
+                &spatial,
+                projectile.weapon,
+                projectile.owner,
+                point,
+                normal,
+                direction,
+                victim,
+                &mut outbox.weapons,
+            ),
+        }
+    }
+}
+
+pub(in crate::entities) fn apply_knockback(
+    mut players: Query<(&mut Walker, &mut Knockback), With<Slot>>,
+) {
+    profiling::scope!("qf-sim::schedule::knockback");
+    for (mut walker, mut knockback) in &mut players {
+        if knockback.0 != Vec3::ZERO {
+            walker.0.state.velocity += knockback.0;
+            knockback.0 = Vec3::ZERO;
+        }
+    }
+}
