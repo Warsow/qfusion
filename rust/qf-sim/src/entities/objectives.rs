@@ -144,10 +144,10 @@ pub(super) fn step_scheduled_timers(
     mut commands: Commands,
     timers: Query<(Entity, &TimerId, &ScheduledTimerComp)>,
 ) {
-    profiling::scope!("qf-sim::schedule::timers");
     if timers.is_empty() {
         return;
     }
+    profiling::scope!("qf-sim::schedule::timers");
     scratch.clear();
     scratch.extend(
         timers
@@ -179,10 +179,10 @@ pub(super) fn sync_bomb_world_model(
     )>,
     mut commands: Commands,
 ) {
-    profiling::scope!("qf-sim::schedule::bomb_model");
     if !bomb.is_changed() {
         return;
     }
+    profiling::scope!("qf-sim::schedule::bomb_model");
     sync_bomb_world_model_query(&bomb.0, &mut props, &mut commands);
 }
 

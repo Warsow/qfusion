@@ -342,6 +342,25 @@ impl Sim {
             .collect()
     }
 
+    pub fn find_plant_site(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        player_origin: Vec3,
+    ) -> Option<usize> {
+        self.map.find_plant_site(collision, models, player_origin)
+    }
+
+    pub fn players_near_bomb(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        team: i64,
+        radius: f32,
+    ) -> Vec<u8> {
+        self.map.players_near_bomb(collision, models, team, radius)
+    }
+
     pub fn apply_player_damage(&mut self, slot: usize, amount: f32) -> Option<bool> {
         self.map.apply_player_damage(slot, amount)
     }

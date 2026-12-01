@@ -659,7 +659,6 @@ pub(super) fn step_noclip_players(
     mut scratch: Local<Vec<(u8, Entity)>>,
     mut players: Query<(Entity, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
 ) {
-    profiling::scope!("qf-sim::schedule::noclip");
     let _ = locked.0;
     scratch.clear();
     for (slot, entity) in slot_index.0.iter().copied().enumerate() {
@@ -673,6 +672,10 @@ pub(super) fn step_noclip_players(
             scratch.push((slot as u8, entity));
         }
     }
+    if scratch.is_empty() {
+        return;
+    }
+    profiling::scope!("qf-sim::schedule::noclip");
     for &(slot, entity) in scratch.iter() {
         let Ok((_, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
             continue;
@@ -706,9 +709,7 @@ pub(super) fn step_walking_players(world: &mut World) {
     profiling::scope!("qf-sim::schedule::movement");
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let slots = slot_order(world);
-    let mover_cache = world
-        .remove_resource::<movers::MoverPoseCache>()
-        .expect("mover pose cache");
+    let poses = std::mem::take(&mut world.resource_mut::<movers::MoverPoseCache>().0);
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         let (models, collision) = (borrowed.models(), borrowed.world());
         for (slot, entity) in slots
@@ -727,7 +728,7 @@ pub(super) fn step_walking_players(world: &mut World) {
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
             let bodies = player_bodies(world, &slots, entity);
-            let movers = MoverWorld::new(collision, models, &mover_cache.0);
+            let movers = MoverWorld::new(collision, models, &poses);
             let solid = PlayerWorld {
                 world: &movers,
                 bodies: &bodies,
@@ -770,7 +771,10 @@ pub(super) fn step_walking_players(world: &mut World) {
             }
         }
     });
-    world.insert_resource(mover_cache);
+    let mut cache = world.resource_mut::<movers::MoverPoseCache>();
+    if cache.0.is_empty() {
+        cache.bypass_change_detection().0 = poses;
+    }
 }
 
 /// Synchronizes ECS hitboxes and damageability from the authoritative walk state.
@@ -788,7 +792,6 @@ pub(super) fn sync_player_hitboxes(
         With<Slot>,
     >,
 ) {
-    profiling::scope!("qf-sim::schedule::sync_hitboxes");
     for (walker, alive, noclip, team, mut hitbox, mut damageable) in &mut players {
         hitbox.origin = walker.0.state.origin;
         hitbox.mins = walker.0.state.mins;

@@ -7,7 +7,7 @@ use crate::combat::{
     Inventory, PlayerInput, Projectile, WeaponEvent, player::Player as PlayerView,
 };
 use crate::entities::components::{
-    Alive, Damageable, Health, Hitbox, Level, Player as TickPlayer, PlayerPresence,
+    Alive, Damageable, Health, Hitbox, Level, Player as TickPlayer, PlayerPresence, Slot,
 };
 use crate::entities::{BrushModels, PlayerTouch, logic, movers, players, schedule, weapons};
 use crate::movement::player::StepError;
@@ -275,6 +275,58 @@ impl MapEntities {
 
     pub fn init_roster(&mut self) {
         players::init_resources(&mut self.world);
+    }
+
+    pub fn players_near_bomb(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        team: i64,
+        radius: f32,
+    ) -> Vec<u8> {
+        let Some(bomb) = self.bomb_objective() else {
+            return Vec::new();
+        };
+        let Some(slots) = self.world.get_resource::<players::SlotIndex>() else {
+            return Vec::new();
+        };
+        let poses = &self.world.resource::<movers::MoverPoseCache>().0;
+        let world = movers::MoverWorld::new(collision, models, poses);
+        let center = bomb.origin + Vec3::new(0.0, 0.0, 8.0);
+        slots
+            .0
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(slot, entity)| {
+                let entity = entity?;
+                if !self
+                    .world
+                    .get::<Slot>(entity)
+                    .is_some_and(|indexed| usize::from(indexed.0) == slot)
+                    || !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
+                    || !self
+                        .world
+                        .get::<players::TeamC>(entity)
+                        .is_some_and(|player_team| player_team.0.index() as i64 == team)
+                {
+                    return None;
+                }
+                let origin = self.world.get::<players::Walker>(entity)?.0.state.origin;
+                (center.distance(origin) <= radius
+                    && world
+                        .trace(
+                            center,
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            origin,
+                            crate::movement::pmove::CONTENTS_SOLID,
+                        )
+                        .fraction
+                        >= 1.0)
+                    .then_some(slot as u8)
+            })
+            .collect()
     }
 
     pub fn player_count(&self) -> usize {

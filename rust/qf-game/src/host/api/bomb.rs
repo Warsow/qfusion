@@ -2,7 +2,7 @@ use qf_math::Bounds;
 use qf_sim::entities::{BombObjectiveState, BombPhase, BombSiteSpec, SiteExplosionSpec};
 use rhai::{Array, Dynamic, Engine, ImmutableString, Map};
 
-use super::{ScriptResult, from_vec3, to_vec3};
+use super::{ScriptResult, from_vec3, number, to_vec3};
 use crate::host::handles::{Game, SiteHandle};
 
 thread_local! {
@@ -354,8 +354,49 @@ pub(super) fn register_bomb_api(engine: &mut Engine) {
                 .ok_or_else(|| "too many bomb sites".into())
         },
     );
+    engine.register_fn(
+        "find_plant_site",
+        |g: &mut Game, origin: Array| -> ScriptResult<i64> {
+            let origin = to_vec3(&origin)?;
+            let core = g.core();
+            let collision = core.world.clone();
+            let models = core.models.clone();
+            Ok(core
+                .sim
+                .find_plant_site(&*collision, &*models, origin)
+                .map_or(-1, |index| index as i64))
+        },
+    );
+    engine.register_fn(
+        "bomb_site_letter",
+        |g: &mut Game, site: i64| -> ScriptResult<ImmutableString> {
+            let site = u8::try_from(site).map_err(|_| format!("no such bomb site {site}"))?;
+            let core = g.core();
+            let letter = core
+                .sim
+                .map()
+                .bomb_site_letter(site)
+                .ok_or_else(|| format!("no such bomb site {site}"))?;
+            Ok(letter.into())
+        },
+    );
+    engine.register_fn(
+        "players_near_bomb",
+        |g: &mut Game, team: i64, radius: Dynamic| -> ScriptResult<Array> {
+            let radius = number(&radius)?;
+            let core = g.core();
+            let collision = core.world.clone();
+            let models = core.models.clone();
+            Ok(core
+                .sim
+                .players_near_bomb(&*collision, &*models, team, radius)
+                .into_iter()
+                .map(|slot| Dynamic::from(i64::from(slot)))
+                .collect())
+        },
+    );
     engine.register_fn("bomb_site_count", |g: &mut Game| {
-        g.core().sim.map().bomb_sites().len() as i64
+        g.core().sim.map().bomb_site_count() as i64
     });
     engine.register_fn("bomb_sites", |g: &mut Game| {
         (0..g.core().sim.map().bomb_sites().len())

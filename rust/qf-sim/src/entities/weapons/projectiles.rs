@@ -221,10 +221,10 @@ pub(in crate::entities) fn step_projectiles(
     mut shots: ShotQuery,
     mut targets: TargetQuery,
 ) {
-    profiling::scope!("qf-sim::schedule::projectiles");
     if shots.is_empty() && pending_shots.0.is_empty() {
         return;
     }
+    profiling::scope!("qf-sim::schedule::projectiles");
     target_order.clear();
     target_order.extend(targets.iter().filter_map(
         |(entity, _, slot, enemy, health, alive, damageable, _)| {
@@ -310,6 +310,12 @@ pub(in crate::entities) fn step_projectiles(
 pub(in crate::entities) fn apply_knockback(
     mut players: Query<(&mut Walker, &mut Knockback), With<Slot>>,
 ) {
+    if !players
+        .iter()
+        .any(|(_, knockback)| knockback.0 != Vec3::ZERO)
+    {
+        return;
+    }
     profiling::scope!("qf-sim::schedule::knockback");
     for (mut walker, mut knockback) in &mut players {
         if knockback.0 != Vec3::ZERO {

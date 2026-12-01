@@ -26,6 +26,9 @@ pub(super) fn respawn_pickups(
         Without<Slot>,
     >,
 ) {
+    if pickups.is_empty() {
+        return;
+    }
     profiling::scope!("qf-sim::schedule::pickups_respawn");
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     scratch.clear();
@@ -73,6 +76,9 @@ pub(super) fn touch_pickups(
         Without<Slot>,
     >,
 ) {
+    if players.is_empty() || pickups.is_empty() {
+        return;
+    }
     profiling::scope!("qf-sim::schedule::pickups_touch");
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     player_scratch.clear();

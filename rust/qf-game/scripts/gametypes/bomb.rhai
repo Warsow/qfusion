@@ -768,23 +768,7 @@ fn on_ground(g, origin) {
 // A site is usable when the carrier touches its capture trigger; sites without a
 // trigger fall back to proximity and line of sight to the indicator.
 fn plant_site(g, carrier) {
-    let origin = g.origin(carrier);
-    let body = player_bounds(origin);
-    for i in 0..g.bomb_site_count() {
-        let site = g.bomb_sites()[i];
-        if site.triggers.len() == 0 {
-            if vdist(site.indicator, origin) <= 400.0 && g.los(vadd(site.indicator, [0.0, 0.0, 96.0]), origin) {
-                return i;
-            }
-        } else {
-            for trigger in site.triggers {
-                if overlaps(trigger.mins, trigger.maxs, body.mins, body.maxs) {
-                    return i;
-                }
-            }
-        }
-    }
-    -1
+    g.find_plant_site(g.origin(carrier))
 }
 
 fn try_plant(g, carrier) {
@@ -808,20 +792,12 @@ fn try_plant(g, carrier) {
     g.set_bomb_arm(0);
     g.set_bomb_defuse(0);
     g.set_stat(carrier, "plants", g.stat(carrier, "plants") + 1);
-    g.emit("bomb_planted", #{ site: site, letter: g.bomb_sites()[site].letter });
+    g.emit("bomb_planted", #{ site: site, letter: g.bomb_site_letter(site) });
 }
 
 // Living players of `team` within 100 units of the bomb with a clear line to it.
 fn nearby(g, team) {
-    let center = vadd(g.bomb_origin(), [0.0, 0.0, 8.0]);
-    let found = [];
-    for p in g.players() {
-        let id = p.id;
-        if g.alive(id) && g.team(id) == team && vdist(center, g.origin(id)) <= 100.0 && g.los(center, g.origin(id)) {
-            found.push(id);
-        }
-    }
-    found
+    g.players_near_bomb(team, 100.0)
 }
 
 fn tick_arming(g) {
@@ -834,14 +810,14 @@ fn tick_arming(g) {
         g.set_bomb_state("armed");
         g.set_bomb_explode_at(g.now() + this.cfg.bomb);
         g.set_bomb_defuse(0);
-        g.emit("bomb_armed", #{ site: g.bomb_site(), letter: g.bomb_sites()[g.bomb_site()].letter });
+        g.emit("bomb_armed", #{ site: g.bomb_site(), letter: g.bomb_site_letter(g.bomb_site()) });
         this.check_elimination(g);
     }
 }
 
 fn tick_armed(g) {
     let site = g.bomb_site();
-    let letter = g.bomb_sites()[site].letter;
+    let letter = g.bomb_site_letter(site);
     let defenders = this.nearby(g, 1 - this.attacker);
     if defenders.len() == 0 {
         g.set_bomb_defuse(max(g.bomb_defuse() - 8, 0));
@@ -869,7 +845,7 @@ fn tick_armed(g) {
 
 fn explode(g, site) {
     g.set_bomb_state("exploded");
-    g.emit("bomb_exploded", #{ site: site, letter: g.bomb_sites()[site].letter });
+    g.emit("bomb_exploded", #{ site: site, letter: g.bomb_site_letter(site) });
     // Score first so the blast's own kills cannot end the round a second time.
     this.round_won(g, this.attacker, "bomb_exploded");
     this.radius_damage(g, vadd(g.bomb_origin(), [0.0, 0.0, 8.0]), 9001.0, 9001.0, false);
@@ -917,13 +893,13 @@ fn hud(g, id) {
     }
     let letter = "";
     if g.bomb_site() >= 0 {
-        letter = g.bomb_sites()[g.bomb_site()].letter;
+        letter = g.bomb_site_letter(g.bomb_site());
     }
     let plant_letter = "";
     if b_carrier == id && b_state == "carried" {
         let s = this.plant_site(g, id);
         if s >= 0 {
-            plant_letter = g.bomb_sites()[s].letter;
+            plant_letter = g.bomb_site_letter(s);
         }
     }
     let can_shoot = g.alive(id) && !g.is_spectator(id) && (this.match_state == "warmup" || (this.match_state == "playing" && this.round_state == "round"));

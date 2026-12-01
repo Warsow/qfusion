@@ -1,10 +1,13 @@
-use qf_math::Vec3;
+use qf_math::{Bounds, Vec3};
+
+use crate::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
 
 use super::super::objectives::{
     BombObjective, BombObjectiveState, BombSiteComp, BombSiteSpec, DueTimer, DueTimers,
     ScheduledTimerComp, ScheduledTimerSpec, SiteIndex, TimerId, TimerIds,
 };
 use super::MapEntities;
+use crate::entities::{BrushModels, MoverWorld, movers};
 
 impl MapEntities {
     pub fn bomb_objective(&self) -> Option<&BombObjectiveState> {
@@ -78,6 +81,65 @@ impl MapEntities {
             .iter(&self.world)
             .find(|(site_index, _)| site_index.0 == index)
             .map(|(_, site)| site.0.clone())
+    }
+
+    pub fn bomb_site_count(&self) -> usize {
+        self.world
+            .try_query::<&SiteIndex>()
+            .map_or(0, |mut query| query.iter(&self.world).count())
+    }
+
+    pub fn bomb_site_letter(&self, index: u8) -> Option<&str> {
+        let mut query = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
+        query
+            .iter(&self.world)
+            .find(|(site_index, _)| site_index.0 == index)
+            .map(|(_, site)| site.0.letter.as_str())
+    }
+
+    pub fn find_plant_site(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        player_origin: Vec3,
+    ) -> Option<usize> {
+        let mut sites = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
+        let poses = &self.world.resource::<movers::MoverPoseCache>().0;
+        let world = MoverWorld::new(collision, models, poses);
+        let player_bounds = Bounds::at(
+            player_origin,
+            Vec3::new(-16.0, -16.0, -24.0),
+            Vec3::new(16.0, 16.0, 40.0),
+        );
+        let mut previous = None;
+        loop {
+            let (index, site) = sites
+                .iter(&self.world)
+                .filter(|(site_index, _)| previous.is_none_or(|previous| site_index.0 > previous))
+                .min_by_key(|(site_index, _)| site_index.0)?;
+            previous = Some(index.0);
+            let spec = &site.0;
+            let overlaps = if spec.triggers.is_empty() {
+                spec.indicator.distance(player_origin) <= 400.0
+                    && world
+                        .trace(
+                            spec.indicator + Vec3::new(0.0, 0.0, 96.0),
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            player_origin,
+                            CONTENTS_SOLID,
+                        )
+                        .fraction
+                        >= 1.0
+            } else {
+                spec.triggers
+                    .iter()
+                    .any(|trigger| trigger.intersects(&player_bounds))
+            };
+            if overlaps {
+                return Some(usize::from(index.0));
+            }
+        }
     }
 
     pub fn clear_timers(&mut self) {

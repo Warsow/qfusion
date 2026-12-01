@@ -122,10 +122,10 @@ pub(in crate::entities) fn sync_mover_poses(
     changed_check: Query<(), Changed<Mover>>,
     movers: Query<(&LumpIndex, &Mover)>,
 ) {
-    profiling::scope!("qf-sim::schedule::mover_poses");
     if changed_check.is_empty() {
         return;
     }
+    profiling::scope!("qf-sim::schedule::mover_poses");
     order.clear();
     order.extend(
         movers
