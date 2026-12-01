@@ -61,7 +61,11 @@ pub fn loadout_menu(loadout: &Loadout, id: LoadoutMenuId) -> Menu {
                 .map(|weapon| MenuItem {
                     label: format!(
                         "{}{}",
-                        if *weapon == loadout.secondary { "> " } else { "" },
+                        if *weapon == loadout.secondary {
+                            "> "
+                        } else {
+                            ""
+                        },
                         weapon.to_uppercase()
                     ),
                     action: UiAction::SetSecondary(weapon),
@@ -101,12 +105,28 @@ mod tests {
         primary.open();
         secondary.open();
         assert_eq!(root.items()[0].label, "PRIMARY RL EB");
-        assert!(root.items().iter().any(|item| item.label == "CARRIER PREF: ON"));
+        assert!(
+            root.items()
+                .iter()
+                .any(|item| item.label == "CARRIER PREF: ON")
+        );
         assert_eq!(root.items().last().unwrap().label, "BACK");
         assert_eq!(root.back_action, UiAction::BackToPause);
-        assert_eq!(primary.back_action, UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout));
-        assert_eq!(secondary.back_action, UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout));
-        assert_eq!(primary.key(crate::ui::MenuKey::Back), Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)));
-        assert_eq!(secondary.key(crate::ui::MenuKey::Back), Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)));
+        assert_eq!(
+            primary.back_action,
+            UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)
+        );
+        assert_eq!(
+            secondary.back_action,
+            UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout)
+        );
+        assert_eq!(
+            primary.key(crate::ui::MenuKey::Back),
+            Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout))
+        );
+        assert_eq!(
+            secondary.key(crate::ui::MenuKey::Back),
+            Some(UiAction::OpenLoadoutMenu(LoadoutMenuId::Loadout))
+        );
     }
 }

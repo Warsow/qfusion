@@ -97,7 +97,11 @@ fn sync_spectator_presentation(
 ) -> Option<Team> {
     use qf_content::hud::constants::*;
     env.pmove_type = if is_spectating {
-        if chase_target.is_some() { PMOVE_TYPE_CHASECAM } else { PMOVE_TYPE_SPECTATOR }
+        if chase_target.is_some() {
+            PMOVE_TYPE_CHASECAM
+        } else {
+            PMOVE_TYPE_SPECTATOR
+        }
     } else {
         PMOVE_TYPE_NORMAL
     };
@@ -109,15 +113,32 @@ fn sync_spectator_presentation(
         Team::Beta => TEAM_BETA,
         Team::Spectator => TEAM_SPECTATOR,
     };
-    let view_team = if is_spectating { chase_team } else { Some(local_team) };
+    let view_team = if is_spectating {
+        chase_team
+    } else {
+        Some(local_team)
+    };
     match view_team {
-        Some(Team::Alpha) => { env.team = TEAM_ALPHA; env.team_enemy = TEAM_BETA; }
-        Some(Team::Beta) => { env.team = TEAM_BETA; env.team_enemy = TEAM_ALPHA; }
-        None | Some(Team::Spectator) => { env.team = TEAM_SPECTATOR; env.team_enemy = TEAM_SPECTATOR; }
+        Some(Team::Alpha) => {
+            env.team = TEAM_ALPHA;
+            env.team_enemy = TEAM_BETA;
+        }
+        Some(Team::Beta) => {
+            env.team = TEAM_BETA;
+            env.team_enemy = TEAM_ALPHA;
+        }
+        None | Some(Team::Spectator) => {
+            env.team = TEAM_SPECTATOR;
+            env.team_enemy = TEAM_SPECTATOR;
+        }
     }
     if is_spectating {
         env.real_team = TEAM_SPECTATOR;
-        if chase_target.is_some() { env.set_vitals(alive, health, armor); } else { env.set_vitals(false, 0, 0); }
+        if chase_target.is_some() {
+            env.set_vitals(alive, health, armor);
+        } else {
+            env.set_vitals(false, 0, 0);
+        }
     } else {
         env.set_vitals(alive, health, armor);
     }
@@ -338,8 +359,13 @@ impl HudController {
         );
         self.fallback_free_fly = snapshot.is_spectating && snapshot.chase_target.is_none();
         self.fallback_spectator_label = if snapshot.is_spectating {
-            if let (Some(_slot), Some(name)) = (snapshot.chase_target, snapshot.chase_target_name.as_deref()) {
-                Some(format!("CHASING {} (LMB: NEXT, RMB: FREE FLY, ESC: MENU)", name))
+            if let (Some(_slot), Some(name)) =
+                (snapshot.chase_target, snapshot.chase_target_name.as_deref())
+            {
+                Some(format!(
+                    "CHASING {} (LMB: NEXT, RMB: FREE FLY, ESC: MENU)",
+                    name
+                ))
             } else {
                 Some("SPECTATING - FREE FLY (LMB: CHASE, ESC: MENU)".to_owned())
             }
@@ -404,13 +430,15 @@ impl HudController {
             });
             if snapshot.is_spectating {
                 if snapshot.chase_target.is_some() {
-                    self.env.set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
+                    self.env
+                        .set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
                 } else {
                     self.env.set_vitals(false, 0, 0);
                 }
                 self.env.real_team = qf_content::hud::constants::TEAM_SPECTATOR;
             } else {
-                self.env.set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
+                self.env
+                    .set_vitals(snapshot.alive, snapshot.health, snapshot.armor);
             }
             if let Some(origin) = bomb.bomb_origin {
                 self.env.minimap_icons.push(HudMiniMapIcon {
@@ -547,7 +575,12 @@ impl HudController {
                 let pixel = 2.0 * screen.scale;
                 let size = text_size(label.chars().count(), pixel);
                 let x = (screen.width - size[0]) * 0.5;
-                self.canvas.shadowed_text(label, [x, 180.0 * screen.scale], pixel, [1.0, 0.9, 0.3, 1.0]);
+                self.canvas.shadowed_text(
+                    label,
+                    [x, 180.0 * screen.scale],
+                    pixel,
+                    [1.0, 0.9, 0.3, 1.0],
+                );
             }
         }
         draw_overlays(screen, &mut self.canvas);
@@ -562,7 +595,16 @@ mod tests {
     #[test]
     fn beta_spectator_keeps_spectator_real_team_in_bomb_state() {
         let mut env = HudEnv::default();
-        let view_team = sync_spectator_presentation(&mut env, true, Some(1), Team::Beta, Some(Team::Beta), true, 100, 50);
+        let view_team = sync_spectator_presentation(
+            &mut env,
+            true,
+            Some(1),
+            Team::Beta,
+            Some(Team::Beta),
+            true,
+            100,
+            50,
+        );
         assert_eq!(view_team, Some(Team::Beta));
         assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
         assert_eq!(env.team, qf_content::hud::constants::TEAM_BETA);
@@ -571,15 +613,31 @@ mod tests {
     #[test]
     fn spectator_pmove_and_real_team_presentation() {
         let mut env = HudEnv::default();
-        let view_team = sync_spectator_presentation(&mut env, true, None, Team::Beta, None, false, 0, 0);
+        let view_team =
+            sync_spectator_presentation(&mut env, true, None, Team::Beta, None, false, 0, 0);
         assert_eq!(view_team, None);
-        assert_eq!(env.pmove_type, qf_content::hud::constants::PMOVE_TYPE_SPECTATOR);
+        assert_eq!(
+            env.pmove_type,
+            qf_content::hud::constants::PMOVE_TYPE_SPECTATOR
+        );
         assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
         assert_eq!(env.team, qf_content::hud::constants::TEAM_SPECTATOR);
 
-        let view_team = sync_spectator_presentation(&mut env, true, Some(2), Team::Beta, Some(Team::Alpha), true, 80, 30);
+        let view_team = sync_spectator_presentation(
+            &mut env,
+            true,
+            Some(2),
+            Team::Beta,
+            Some(Team::Alpha),
+            true,
+            80,
+            30,
+        );
         assert_eq!(view_team, Some(Team::Alpha));
-        assert_eq!(env.pmove_type, qf_content::hud::constants::PMOVE_TYPE_CHASECAM);
+        assert_eq!(
+            env.pmove_type,
+            qf_content::hud::constants::PMOVE_TYPE_CHASECAM
+        );
         assert_eq!(env.real_team, qf_content::hud::constants::TEAM_SPECTATOR);
         assert_eq!(env.team, qf_content::hud::constants::TEAM_ALPHA);
         assert_eq!(env.team_enemy, qf_content::hud::constants::TEAM_BETA);

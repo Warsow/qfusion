@@ -35,7 +35,13 @@ pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
     );
     centered(canvas, &hud.state_text(), 28.0, 1.0, white);
     if hud.match_state == "warmup" {
-        centered(canvas, warmup_status_text(hud), 48.0, 1.0, [1.0, 0.9, 0.3, 1.0]);
+        centered(
+            canvas,
+            warmup_status_text(hud),
+            48.0,
+            1.0,
+            [1.0, 0.9, 0.3, 1.0],
+        );
     } else {
         centered(canvas, &hud.clock_text(), 48.0, 2.0, white);
         if !hud.spectating {

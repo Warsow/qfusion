@@ -137,7 +137,7 @@ impl InputState {
         } else {
             (self.key_axis(KeyCode::Space, KeyCode::KeyC)
                 + self.key_axis(KeyCode::KeyR, KeyCode::KeyF))
-                .clamp(-1.0, 1.0)
+            .clamp(-1.0, 1.0)
         };
         let command = WalkCommand {
             forward: if in_game {
