@@ -90,12 +90,14 @@ pub(super) fn register_world_api(engine: &mut Engine) {
          falloff: bool|
          -> ScriptResult<rhai::Array> {
             let origin = to_vec3(&origin)?;
-            let core = g.core();
+            let mut core = g.core();
             let world = core.world.clone();
             let models = core.models.clone();
             let hits = core
                 .sim
                 .radius_damage(&*world, &*models, origin, radius, damage, falloff);
+            core.pending_blast_damage
+                .extend(hits.iter().map(|&(victim, amount)| (victim, amount as f32)));
             Ok(hits
                 .into_iter()
                 .map(|(victim, amount)| {

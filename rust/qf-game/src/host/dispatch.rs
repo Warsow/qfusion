@@ -34,6 +34,16 @@ impl GameHost {
         &mut self,
         request: DamageRequest,
     ) -> Result<(), GameError> {
+        self.core
+            .sim_events
+            .push(qf_sim::sim::SimEvent::Damage(request));
+        self.dispatch_existing_player_damage(request)
+    }
+
+    pub(super) fn dispatch_existing_player_damage(
+        &mut self,
+        request: DamageRequest,
+    ) -> Result<(), GameError> {
         let previous = self.core.active_damage.replace(request);
         let result = self.call_raw(
             "on_damage",
@@ -47,7 +57,6 @@ impl GameHost {
         self.core.active_damage = previous;
         result.map(drop)
     }
-
     pub(super) fn flush_pending_dispatches(&mut self) -> Result<(), GameError> {
         let mut dispatched = 0;
         loop {
@@ -71,7 +80,7 @@ impl GameHost {
                         "damage callbacks exceeded the per-call dispatch limit",
                     ));
                 }
-                if let Err(error) = self.dispatch_player_damage(request) {
+                if let Err(error) = self.dispatch_existing_player_damage(request) {
                     let core = &mut self.core;
                     core.pending_damage.clear();
                     core.pending_enemy_damage.clear();

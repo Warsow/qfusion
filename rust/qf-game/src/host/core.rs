@@ -28,6 +28,7 @@ pub(super) struct Core {
     pub(super) pending_damage: Vec<DamageRequest>,
     pub(super) pending_enemy_damage: Vec<(u32, i64, f32, f32)>,
     pub(super) active_damage: Option<DamageRequest>,
+    pub(super) pending_blast_damage: Vec<(usize, f32)>,
 }
 
 impl Core {
@@ -46,6 +47,17 @@ impl Core {
         )
     }
 
+    pub(super) fn take_pending_blast_damage(&mut self, victim: usize, amount: f32) -> bool {
+        let Some(index) = self
+            .pending_blast_damage
+            .iter()
+            .position(|&(slot, hit)| slot == victim && hit.to_bits() == amount.to_bits())
+        else {
+            return false;
+        };
+        self.pending_blast_damage.swap_remove(index);
+        true
+    }
     pub(super) fn forward_map_events(&mut self) {
         for event in self.sim.map_mut().drain_events() {
             let requests = self.sim.map().damage_requests(&event);

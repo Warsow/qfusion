@@ -20,8 +20,10 @@ pub struct Occupant {
 /// Who a telefrag kills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Victim {
-    /// The local player, with its engine slot when one is known.
-    Player(Option<u8>),
+    /// A player registered in the simulation by engine slot.
+    Slot(u8),
+    /// The standalone local player, with no engine slot.
+    Player,
     /// An [`Occupant`] by its id.
     Occupant(u32),
 }

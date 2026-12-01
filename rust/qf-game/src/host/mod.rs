@@ -200,6 +200,7 @@ impl GameHost {
             pending_damage: Vec::new(),
             pending_enemy_damage: Vec::new(),
             active_damage: None,
+            pending_blast_damage: Vec::new(),
         };
         let mut host = Self {
             core,
@@ -256,6 +257,7 @@ impl GameHost {
             name,
             args,
         );
+        self.core.pending_blast_damage.clear();
         let result = result.map_err(|error| {
             self.faults += 1;
             tracing::warn!(hook = name, error = %error, "gametype hook failed");
@@ -384,7 +386,7 @@ impl GameHost {
         for dispatch in damage_dispatches {
             match dispatch {
                 DamageDispatch::Player(request) => {
-                    self.dispatch_player_damage(request)?;
+                    self.dispatch_existing_player_damage(request)?;
                     self.flush_pending_dispatches()?;
                 }
                 DamageDispatch::Enemy {

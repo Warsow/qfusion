@@ -332,7 +332,15 @@ pub(super) fn register_bomb_api(engine: &mut Engine) {
             .collect::<Array>()
     });
     engine.register_type_with_name::<SiteHandle>("BombSite");
-    engine.register_get("index", |site: &mut SiteHandle| i64::from(site.0));
+    engine.register_get("index", |site: &mut SiteHandle| -> ScriptResult<i64> {
+        if Game
+            .with_core(|core| core.sim.map().bomb_site(site.0))
+            .is_none()
+        {
+            return Err(format!("no such bomb site {}", site.0).into());
+        }
+        Ok(i64::from(site.0))
+    });
     engine.register_get("letter", |site: &mut SiteHandle| -> ScriptResult<String> {
         let site = Game
             .with_core(|core| core.sim.map().bomb_site(site.0))

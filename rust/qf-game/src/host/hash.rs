@@ -1,6 +1,6 @@
 use rhai::Dynamic;
 
-use super::handles::{EntHandle, PlayerHandle, SiteHandle};
+use super::handles::{EntHandle, Game, PlayerHandle, SiteHandle};
 
 const OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -87,17 +87,35 @@ impl ScriptHash {
         } else if let Some(value) = value.read_lock::<SiteHandle>() {
             self.u8(9);
             self.u8(value.0);
+        } else if let Some(value) = value.read_lock::<rhai::FnPtr>() {
+            self.u8(10);
+            self.str(&format!("{value:?}"));
+            self.str(value.fn_name());
+            self.u64(value.curry().len() as u64);
+            for item in value.curry() {
+                self.dynamic(item);
+            }
+        } else if value.read_lock::<Game>().is_some() {
+            self.u8(11);
         } else {
+            let value_type = value.type_name();
+            let value_debug = format!("{value:?}");
+            debug_assert!(
+                false,
+                "unsupported Rhai value while hashing: {value_type} = {value_debug}"
+            );
             self.u8(255);
-            self.str(value.type_name());
+            self.str(value_type);
+            self.str(&value_debug);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rhai::{Dynamic, Map};
+    use rhai::{Dynamic, FnPtr, Map};
 
+    use super::super::handles::{EntHandle, PlayerHandle, SiteHandle};
     use super::ScriptHash;
 
     fn hash(value: &Dynamic) -> u64 {
@@ -122,6 +140,27 @@ mod tests {
         assert_eq!(
             hash(&Dynamic::from_float(0.0)),
             hash(&Dynamic::from_float(-0.0))
+        );
+    }
+    #[test]
+    fn function_pointers_hash_names_and_curried_values() {
+        let mut first = FnPtr::new("callback").unwrap();
+        first.add_curry(1_i64.into());
+        let mut second = FnPtr::new("callback").unwrap();
+        second.add_curry(2_i64.into());
+
+        assert_ne!(hash(&Dynamic::from(first)), hash(&Dynamic::from(second)));
+    }
+
+    #[test]
+    fn custom_handles_have_distinct_tags() {
+        assert_ne!(
+            hash(&Dynamic::from(PlayerHandle(7))),
+            hash(&Dynamic::from(EntHandle(7)))
+        );
+        assert_ne!(
+            hash(&Dynamic::from(EntHandle(7))),
+            hash(&Dynamic::from(SiteHandle(7)))
         );
     }
 }

@@ -71,12 +71,13 @@ fn trigger_event(hash: &mut Fnv, value: &crate::entities::TriggerEvent) {
             hash.u8(6);
             hash.u64(*entity as u64);
             match victim {
-                crate::entities::Victim::Player(value) => {
+                crate::entities::Victim::Slot(value) => {
                     hash.u8(0);
-                    hash.opt(value.as_ref(), Fnv::u8_ref);
+                    hash.u8(*value);
                 }
+                crate::entities::Victim::Player => hash.u8(1),
                 crate::entities::Victim::Occupant(value) => {
-                    hash.u8(1);
+                    hash.u8(2);
                     hash.u32(*value);
                 }
             }

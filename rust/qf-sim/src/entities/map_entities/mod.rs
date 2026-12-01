@@ -173,25 +173,48 @@ impl MapEntities {
                 damage,
                 kill,
                 ..
-            } => (
-                victim.map_or(0, usize::from),
-                *damage as f32,
-                DamageCause::Trigger,
-                *kill,
-            ),
-            TriggerEvent::Kill { victim, .. } => {
-                (victim.map_or(0, usize::from), 1.0, DamageCause::World, true)
+            } => {
+                let Some(victim) = *victim else {
+                    return Vec::new();
+                };
+                (
+                    usize::from(victim),
+                    *damage as f32,
+                    DamageCause::Trigger,
+                    *kill,
+                )
             }
-            TriggerEvent::Crush { victim, damage, .. } => (
-                victim.map_or(0, usize::from),
-                *damage as f32,
-                DamageCause::Crush,
-                false,
-            ),
+            TriggerEvent::Kill { victim, .. } => {
+                let Some(victim) = *victim else {
+                    return Vec::new();
+                };
+                (usize::from(victim), 1.0, DamageCause::World, true)
+            }
+            TriggerEvent::Crush { victim, damage, .. } => {
+                let Some(victim) = *victim else {
+                    return Vec::new();
+                };
+                (
+                    usize::from(victim),
+                    *damage as f32,
+                    DamageCause::Crush,
+                    false,
+                )
+            }
             TriggerEvent::Telefrag { victim, .. } => {
                 let victim = match victim {
-                    Victim::Player(slot) => slot.map_or(0, usize::from),
-                    Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
+                    Victim::Slot(slot) => usize::from(*slot),
+                    Victim::Occupant(id) => {
+                        let Ok(slot) = u8::try_from(*id) else {
+                            return Vec::new();
+                        };
+                        let victim = usize::from(slot);
+                        if players::get_player(&self.world, victim).is_none() {
+                            return Vec::new();
+                        }
+                        victim
+                    }
+                    Victim::Player => return Vec::new(),
                 };
                 (victim, 1.0, DamageCause::Telefrag, true)
             }
@@ -207,6 +230,7 @@ impl MapEntities {
             .into_iter()
             .collect()
     }
+
     /// Takes the events produced since the last call.
     pub fn drain_events(&mut self) -> Vec<TriggerEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)

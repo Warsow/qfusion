@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use qf_math::Vec3;
-use qf_sim::combat::player::Team;
+use qf_sim::combat::player::{DamageCause, DamageRequest, Team};
 use qf_sim::combat::weapons::WeaponId;
 use qf_sim::value::Value;
 use rhai::{Dynamic, Engine};
@@ -9,6 +9,44 @@ use rhai::{Dynamic, Engine};
 use super::{ScriptResult, from_vec3, number, to_vec3};
 use crate::host::event::GameEvent;
 use crate::host::handles::{Game, PlayerHandle};
+
+fn apply_damage(g: &Game, victim: usize, amount: f32) -> ScriptResult<bool> {
+    let mut core = g.core();
+    if core.sim.map().get_player(victim).is_none() {
+        return Err(format!("no such player {victim}").into());
+    }
+
+    let request = match core.active_damage {
+        Some(request) => request,
+        None => {
+            let cause = if core.take_pending_blast_damage(victim, amount) {
+                DamageCause::Blast
+            } else {
+                DamageCause::World
+            };
+            let request = DamageRequest {
+                victim,
+                attacker: None,
+                amount,
+                cause,
+            };
+            core.sim_events.push(qf_sim::sim::SimEvent::Damage(request));
+            request
+        }
+    };
+    let died = core
+        .sim
+        .apply_player_damage(victim, amount)
+        .expect("player existence checked above");
+    if died {
+        core.sim_events.push(qf_sim::sim::SimEvent::Killed {
+            victim,
+            attacker: request.attacker,
+            cause: request.cause,
+        });
+    }
+    Ok(died)
+}
 
 pub(super) fn register_player_api(engine: &mut Engine) {
     engine.register_fn(
@@ -139,19 +177,7 @@ pub(super) fn register_player_api(engine: &mut Engine) {
         |g: &mut Game, id: i64, amount: Dynamic| -> ScriptResult<bool> {
             let slot = usize::try_from(id).map_err(|_| format!("no such player {id}"))?;
             let amount = number(&amount)?;
-            let mut core = g.core();
-            let died = core
-                .sim
-                .apply_player_damage(slot, amount)
-                .ok_or_else(|| format!("no such player {id}"))?;
-            if died && let Some(request) = core.active_damage {
-                core.sim_events.push(qf_sim::sim::SimEvent::Killed {
-                    victim: slot,
-                    attacker: request.attacker,
-                    cause: request.cause,
-                });
-            }
-            Ok(died)
+            apply_damage(g, slot, amount)
         },
     );
     engine.register_fn(
@@ -323,19 +349,7 @@ pub(super) fn register_player_api(engine: &mut Engine) {
         |g: &mut Game, player: PlayerHandle, amount: Dynamic| -> ScriptResult<bool> {
             g.player_handle_mut(player, |_| {})?;
             let amount = number(&amount)?;
-            let mut core = g.core();
-            let died = core
-                .sim
-                .apply_player_damage(usize::from(player.0), amount)
-                .ok_or_else(|| format!("no such player {}", player.0))?;
-            if died && let Some(request) = core.active_damage {
-                core.sim_events.push(qf_sim::sim::SimEvent::Killed {
-                    victim: usize::from(player.0),
-                    attacker: request.attacker,
-                    cause: request.cause,
-                });
-            }
-            Ok(died)
+            apply_damage(g, usize::from(player.0), amount)
         },
     );
     engine.register_fn("stat", |g: &mut Game, player: PlayerHandle, name: &str| {

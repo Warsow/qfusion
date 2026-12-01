@@ -171,6 +171,44 @@ fn scripts_fire_map_use_chains_and_see_them_as_events() {
 }
 
 #[test]
+fn direct_host_damage_records_world_damage_and_killed_once() {
+    let mut host = host(1);
+    let id = host.add_player(Team::Alpha).unwrap();
+
+    host.damage(id, None, 1000.0).unwrap();
+
+    let events = host.take_sim_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                qf_sim::sim::SimEvent::Damage(qf_sim::combat::DamageRequest {
+                    victim,
+                    attacker: None,
+                    cause: qf_sim::combat::DamageCause::World,
+                    ..
+                }) if *victim == id
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                qf_sim::sim::SimEvent::Killed {
+                    victim,
+                    attacker: None,
+                    cause: qf_sim::combat::DamageCause::World,
+                } if *victim == id
+            ))
+            .count(),
+        1
+    );
+}
+#[test]
 fn engine_discovers_map_explosives_with_legacy_defaults() {
     let entities = [
         relay(&[
@@ -859,7 +897,59 @@ fn teleporting_slot_zero_telefrags_the_other_slot() {
 }
 
 #[test]
-fn script_kill_entity_dispatches_damage_and_records_killed_synchronously() {
+fn lethal_radius_damage_emits_blast_damage_and_killed_events() {
+    let script = r#"
+fn init(g) {}
+fn tick(g) {
+    for hit in g.radius_damage([0.0, 0.0, 32.0], 100.0, 1000.0, false) {
+        this.on_damage(g, hit.victim, -1, hit.amount);
+    }
+}
+fn on_damage(g, victim, attacker, amount) {
+    g.apply_damage(victim, amount);
+}
+"#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    host.set_alive(0, true);
+    host.set_player_motion(0, Vec3::new(0.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+
+    host.tick().unwrap();
+
+    assert!(!host.player(0).alive);
+    let events = host.take_sim_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                qf_sim::sim::SimEvent::Damage(qf_sim::combat::DamageRequest {
+                    victim: 0,
+                    attacker: None,
+                    cause: qf_sim::combat::DamageCause::Blast,
+                    ..
+                })
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                qf_sim::sim::SimEvent::Killed {
+                    victim: 0,
+                    attacker: None,
+                    cause: qf_sim::combat::DamageCause::Blast,
+                }
+            ))
+            .count(),
+        1
+    );
+}
+#[test]
+fn script_target_kill_without_activator_does_not_kill_slot_zero() {
     let kill = relay(&[("classname", "target_kill")]);
     let script = damage_script("if g.now() == 8 { g.use_entity(0); }");
     let mut host = model_host(&script, &[kill], Arc::new(Floor));
@@ -867,32 +957,26 @@ fn script_kill_entity_dispatches_damage_and_records_killed_synchronously() {
 
     host.tick().unwrap();
 
-    let damage = host
-        .take_events()
-        .into_iter()
-        .find(|event| event.kind == "damage")
-        .expect("use_entity damage callback in the same tick");
-    assert_eq!(damage.int("victim"), Some(0));
-    assert!(!host.player(0).alive);
-    assert!(host.take_sim_events().iter().any(|event| matches!(
+    assert!(
+        host.take_events()
+            .iter()
+            .all(|event| event.kind != "damage")
+    );
+    assert!(host.player(0).alive);
+    assert!(host.take_sim_events().iter().all(|event| !matches!(
         event,
-        qf_sim::sim::SimEvent::Killed {
-            victim: 0,
-            attacker: None,
-            cause: qf_sim::combat::DamageCause::World,
-        }
+        qf_sim::sim::SimEvent::Damage(_) | qf_sim::sim::SimEvent::Killed { .. }
     )));
 }
-
 #[test]
-fn script_killbox_dispatches_all_players_in_slot_order_synchronously() {
+fn script_killbox_kills_only_the_player_inside_its_volume() {
     let killbox = relay(&[("classname", "func_killbox"), ("model", "*1")]);
     let script = damage_script("if g.now() == 8 { g.use_entity(0); }");
     let mut host = model_host(&script, &[killbox], Arc::new(Floor));
     host.add_player(Team::Alpha).unwrap();
     host.add_player(Team::Alpha).unwrap();
-    host.set_player_motion(0, Vec3::new(-25.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
-    host.set_player_motion(1, Vec3::new(25.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(0, Vec3::new(-200.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
+    host.set_player_motion(1, Vec3::new(0.0, 0.0, 24.0), Vec3::ZERO, 0.0, 0.0);
 
     host.tick().unwrap();
 
@@ -904,10 +988,10 @@ fn script_killbox_dispatches_all_players_in_slot_order_synchronously() {
         .collect();
     assert_eq!(
         victims,
-        [0, 1],
-        "killbox damage is synchronous and slot ordered"
+        [1],
+        "killbox selects the overlapping slot synchronously"
     );
-    assert!(!host.player(0).alive);
+    assert!(host.player(0).alive);
     assert!(!host.player(1).alive);
     let killed: Vec<_> = host
         .take_sim_events()
@@ -921,9 +1005,26 @@ fn script_killbox_dispatches_all_players_in_slot_order_synchronously() {
             _ => None,
         })
         .collect();
-    assert_eq!(killed, [0, 1]);
+    assert_eq!(killed, [1]);
 }
 
+#[test]
+fn stale_bomb_site_index_getter_returns_a_script_error() {
+    let script = r#"
+fn init(g) {
+    g.add_bomb_site("A", [0.0, 0.0, 0.0], [], []);
+    let site = g.bomb_sites()[0];
+    g.clear_bomb_sites();
+    let index = site.index;
+}
+fn tick(g) {}
+"#;
+    let error = match GameHost::new(script, Arc::new(Floor), &[], &[], None, 1) {
+        Ok(_) => panic!("stale site handle unexpectedly remained valid"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("no such bomb site 0"));
+}
 #[test]
 fn entity_handles_use_catalog_order_and_typed_fields() {
     let entities = [

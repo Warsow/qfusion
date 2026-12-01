@@ -19,9 +19,9 @@
 //! - The local player is the only activator. Player-dependent uses
 //!   (`target_kill`, `target_teleporter`) act only while a player is present,
 //!   so they are lost during a [`MapEntities::think`] without one.
-//! - `KillBox` takes the other solid players from [`MapEntities::set_occupants`]
-//!   and reports every overlap as a [`TriggerEvent::Telefrag`]; the world-solid
-//!   early-out of the legacy box trace is not ported.
+//! - `KillBox` reports overlapping registered players by slot plus the occupants
+//!   from [`MapEntities::set_occupants`] as [`TriggerEvent::Telefrag`]; the
+//!   world-solid early-out of the legacy box trace is not ported.
 //! - No health, team, race or `trigger_relay` RANDOM logic: damage and kills
 //!   are reported as events, `START_OFF` volumes stay off until used.
 //! - Thinks run at the start of the tick's touch pass rather than later in
