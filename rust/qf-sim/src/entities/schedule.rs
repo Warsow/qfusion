@@ -142,6 +142,7 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<pickups::HasActivePickups>();
     world.init_resource::<super::objectives::ActiveTimerCount>();
     world.insert_resource(players::MovementLock(true));
+    super::logic::install(world);
     super::weapons::install(world);
 
     let mut schedule = Schedule::new(MapTick);

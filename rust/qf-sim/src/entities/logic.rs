@@ -17,6 +17,32 @@ use super::components::{
 use super::parse::seconds_to_ms;
 use super::{BrushModels, Destination, TriggerEvent, Victim};
 
+type TouchQuery = (
+    Entity,
+    &'static LumpIndex,
+    &'static Volume,
+    &'static Enabled,
+);
+
+#[derive(Resource)]
+pub(super) struct LogicQueries {
+    thinks: QueryState<(Entity, &'static Think, Option<&'static LumpIndex>)>,
+    touches: QueryState<TouchQuery, With<TouchKind>>,
+    due_scratch: Vec<(i64, usize, u64, Entity, ThinkKind)>,
+    touch_scratch: Vec<(usize, Entity)>,
+}
+
+pub(super) fn install(world: &mut World) {
+    let thinks = QueryState::new(world);
+    let touches = QueryState::new(world);
+    world.insert_resource(LogicQueries {
+        thinks,
+        touches,
+        due_scratch: Vec::new(),
+        touch_scratch: Vec::new(),
+    });
+}
+
 fn emit(world: &mut World, event: TriggerEvent) {
     world.resource_mut::<Outbox>().events.push(event);
 }
@@ -373,23 +399,28 @@ fn kill_box(world: &mut World, source: usize, mins: Vec3, maxs: Vec3, include_pl
 /// Runs due thinks in (time, lump, entity) order.
 pub(super) fn run_thinks(world: &mut World) {
     let time_ms = now(world);
-    let mut query = world.query::<(Entity, &Think, Option<&LumpIndex>)>();
-    let mut due: Vec<(i64, usize, u64, Entity, ThinkKind)> = query
-        .iter(world)
-        .filter(|(_, think, _)| think.due_ms <= time_ms)
-        .map(|(entity, think, lump)| {
-            (
-                think.due_ms,
-                lump.map_or(usize::MAX, |l| l.0),
-                entity.to_bits(),
-                entity,
-                think.kind,
-            )
-        })
-        .collect();
-    due.sort_unstable_by_key(|&(due_ms, lump, bits, ..)| (due_ms, lump, bits));
+    let mut due = world.resource_scope(|world, mut queries: Mut<LogicQueries>| {
+        let mut due = std::mem::take(&mut queries.bypass_change_detection().due_scratch);
+        due.extend(
+            queries
+                .thinks
+                .iter(world)
+                .filter(|(_, think, _)| think.due_ms <= time_ms)
+                .map(|(entity, think, lump)| {
+                    (
+                        think.due_ms,
+                        lump.map_or(usize::MAX, |l| l.0),
+                        entity.to_bits(),
+                        entity,
+                        think.kind,
+                    )
+                }),
+        );
+        due.sort_unstable_by_key(|&(due_ms, lump, bits, ..)| (due_ms, lump, bits));
+        due
+    });
 
-    for (.., entity, kind) in due {
+    for (.., entity, kind) in due.drain(..) {
         // A previous think may have freed the entity or rescheduled it.
         if world
             .get::<Think>(entity)
@@ -403,37 +434,55 @@ pub(super) fn run_thinks(world: &mut World) {
             world.despawn(entity);
         }
     }
-}
 
+    due.clear();
+    world
+        .resource_mut::<LogicQueries>()
+        .bypass_change_detection()
+        .due_scratch = due;
+}
 /// `G_PMoveTouchTriggers`: touch search over the box swept before the tick's thinks
 /// ran, then the touches in entity number order.
 pub(super) fn touch_pass(world: &mut World, models: &dyn BrushModels, swept: (Vec3, Vec3)) {
     let time_ms = now(world);
-    // The candidate list is built before any touch runs, as in the legacy game.
-    let (mins, maxs) = swept;
-    let mut query =
-        world.query_filtered::<(Entity, &LumpIndex, &Volume, &Enabled), With<TouchKind>>();
-    let mut candidates: Vec<(usize, Entity)> = query
-        .iter(world)
-        .filter(|(_, _, volume, enabled)| {
-            enabled.0
-                && (0..3).all(|axis| {
-                    mins[axis] <= volume.absmax[axis] && maxs[axis] >= volume.absmin[axis]
-                })
-                // Model 0 marks a plain box volume (door and plat triggers).
-                && (volume.model == 0
-                    || models.box_touches_model(volume.model, volume.origin, mins, maxs))
-        })
-        .map(|(entity, lump, ..)| (lump.0, entity))
-        .collect();
-    candidates.sort_unstable();
-    world.resource_mut::<PendingTouches>().0 = candidates.into_iter().map(|(_, e)| e).collect();
 
-    for entity in std::mem::take(&mut world.resource_mut::<PendingTouches>().0) {
+    let (mins, maxs) = swept;
+    let mut pending = world.resource_scope(|world, mut queries: Mut<LogicQueries>| {
+        let mut candidates = std::mem::take(&mut queries.bypass_change_detection().touch_scratch);
+        candidates.clear();
+        candidates.extend(
+            queries
+                .touches
+                .iter(world)
+                .filter(|(_, _, volume, enabled)| {
+                    enabled.0
+                        && (0..3).all(|axis| {
+                            mins[axis] <= volume.absmax[axis] && maxs[axis] >= volume.absmin[axis]
+                        })
+                        // Model 0 marks a plain box volume (door and plat triggers).
+                        && (volume.model == 0
+                            || models.box_touches_model(volume.model, volume.origin, mins, maxs))
+                })
+                .map(|(entity, lump, ..)| (lump.0, entity)),
+        );
+        candidates.sort_unstable();
+
+        let mut pending = std::mem::take(&mut world.resource_mut::<PendingTouches>().0);
+        pending.clear();
+        pending.extend(candidates.iter().map(|(_, entity)| *entity));
+
+        candidates.clear();
+        queries.bypass_change_detection().touch_scratch = candidates;
+        pending
+    });
+
+    for entity in pending.drain(..) {
         touch_entity(world, entity, time_ms);
     }
-}
 
+    pending.clear();
+    world.resource_mut::<PendingTouches>().0 = pending;
+}
 fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
     let Some(kind) = world.get::<TouchKind>(entity).copied() else {
         return;

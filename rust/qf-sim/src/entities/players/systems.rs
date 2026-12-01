@@ -135,12 +135,6 @@ pub(crate) fn step_walking_players(world: &mut World) {
             match result {
                 Ok(outcome) => {
                     if world.get_entity(entity).is_ok() {
-                        if let Some(mut w) = world.get_mut::<Walker>(entity) {
-                            w.0 = walker.clone();
-                        }
-                        if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
-                            lt.0 = Some(outcome);
-                        }
                         for &touched in &walker.touched {
                             if solid.is_player_entity(touched) {
                                 continue;
@@ -148,6 +142,12 @@ pub(crate) fn step_walking_players(world: &mut World) {
                             if let Ok(lump) = usize::try_from(touched) {
                                 movers::touched_by_player(world, lump, time_ms);
                             }
+                        }
+                        if let Some(mut w) = world.get_mut::<Walker>(entity) {
+                            w.0 = walker;
+                        }
+                        if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
+                            lt.0 = Some(outcome);
                         }
                     }
                 }
