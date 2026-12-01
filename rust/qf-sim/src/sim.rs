@@ -345,11 +345,11 @@ impl Sim {
         self.map.push_weapon_input(slot, input);
     }
 
-    pub fn inventory(&mut self, slot: u8) -> Option<&crate::combat::Inventory> {
+    pub fn inventory(&self, slot: u8) -> Option<&crate::combat::Inventory> {
         self.map.inventory(slot)
     }
 
-    pub fn player_health_armor(&mut self, slot: u8) -> Option<(f32, f32)> {
+    pub fn player_health_armor(&self, slot: u8) -> Option<(f32, f32)> {
         self.map.player_health_armor(slot)
     }
 
@@ -424,7 +424,7 @@ impl Sim {
         self.map.set_noclip(slot, noclip);
     }
 
-    pub fn noclip(&mut self, slot: u8) -> bool {
+    pub fn noclip(&self, slot: u8) -> bool {
         self.map.noclip(slot)
     }
 
@@ -450,7 +450,7 @@ impl Sim {
         std::mem::take(&mut self.events)
     }
 
-    pub fn view(&mut self) -> SimView {
+    pub fn view(&self) -> SimView {
         let players = self
             .map
             .player_slots()

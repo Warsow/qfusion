@@ -61,13 +61,13 @@ impl MapEntities {
             .map(|inventory| inventory.into_inner())
     }
 
-    pub fn inventory(&mut self, slot: u8) -> Option<&Inventory> {
-        let entity = players::entity_of(&mut self.world, slot)?;
+    pub fn inventory(&self, slot: u8) -> Option<&Inventory> {
+        let entity = players::roster_entity(&self.world, usize::from(slot))?;
         self.world.get::<Inventory>(entity)
     }
 
-    pub fn player_health_armor(&mut self, slot: u8) -> Option<(f32, f32)> {
-        let entity = players::entity_of(&mut self.world, slot)?;
+    pub fn player_health_armor(&self, slot: u8) -> Option<(f32, f32)> {
+        let entity = players::roster_entity(&self.world, usize::from(slot))?;
         let health = self.world.get::<Health>(entity)?.0;
         let armor = self.world.get::<players::Armor>(entity)?.0;
         Some((health, armor))
@@ -142,8 +142,8 @@ impl MapEntities {
         }
     }
 
-    pub fn noclip(&mut self, slot: u8) -> bool {
-        players::entity_of(&mut self.world, slot)
+    pub fn noclip(&self, slot: u8) -> bool {
+        players::roster_entity(&self.world, usize::from(slot))
             .and_then(|entity| self.world.get::<players::Noclip>(entity))
             .is_some_and(|n| n.0)
     }
@@ -172,14 +172,14 @@ impl MapEntities {
     }
 
     /// Movement state of the player of `slot`.
-    pub fn player(&mut self, slot: u8) -> Option<&WalkPlayer> {
-        let entity = players::entity_of(&mut self.world, slot)?;
+    pub fn player(&self, slot: u8) -> Option<&WalkPlayer> {
+        let entity = players::roster_entity(&self.world, usize::from(slot))?;
         self.world.get::<players::Walker>(entity).map(|w| &w.0)
     }
 
     /// What the last tick fed to and got back from `pmove` for `slot`.
-    pub fn last_outcome(&mut self, slot: u8) -> Option<&TickOutcome> {
-        let entity = players::entity_of(&mut self.world, slot)?;
+    pub fn last_outcome(&self, slot: u8) -> Option<&TickOutcome> {
+        let entity = players::roster_entity(&self.world, usize::from(slot))?;
         self.world.get::<players::LastTick>(entity)?.0.as_ref()
     }
 

@@ -8,7 +8,7 @@ use qf_sim::combat::weapons::WeaponId;
 use qf_sim::value::Value;
 use rhai::{Dynamic, Engine, EvalAltResult, Map};
 
-use super::core::Game;
+use super::core::{EntHandle, Game, PlayerHandle};
 use super::event::{GameEvent, value_from_dynamic};
 
 pub(super) type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
@@ -105,78 +105,9 @@ pub(super) fn export_entity(entity: &Entity, models: &[Model]) -> Map {
     map
 }
 
-fn field_number(entity: &Map, key: &str, default: f64) -> f64 {
-    entity
-        .get(key)
-        .and_then(|v| v.clone().into_string().ok())
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-}
-
-/// The `target_explosion` / `func_explosive` entities named `target`, as blast
-/// descriptions (`origin`, `radius`, `damage`, `delay` in ms) in map order. Defaults
-/// follow the legacy `G_Spawn` rules: radius falls back to `dmg + 100`, damage is at least 1.
-fn map_explosives(entities: &[Dynamic], target: &str) -> rhai::Array {
-    let mut blasts = rhai::Array::new();
-    for (lump_index, entity) in entities.iter().enumerate() {
-        let Some(entity) = entity.read_lock::<Map>() else {
-            continue;
-        };
-        let text = |key: &str| entity.get(key).and_then(|v| v.clone().into_string().ok());
-        let (Some(name), Some(class)) = (text("targetname"), text("classname")) else {
-            continue;
-        };
-        if name != target {
-            continue;
-        }
-        let mut damage = field_number(&entity, "dmg", 0.0);
-        let mut radius = field_number(&entity, "radius", 0.0);
-        if radius <= 0.0 {
-            radius = damage + 100.0;
-        }
-        let delay = field_number(&entity, "delay", 0.0);
-        damage = damage.max(1.0);
-        let class_lower = class.to_ascii_lowercase();
-        let origin = match class_lower.as_str() {
-            "target_explosion" => entity
-                .get("origin")
-                .and_then(|v| v.clone().into_array().ok()),
-            "func_explosive" => entity
-                .get("bounds")
-                .and_then(|v| v.clone().try_cast::<Map>())
-                .and_then(|b| {
-                    let mins = b.get("mins")?.clone().into_array().ok()?;
-                    let maxs = b.get("maxs")?.clone().into_array().ok()?;
-                    let centre = |i: usize| -> Option<Dynamic> {
-                        let (lo, hi) =
-                            (mins.get(i)?.as_float().ok()?, maxs.get(i)?.as_float().ok()?);
-                        Some(Dynamic::from_float((lo + hi) * 0.5))
-                    };
-                    Some(vec![centre(0)?, centre(1)?, centre(2)?])
-                }),
-            _ => None,
-        };
-        let Some(origin) = origin else { continue };
-        let mut blast = Map::new();
-        blast.insert("origin".into(), Dynamic::from(origin));
-        blast.insert("radius".into(), Dynamic::from_float(radius));
-        blast.insert("damage".into(), Dynamic::from_float(damage));
-        blast.insert(
-            "delay".into(),
-            Dynamic::from((delay * 1000.0).round() as i64),
-        );
-        if class_lower == "func_explosive" {
-            blast.insert("mover".into(), Dynamic::from(lump_index as i64));
-        }
-        blasts.push(Dynamic::from(blast));
-    }
-    blasts
-}
-
 pub(super) fn register_api(engine: &mut Engine) {
     engine.register_fn("explosives", |g: &mut Game, target: &str| {
-        map_explosives(&g.core().entities, target)
+        g.core().catalog.map_explosives(target)
     });
     engine.register_type_with_name::<Game>("Game");
     engine.register_fn("now", |g: &mut Game| g.core().now_ms() as i64);
@@ -186,7 +117,7 @@ pub(super) fn register_api(engine: &mut Engine) {
         }
         Ok(g.core().sim.map_mut().script_rng_below(count as usize) as i64)
     });
-    engine.register_fn("entities", |g: &mut Game| g.core().entities.clone());
+    engine.register_fn("entities", |g: &mut Game| g.core().catalog.entities());
     engine.register_fn(
         "set_world_model",
         |g: &mut Game,
@@ -645,6 +576,390 @@ pub(super) fn register_api(engine: &mut Engine) {
             fields,
         });
     });
+    engine.register_type_with_name::<PlayerHandle>("Player");
+    engine.register_type_with_name::<EntHandle>("Ent");
+    engine.register_get("id", |player: &mut PlayerHandle| -> ScriptResult<i64> {
+        Game.with_core(|core| {
+            if usize::from(player.0) < core.sim.map().player_count() {
+                Ok(i64::from(player.0))
+            } else {
+                Err(format!("no such player {}", player.0).into())
+            }
+        })
+    });
+    engine.register_fn("==", |a: PlayerHandle, b: PlayerHandle| a == b);
+    engine.register_fn("!=", |a: PlayerHandle, b: PlayerHandle| a != b);
+    engine.register_fn("==", |player: &mut PlayerHandle, id: i64| {
+        i64::from(player.0) == id
+    });
+    engine.register_fn("!=", |player: &mut PlayerHandle, id: i64| {
+        i64::from(player.0) != id
+    });
+    engine.register_fn("==", |id: i64, player: PlayerHandle| {
+        id == i64::from(player.0)
+    });
+    engine.register_fn("!=", |id: i64, player: PlayerHandle| {
+        id != i64::from(player.0)
+    });
+    engine.register_fn(
+        "player",
+        |g: &mut Game, id: i64| -> ScriptResult<PlayerHandle> {
+            let count = g.core().sim.map().player_count();
+            let id = usize::try_from(id).map_err(|_| format!("no such player {id}"))?;
+            if id >= count {
+                return Err(format!("no such player {id}").into());
+            }
+            let slot = u8::try_from(id).map_err(|_| format!("no such player {id}"))?;
+            Ok(PlayerHandle(slot))
+        },
+    );
+    engine.register_fn("players", |g: &mut Game| -> rhai::Array {
+        let count = g.core().sim.map().player_count();
+        (0..count)
+            .filter_map(|id| u8::try_from(id).ok())
+            .map(PlayerHandle)
+            .map(Dynamic::from)
+            .collect()
+    });
+    engine.register_fn(
+        "entity",
+        |g: &mut Game, index: i64| -> ScriptResult<EntHandle> {
+            let index = usize::try_from(index).map_err(|_| format!("no such entity {index}"))?;
+            if index >= g.core().catalog.len() {
+                return Err(format!("no such entity {index}").into());
+            }
+            Ok(EntHandle(index))
+        },
+    );
+    engine.register_fn("entity_count", |g: &mut Game| g.core().catalog.len() as i64);
+    engine.register_fn("entities_by_classname", |g: &mut Game, classname: &str| {
+        g.core()
+            .catalog
+            .by_classname(classname)
+            .into_iter()
+            .map(EntHandle)
+            .map(Dynamic::from)
+            .collect::<rhai::Array>()
+    });
+    engine.register_fn(
+        "entities_by_targetname",
+        |g: &mut Game, targetname: &str| {
+            g.core()
+                .catalog
+                .by_targetname(targetname)
+                .into_iter()
+                .map(EntHandle)
+                .map(Dynamic::from)
+                .collect::<rhai::Array>()
+        },
+    );
+    engine.register_get("index", |entity: &mut EntHandle| -> ScriptResult<i64> {
+        Game.with_core(|core| {
+            core.catalog
+                .get(entity.0)
+                .map(|entry| entry.index as i64)
+                .ok_or_else(|| format!("no such entity {}", entity.0).into())
+        })
+    });
+    for (getter, key) in [
+        ("classname", "classname"),
+        ("angle", "angle"),
+        ("target", "target"),
+        ("targetname", "targetname"),
+        ("spawnflags", "spawnflags"),
+    ] {
+        engine.register_get(
+            getter,
+            move |entity: &mut EntHandle| -> ScriptResult<Dynamic> {
+                Game.with_core(|core| {
+                    let entry = core
+                        .catalog
+                        .get(entity.0)
+                        .ok_or_else(|| format!("no such entity {}", entity.0))?;
+                    Ok(entry
+                        .property(key)
+                        .map_or(Dynamic::UNIT, |value| Dynamic::from(value.to_owned())))
+                })
+            },
+        );
+    }
+    engine.register_get(
+        "origin",
+        |entity: &mut EntHandle| -> ScriptResult<Dynamic> {
+            Game.with_core(|core| {
+                let entry = core
+                    .catalog
+                    .get(entity.0)
+                    .ok_or_else(|| format!("no such entity {}", entity.0))?;
+                Ok(entry
+                    .origin
+                    .map_or(Dynamic::UNIT, |value| Dynamic::from(from_vec3(value))))
+            })
+        },
+    );
+    engine.register_get(
+        "angles",
+        |entity: &mut EntHandle| -> ScriptResult<Dynamic> {
+            Game.with_core(|core| {
+                let entry = core
+                    .catalog
+                    .get(entity.0)
+                    .ok_or_else(|| format!("no such entity {}", entity.0))?;
+                Ok(entry
+                    .angles
+                    .map_or(Dynamic::UNIT, |value| Dynamic::from(from_vec3(value))))
+            })
+        },
+    );
+    engine.register_get(
+        "bounds",
+        |entity: &mut EntHandle| -> ScriptResult<Dynamic> {
+            Game.with_core(|core| {
+                let entry = core
+                    .catalog
+                    .get(entity.0)
+                    .ok_or_else(|| format!("no such entity {}", entity.0))?;
+                let Some(bounds) = entry.bounds else {
+                    return Ok(Dynamic::UNIT);
+                };
+                let mut map = Map::new();
+                map.insert("mins".into(), Dynamic::from(from_vec3(bounds.mins)));
+                map.insert("maxs".into(), Dynamic::from(from_vec3(bounds.maxs)));
+                Ok(Dynamic::from(map))
+            })
+        },
+    );
+    engine.register_fn(
+        "prop",
+        |entity: &mut EntHandle, key: &str| -> ScriptResult<Dynamic> {
+            Game.with_core(|core| {
+                let entry = core
+                    .catalog
+                    .get(entity.0)
+                    .ok_or_else(|| format!("no such entity {}", entity.0))?;
+                Ok(entry.rhai_property(key))
+            })
+        },
+    );
+    engine.register_fn(
+        "use_entity",
+        |g: &mut Game, entity: EntHandle| -> ScriptResult<bool> {
+            let index = g.entity_index(entity)?;
+            let mut core = g.core();
+            let now = core.now_ms() as i64;
+            let fired = core.sim.map_mut().activate(index, now);
+            core.forward_map_events();
+            Ok(fired)
+        },
+    );
+    engine.register_fn(
+        "fire_targets",
+        |g: &mut Game, entity: EntHandle| -> ScriptResult<bool> {
+            let index = g.entity_index(entity)?;
+            let mut core = g.core();
+            let now = core.now_ms() as i64;
+            let fired = core.sim.map_mut().use_targets_of(index, now);
+            core.forward_map_events();
+            Ok(fired)
+        },
+    );
+    engine.register_fn(
+        "destroy_explosive",
+        |g: &mut Game, entity: EntHandle| -> ScriptResult<bool> {
+            let index = g.entity_index(entity)?;
+            let mut core = g.core();
+            let destroyed = core.sim.map_mut().destroy_explosive(index);
+            core.forward_map_events();
+            Ok(destroyed)
+        },
+    );
+    engine.register_fn("team", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| p.team.index() as i64)
+    });
+    engine.register_fn(
+        "set_team",
+        |g: &mut Game, player: PlayerHandle, team: i64| -> ScriptResult<()> {
+            let team = Team::from_index(team).ok_or("team must be 0, 1, or 2")?;
+            g.player_handle_mut(player, |p| {
+                p.team = team;
+                if team.is_spectator() {
+                    p.alive = false;
+                    p.health = 0.0;
+                    p.armor = 0.0;
+                    p.inventory.clear();
+                }
+            })?;
+            let mut core = g.core();
+            core.sim.set_noclip(player.0, team.is_spectator());
+            if team.is_spectator() {
+                core.sim.set_alive(player.0, false);
+            }
+            Ok(())
+        },
+    );
+    engine.register_fn("is_spectator", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| p.team.is_spectator())
+    });
+    engine.register_fn("alive", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| p.alive)
+    });
+    engine.register_fn("health", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| f64::from(p.health))
+    });
+    engine.register_fn(
+        "set_health",
+        |g: &mut Game, player: PlayerHandle, value: Dynamic| -> ScriptResult<()> {
+            let value = number(&value)?;
+            g.player_handle_mut(player, |p| p.health = value)
+        },
+    );
+    engine.register_fn("armor", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| f64::from(p.armor))
+    });
+    engine.register_fn(
+        "set_armor",
+        |g: &mut Game, player: PlayerHandle, value: Dynamic| -> ScriptResult<()> {
+            let value = number(&value)?;
+            g.player_handle_mut(player, |p| p.armor = value)
+        },
+    );
+    engine.register_fn("origin", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| from_vec3(p.origin))
+    });
+    engine.register_fn("velocity", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| from_vec3(p.velocity))
+    });
+    engine.register_fn("forward", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| from_vec3(p.forward()))
+    });
+    engine.register_fn(
+        "spawn_at",
+        |g: &mut Game,
+         player: PlayerHandle,
+         origin: rhai::Array,
+         yaw: Dynamic|
+         -> ScriptResult<()> {
+            let origin = to_vec3(&origin)?;
+            let yaw = number(&yaw)?;
+            g.player_handle_mut(player, |p| {
+                p.alive = true;
+                p.give_inventory();
+                p.origin = origin;
+                p.velocity = Vec3::ZERO;
+                p.yaw = yaw;
+                p.pitch = 0.0;
+            })?;
+            {
+                let mut core = g.core();
+                core.sim.set_noclip(player.0, false);
+                core.sim
+                    .map_mut()
+                    .set_player_motion(player.0, origin, Vec3::ZERO, yaw, 0.0);
+                let fields = [
+                    ("player".to_owned(), Value::Int(i64::from(player.0))),
+                    ("origin".to_owned(), Value::Vec3(origin)),
+                    ("yaw".to_owned(), Value::Float(f64::from(yaw))),
+                ]
+                .into_iter()
+                .collect();
+                core.events.push(GameEvent {
+                    kind: "spawn".into(),
+                    fields,
+                });
+            }
+            Ok(())
+        },
+    );
+    engine.register_fn("ghost", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| {
+            p.alive = false;
+            p.health = 0.0;
+        })
+    });
+    engine.register_fn(
+        "apply_damage",
+        |g: &mut Game, player: PlayerHandle, amount: Dynamic| -> ScriptResult<bool> {
+            g.player_handle_mut(player, |_| {})?;
+            let amount = number(&amount)?;
+            let mut core = g.core();
+            let died = core
+                .sim
+                .apply_player_damage(usize::from(player.0), amount)
+                .ok_or_else(|| format!("no such player {}", player.0))?;
+            if died && let Some(request) = core.active_damage {
+                core.sim_events.push(qf_sim::sim::SimEvent::Killed {
+                    victim: usize::from(player.0),
+                    attacker: request.attacker,
+                    cause: request.cause,
+                });
+            }
+            Ok(died)
+        },
+    );
+    engine.register_fn("stat", |g: &mut Game, player: PlayerHandle, name: &str| {
+        g.player_handle_mut(player, |p| p.stats.get(name).copied().unwrap_or(0))
+    });
+    engine.register_fn(
+        "set_stat",
+        |g: &mut Game, player: PlayerHandle, name: &str, value: i64| {
+            g.player_handle_mut(player, |p| {
+                p.stats.insert(name.to_owned(), value);
+            })
+        },
+    );
+    engine.register_fn("clear_weapons", |g: &mut Game, player: PlayerHandle| {
+        g.player_handle_mut(player, |p| p.inventory.clear())
+    });
+    engine.register_fn(
+        "give_weapon",
+        |g: &mut Game, player: PlayerHandle, name: &str, ammo: i64| -> ScriptResult<()> {
+            let weapon =
+                WeaponId::from_name(name).ok_or_else(|| format!("no such weapon {name}"))?;
+            g.player_handle_mut(player, |p| {
+                p.inventory.give_weapon(weapon, ammo.max(0) as u32);
+            })
+        },
+    );
+    engine.register_fn(
+        "select_weapon",
+        |g: &mut Game, player: PlayerHandle, name: &str| -> ScriptResult<bool> {
+            let weapon =
+                WeaponId::from_name(name).ok_or_else(|| format!("no such weapon {name}"))?;
+            g.player_handle_mut(player, |p| p.inventory.request_select(weapon))
+        },
+    );
+    engine.register_fn(
+        "weapon",
+        |g: &mut Game, player: PlayerHandle| -> ScriptResult<String> {
+            g.player_handle_mut(player, |p| {
+                p.inventory
+                    .selected()
+                    .map_or_else(String::new, |w| w.def().short_name.to_owned())
+            })
+        },
+    );
+    engine.register_fn(
+        "ammo",
+        |g: &mut Game, player: PlayerHandle, name: &str| -> ScriptResult<i64> {
+            let weapon =
+                WeaponId::from_name(name).ok_or_else(|| format!("no such weapon {name}"))?;
+            g.player_handle_mut(player, |p| i64::from(p.inventory.ammo(weapon)))
+        },
+    );
+    engine.register_fn(
+        "set_noclip",
+        |g: &mut Game, player: PlayerHandle, enabled: bool| -> ScriptResult<()> {
+            g.player_handle_mut(player, |_| {})?;
+            g.core().sim.set_noclip(player.0, enabled);
+            Ok(())
+        },
+    );
+    engine.register_fn(
+        "set_infinite_ammo",
+        |g: &mut Game, player: PlayerHandle, enabled: bool| -> ScriptResult<()> {
+            g.player_handle_mut(player, |p| p.inventory.set_infinite_ammo(enabled))
+        },
+    );
     engine.register_fn(
         "to_num",
         |text: &str, default: Dynamic| -> ScriptResult<f64> {

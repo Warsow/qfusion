@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use qf_content::bsp::Model;
 use qf_content::bsp::entities::Entity;
 use qf_game::GameHost;
 use qf_math::Vec3;
@@ -921,4 +922,129 @@ fn script_killbox_dispatches_all_players_in_slot_order_synchronously() {
         })
         .collect();
     assert_eq!(killed, [0, 1]);
+}
+
+#[test]
+fn entity_handles_use_catalog_order_and_typed_fields() {
+    let entities = [
+        relay(&[
+            ("classname", "target_relay"),
+            ("targetname", "Source"),
+            ("target", "Destination"),
+            ("origin", "1 2 3"),
+            ("model", "*0"),
+            ("custom", "value"),
+        ]),
+        relay(&[
+            ("classname", "target_relay"),
+            ("targetname", "Destination"),
+            ("origin", "4 5 6"),
+        ]),
+        relay(&[("classname", "Other"), ("targetname", "Source")]),
+    ];
+    let models = [Model {
+        mins: [-1.0, -2.0, -3.0],
+        maxs: [4.0, 5.0, 6.0],
+        first_face: 0,
+        num_faces: 0,
+        first_brush: 0,
+        num_brushes: 0,
+    }];
+    let script = r#"
+        fn init(g) {
+            let class = g.entities_by_classname("TARGET_RELAY");
+            let targets = g.entities_by_targetname("sOuRcE");
+            let first = class[0];
+            g.emit("catalog", #{
+                count: class.len(), first: first.index, second: class[1].index,
+                target0: targets[0].index, target1: targets[1].index,
+                classname: first.classname, origin: first.origin,
+                mins: first.bounds.mins, maxs: first.bounds.maxs,
+                custom: first.prop("custom"), used: g.use_entity(targets[0])
+            });
+        }
+        fn tick(g) {}
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &entities, &models, None, 1).unwrap();
+    let events = host.take_events();
+    let catalog = events.iter().find(|event| event.kind == "catalog").unwrap();
+    assert_eq!(catalog.int("count"), Some(2));
+    assert_eq!(catalog.int("first"), Some(0));
+    assert_eq!(catalog.int("second"), Some(1));
+    assert_eq!(catalog.int("target0"), Some(0));
+    assert_eq!(catalog.int("target1"), Some(2));
+    assert_eq!(catalog.text("classname"), Some("target_relay"));
+    assert_eq!(catalog.vec3("origin"), Some(Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!(catalog.vec3("mins"), Some(Vec3::new(-1.0, -2.0, -3.0)));
+    assert_eq!(catalog.vec3("maxs"), Some(Vec3::new(4.0, 5.0, 6.0)));
+    assert_eq!(catalog.text("custom"), Some("value"));
+    assert_eq!(catalog.fields.get("used"), Some(&Value::Bool(true)));
+    let use_event = events.iter().find(|event| event.kind == "use").unwrap();
+    assert_eq!(use_event.int("source"), Some(0));
+    assert_eq!(use_event.int("target"), Some(1));
+}
+
+#[test]
+fn player_handles_validate_and_preserve_integer_compatibility() {
+    let script = r#"
+        fn init(g) {}
+        fn on_player_joined(g, id) {
+            let player = g.player(id);
+            g.set_health(player, 77.0);
+            g.emit("player", #{
+                count: g.players().len(), id: player.id, same: player == 0,
+                reverse: 0 == player, team: g.team(player), origin: g.origin(player)
+            });
+        }
+        fn tick(g) { g.player(99); }
+    "#;
+    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 2).unwrap();
+    host.add_player(Team::Alpha).unwrap();
+    assert_eq!(host.player(0).health, 77.0);
+    let event = host
+        .take_events()
+        .into_iter()
+        .find(|event| event.kind == "player")
+        .unwrap();
+    assert_eq!(event.int("count"), Some(1));
+    assert_eq!(event.int("id"), Some(0));
+    assert_eq!(event.fields.get("same"), Some(&Value::Bool(true)));
+    assert_eq!(event.fields.get("reverse"), Some(&Value::Bool(true)));
+    assert_eq!(event.vec3("origin"), Some(Vec3::ZERO));
+
+    assert!(host.tick().is_err());
+    assert_eq!(host.faults(), 1);
+    let faults = host.take_events();
+    assert!(faults.iter().any(|event| {
+        event.kind == "script_fault"
+            && event
+                .text("message")
+                .is_some_and(|m| m.contains("no such player 99"))
+    }));
+}
+
+#[test]
+fn host_scope_is_restored_after_fault_and_between_nested_hosts() {
+    let faulty = r#"
+        fn init(g) {}
+        fn tick(g) { g.emit("before", #{}); throw "fault"; }
+    "#;
+    let healthy = r#"
+        fn init(g) {}
+        fn tick(g) { g.emit("healthy", #{ count: g.player_count() }); }
+    "#;
+    let mut first = GameHost::new(faulty, Arc::new(Floor), &[], &[], None, 3).unwrap();
+    assert!(first.tick().is_err());
+    let mut second = GameHost::new(healthy, Arc::new(Floor), &[], &[], None, 4).unwrap();
+    second.tick().unwrap();
+    assert_eq!(second.now_ms(), qf_game::TICK_MS);
+    assert!(
+        second
+            .take_events()
+            .iter()
+            .any(|event| event.kind == "healthy" && event.int("count") == Some(0))
+    );
+    assert_eq!(first.now_ms(), qf_game::TICK_MS);
+    assert!(first.tick().is_err());
+    assert_eq!(first.faults(), 2);
 }

@@ -232,7 +232,7 @@ pub(super) fn player_count(world: &World) -> usize {
     })
 }
 
-fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
+pub(super) fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
     let entity = world
         .get_resource::<SlotIndex>()?
         .0

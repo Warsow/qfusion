@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use qf_content::assets::{AssetManager, AssetReference};
 use qf_content::bsp::entities::Entity;
@@ -23,8 +23,9 @@ use qf_sim::sim::{Sim, SimEvent, SimView};
 use qf_sim::value::Value;
 use rhai::{AST, CallFnOptions, Dynamic, Engine, FuncArgs, Map, Scope};
 
-use self::api::{export_entity, register_api};
-use self::core::Core;
+use self::api::register_api;
+use self::catalog::EntityCatalog;
+use self::core::{Core, HostScope};
 use self::event::value_from_dynamic;
 use self::sandbox::{sandboxed_engine, script_error};
 use self::world::ModelBounds;
@@ -33,12 +34,13 @@ pub const TICK_MS: u64 = 8;
 const MAX_DAMAGE_DISPATCHES: usize = 4096;
 
 mod api;
+mod catalog;
 mod core;
 mod event;
 mod sandbox;
 mod world;
 
-pub use core::Game;
+pub use core::{EntHandle, Game, PlayerHandle};
 pub use event::{GameError, GameEvent};
 pub use sandbox::MAX_HOOK_OPERATIONS;
 pub use world::{GameModels, GameWorld, OwnedBspWorld};
@@ -55,7 +57,7 @@ enum DamageDispatch {
 
 /// A loaded gametype running against one map.
 pub struct GameHost {
-    game: Game,
+    core: Core,
     engine: Engine,
     ast: AST,
     hooks: BTreeSet<String>,
@@ -193,13 +195,10 @@ impl GameHost {
             seed,
         );
         sim.map_mut().init_roster();
-        let game = Game(Arc::new(Mutex::new(Core {
+        let core = Core {
             sim,
             models: brush,
-            entities: entities
-                .iter()
-                .map(|e| Dynamic::from(export_entity(e, models)))
-                .collect(),
+            catalog: EntityCatalog::new(entities, models),
             world,
             world_bounds: world_bounds.unwrap_or(Bounds {
                 mins: Vec3::splat(-65536.0),
@@ -210,9 +209,9 @@ impl GameHost {
             pending_damage: Vec::new(),
             pending_enemy_damage: Vec::new(),
             active_damage: None,
-        })));
+        };
         let mut host = Self {
-            game,
+            core,
             engine,
             ast,
             hooks,
@@ -227,8 +226,7 @@ impl GameHost {
                 return Err(script_error(format!("script lacks `{required}`")));
             }
         }
-        let g = host.game.clone();
-        host.call("init", (g,)).map(drop)?;
+        host.call("init", (Game,)).map(drop)?;
         host.sync_bomb_world_model();
         Ok(host)
     }
@@ -238,7 +236,7 @@ impl GameHost {
         let result = match self.call_raw(name, args) {
             Ok(result) => result,
             Err(error) => {
-                let mut core = self.game.core();
+                let core = &mut self.core;
                 core.pending_damage.clear();
                 core.pending_enemy_damage.clear();
                 return Err(error);
@@ -261,6 +259,7 @@ impl GameHost {
             .eval_ast(false)
             .bind_this_ptr(&mut self.state);
         self.scope.clear();
+        let _host_scope = HostScope::enter(&mut self.core);
         let result = self.engine.call_fn_with_options::<Dynamic>(
             options,
             &mut self.scope,
@@ -271,7 +270,7 @@ impl GameHost {
         let result = result.map_err(|error| {
             self.faults += 1;
             tracing::warn!(hook = name, error = %error, "gametype hook failed");
-            let mut core = self.game.core();
+            let core = &mut self.core;
             let mut fields = BTreeMap::new();
             fields.insert("hook".into(), Value::Str(name.to_owned()));
             fields.insert("tick".into(), Value::Int((core.now_ms() / TICK_MS) as i64));
@@ -286,17 +285,17 @@ impl GameHost {
     }
 
     fn dispatch_player_damage(&mut self, request: DamageRequest) -> Result<(), GameError> {
-        let previous = self.game.core().active_damage.replace(request);
+        let previous = self.core.active_damage.replace(request);
         let result = self.call_raw(
             "on_damage",
             (
-                self.game.clone(),
+                Game,
                 request.victim as i64,
                 request.attacker.map_or(-1, |attacker| attacker as i64),
                 f64::from(request.amount),
             ),
         );
-        self.game.core().active_damage = previous;
+        self.core.active_damage = previous;
         self.sync_bomb_world_model();
         result.map(drop)
     }
@@ -305,7 +304,7 @@ impl GameHost {
         let mut dispatched = 0;
         loop {
             let (players, enemies) = {
-                let mut core = self.game.core();
+                let core = &mut self.core;
                 (
                     std::mem::take(&mut core.pending_damage),
                     std::mem::take(&mut core.pending_enemy_damage),
@@ -317,7 +316,7 @@ impl GameHost {
             for request in players {
                 dispatched += 1;
                 if dispatched > MAX_DAMAGE_DISPATCHES {
-                    let mut core = self.game.core();
+                    let core = &mut self.core;
                     core.pending_damage.clear();
                     core.pending_enemy_damage.clear();
                     return Err(script_error(
@@ -325,7 +324,7 @@ impl GameHost {
                     ));
                 }
                 if let Err(error) = self.dispatch_player_damage(request) {
-                    let mut core = self.game.core();
+                    let core = &mut self.core;
                     core.pending_damage.clear();
                     core.pending_enemy_damage.clear();
                     return Err(error);
@@ -334,7 +333,7 @@ impl GameHost {
             for (enemy_id, attacker, amount, remaining_health) in enemies {
                 dispatched += 1;
                 if dispatched > MAX_DAMAGE_DISPATCHES {
-                    let mut core = self.game.core();
+                    let core = &mut self.core;
                     core.pending_damage.clear();
                     core.pending_enemy_damage.clear();
                     return Err(script_error(
@@ -344,14 +343,14 @@ impl GameHost {
                 if let Err(error) = self.call_raw(
                     "on_enemy_damage",
                     (
-                        self.game.clone(),
+                        Game,
                         enemy_id as i64,
                         attacker,
                         f64::from(amount),
                         f64::from(remaining_health),
                     ),
                 ) {
-                    let mut core = self.game.core();
+                    let core = &mut self.core;
                     core.pending_damage.clear();
                     core.pending_enemy_damage.clear();
                     return Err(error);
@@ -395,7 +394,7 @@ impl GameHost {
                 }],
             ))
         })();
-        self.game.core().sim.set_dynamic_model(0, spec);
+        self.core.sim.set_dynamic_model(0, spec);
     }
 
     /// Number of hook invocations that errored or overran their budget. A hook fault
@@ -436,10 +435,8 @@ impl GameHost {
         self.hooks = hooks;
         self.faults = 0;
         self.reloads += 1;
-        let result = self
-            .call("on_reload", (self.game.clone(), old_version))
-            .map(drop);
-        self.game.core().sim.map_mut().clear_hud();
+        let result = self.call("on_reload", (Game, old_version)).map(drop);
+        self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         if result.is_ok() {
             tracing::info!(version = self.reloads, "gametype script reloaded");
@@ -454,8 +451,8 @@ impl GameHost {
     }
 
     pub fn start_match(&mut self) -> Result<(), GameError> {
-        let result = self.call("start_match", (self.game.clone(),)).map(drop);
-        self.game.core().sim.map_mut().clear_hud();
+        let result = self.call("start_match", (Game,)).map(drop);
+        self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
@@ -464,7 +461,7 @@ impl GameHost {
     pub fn tick(&mut self) -> Result<(), GameError> {
         profiling::scope!("qf-game::GameHost::tick");
         let damage_dispatches = {
-            let mut core = self.game.core();
+            let core = &mut self.core;
             let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
             for enemy in core.sim.map_mut().enemies() {
                 if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
@@ -531,15 +528,15 @@ impl GameHost {
                 }
             }
         }
-        let result = self.call("tick", (self.game.clone(),)).map(drop);
-        self.game.core().sim.map_mut().clear_hud();
+        let result = self.call("tick", (Game,)).map(drop);
+        self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
 
     pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
         let id = {
-            let mut core = self.game.core();
+            let core = &mut self.core;
             let id = core.sim.map_mut().add_roster_player(team);
             core.sim.add_player(
                 u8::try_from(id).expect("maximum player slot count exceeded"),
@@ -554,22 +551,17 @@ impl GameHost {
             core.sim.set_alive(slot, false);
             id
         };
-        let result = self
-            .call("on_player_joined", (self.game.clone(), id as i64))
-            .map(drop);
-        self.game.core().sim.map_mut().clear_hud();
+        let result = self.call("on_player_joined", (Game, id as i64)).map(drop);
+        self.core.sim.map_mut().clear_hud();
         result?;
         Ok(id)
     }
 
     pub fn change_team(&mut self, id: usize, team: Team) -> Result<(), GameError> {
         let result = self
-            .call(
-                "on_team_change",
-                (self.game.clone(), id as i64, team.index() as i64),
-            )
+            .call("on_team_change", (Game, id as i64, team.index() as i64))
             .map(drop);
-        self.game.core().sim.map_mut().clear_hud();
+        self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
@@ -579,14 +571,9 @@ impl GameHost {
     pub fn command(&mut self, id: usize, name: &str, args: &str) -> Result<bool, GameError> {
         let result = self.call(
             "on_command",
-            (
-                self.game.clone(),
-                id as i64,
-                name.to_owned(),
-                args.to_owned(),
-            ),
+            (Game, id as i64, name.to_owned(), args.to_owned()),
         );
-        self.game.core().sim.map_mut().clear_hud();
+        self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         let handled = result?.as_bool().unwrap_or(false);
         Ok(handled)
@@ -619,7 +606,7 @@ impl GameHost {
             .call(
                 "on_enemy_damage",
                 (
-                    self.game.clone(),
+                    Game,
                     enemy_id as i64,
                     attacker,
                     f64::from(amount),
@@ -649,8 +636,7 @@ impl GameHost {
             return Err(script_error("enemy health must be finite and positive"));
         }
         if !self
-            .game
-            .core()
+            .core
             .sim
             .map_mut()
             .set_enemy_at(id, origin, yaw, health)
@@ -683,7 +669,7 @@ impl GameHost {
             return Err(script_error("enemy model path must not be empty"));
         }
         let skin = skin.filter(|skin| !skin.trim().is_empty());
-        if !self.game.core().sim.map_mut().set_enemy_with_model(
+        if !self.core.sim.map_mut().set_enemy_with_model(
             id,
             origin,
             yaw,
@@ -704,7 +690,7 @@ impl GameHost {
         if !self.enemy_exists(id) {
             return Err(script_error(format!("no such enemy {id}")));
         }
-        self.game.core().sim.map_mut().clear_enemy(id);
+        self.core.sim.map_mut().clear_enemy(id);
         Ok(())
     }
 
@@ -712,24 +698,20 @@ impl GameHost {
         if !self.enemy_exists(id) {
             return Err(script_error(format!("no such enemy {id}")));
         }
-        self.game
-            .core()
-            .sim
-            .map_mut()
-            .set_enemy_visible(id, visible);
+        self.core.sim.map_mut().set_enemy_visible(id, visible);
         Ok(())
     }
 
     pub fn enemy_health(&self, id: u32) -> Option<f32> {
-        self.game.core().sim.map_mut().enemy_health(id)
+        self.core.sim.map().enemy_health(id)
     }
 
     pub fn enemy_alive(&self, id: u32) -> bool {
-        self.game.core().sim.map_mut().enemy_alive(id)
+        self.core.sim.map().enemy_alive(id)
     }
 
     pub fn enemies(&self) -> Vec<qf_sim::entities::EnemyView> {
-        self.game.core().sim.map_mut().enemies()
+        self.core.sim.map().enemies()
     }
 
     pub fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
@@ -752,13 +734,7 @@ impl GameHost {
         if !self.enemy_alive(id) {
             return Ok(false);
         }
-        let remaining = match self
-            .game
-            .core()
-            .sim
-            .map_mut()
-            .apply_enemy_damage(id, amount)
-        {
+        let remaining = match self.core.sim.map_mut().apply_enemy_damage(id, amount) {
             Some(remaining) => remaining,
             None => return Ok(false),
         };
@@ -772,7 +748,7 @@ impl GameHost {
     pub fn apply_weapon_events(&mut self, events: &[WeaponEvent]) -> Result<(), GameError> {
         let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
         {
-            let mut core = self.game.core();
+            let core = &mut self.core;
             for enemy in core.sim.map_mut().enemies() {
                 if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
                     enemy_health.insert(enemy.id, health);
@@ -823,7 +799,7 @@ impl GameHost {
         yaw: f32,
         pitch: f32,
     ) {
-        let mut core = self.game.core();
+        let core = &mut self.core;
         assert!(
             core.sim.map_mut().get_player(id).is_some(),
             "no such player"
@@ -837,31 +813,31 @@ impl GameHost {
 
     pub fn push_input(&mut self, id: usize, command: WalkCommand) {
         if let Ok(slot) = u8::try_from(id) {
-            self.game.core().sim.push_input(slot, command);
+            self.core.sim.push_input(slot, command);
         }
     }
 
     pub fn push_weapon_input(&mut self, id: usize, input: PlayerInput) {
         if let Ok(slot) = u8::try_from(id) {
-            self.game.core().sim.push_weapon_input(slot, input);
+            self.core.sim.push_weapon_input(slot, input);
         }
     }
 
     pub fn set_alive(&mut self, id: usize, alive: bool) {
         if let Ok(slot) = u8::try_from(id) {
-            self.game.core().sim.set_alive(slot, alive);
+            self.core.sim.set_alive(slot, alive);
         }
     }
 
     pub fn set_noclip(&mut self, id: usize, noclip: bool) {
         if let Ok(slot) = u8::try_from(id) {
-            self.game.core().sim.set_noclip(slot, noclip);
+            self.core.sim.set_noclip(slot, noclip);
         }
     }
 
     pub fn noclip(&self, id: usize) -> bool {
         if let Ok(slot) = u8::try_from(id) {
-            let mut core = self.game.core();
+            let core = &self.core;
             core.sim.noclip(slot)
         } else {
             false
@@ -870,20 +846,20 @@ impl GameHost {
 
     pub fn last_outcome(&self, id: usize) -> Option<qf_sim::movement::walk::TickOutcome> {
         let slot = u8::try_from(id).ok()?;
-        let mut core = self.game.core();
-        core.sim.map_mut().last_outcome(slot).cloned()
+        let core = &self.core;
+        core.sim.map().last_outcome(slot).cloned()
     }
 
     pub fn walk(&self, id: usize) -> Option<WalkPlayer> {
         let slot = u8::try_from(id).ok()?;
-        let mut core = self.game.core();
-        core.sim.map_mut().player(slot).cloned()
+        let core = &self.core;
+        core.sim.map().player(slot).cloned()
     }
 
     pub fn select_weapon(&mut self, id: usize, name: &str) -> Result<bool, GameError> {
         let weapon = WeaponId::from_name(name)
             .ok_or_else(|| script_error(format!("no such weapon {name}")))?;
-        let mut core = self.game.core();
+        let core = &mut self.core;
         Ok(core
             .sim
             .map_mut()
@@ -892,73 +868,72 @@ impl GameHost {
     }
     pub fn inventory(&self, id: usize) -> Option<qf_sim::combat::inventory::Inventory> {
         let slot = u8::try_from(id).ok()?;
-        let mut core = self.game.core();
+        let core = &self.core;
         core.sim.inventory(slot).cloned()
     }
 
     pub fn projectiles(&self) -> Vec<Projectile> {
-        let mut core = self.game.core();
-        core.sim.view().projectiles
+        self.core.sim.map().projectiles()
     }
 
     pub fn movers(&self) -> Vec<MoverPose> {
-        self.game.core().sim.map().mover_poses()
+        self.core.sim.map().mover_poses()
     }
 
     pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
-        self.game.core().sim.set_asset_manager(assets);
+        self.core.sim.set_asset_manager(assets);
     }
 
     pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
-        self.game.core().sim.asset_manager()
+        self.core.sim.asset_manager()
     }
 
     pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
-        self.game.core().sim.static_asset_references()
+        self.core.sim.static_asset_references()
     }
 
     pub fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
-        self.game.core().sim.entity_asset_requirements()
+        self.core.sim.entity_asset_requirements()
     }
 
     pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
-        self.game.core().sim.entity_visibility()
+        self.core.sim.entity_visibility()
     }
 
     pub fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
-        self.game.core().sim.dynamic_models()
+        self.core.sim.dynamic_models()
     }
 
     pub fn speaker_sounds(&self) -> Vec<String> {
-        self.game.core().sim.speaker_sounds()
+        self.core.sim.speaker_sounds()
     }
 
     pub fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
-        self.game.core().sim.initial_speaker_events()
+        self.core.sim.initial_speaker_events()
     }
 
     pub fn speaker_warnings(&self) -> Vec<qf_sim::sound::SpeakerWarning> {
-        self.game.core().sim.speaker_warnings().to_vec()
+        self.core.sim.speaker_warnings().to_vec()
     }
 
     pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
-        self.game.core().sim.mover_sound_specs()
+        self.core.sim.mover_sound_specs()
     }
 
     pub fn trace_solid(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> PmTrace {
-        self.game.core().trace(start, mins, maxs, end)
+        self.core.trace(start, mins, maxs, end)
     }
 
-    pub fn view(&mut self) -> SimView {
-        self.game.core().sim.view()
+    pub fn view(&self) -> SimView {
+        self.core.sim.view()
     }
 
     pub fn edit_walk(&mut self, id: usize, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
         let Ok(slot) = u8::try_from(id) else {
             return;
         };
-        let mut core = self.game.core();
-        if let Some(mut walk) = core.sim.map_mut().player(slot).cloned()
+        let core = &mut self.core;
+        if let Some(mut walk) = core.sim.map().player(slot).cloned()
             && edit(&mut walk)
         {
             core.sim.add_player(slot, walk);
@@ -966,25 +941,25 @@ impl GameHost {
     }
 
     pub fn take_events(&mut self) -> Vec<GameEvent> {
-        std::mem::take(&mut self.game.core().events)
+        std::mem::take(&mut self.core.events)
     }
 
     pub fn take_sim_events(&mut self) -> Vec<SimEvent> {
-        std::mem::take(&mut self.game.core().sim_events)
+        std::mem::take(&mut self.core.sim_events)
     }
 
     pub fn movement_locked(&self) -> bool {
-        self.game.core().sim.map_mut().movement_locked()
+        self.core.sim.map().movement_locked()
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.game.core().now_ms()
+        self.core.now_ms()
     }
 
     /// FNV-1a hash of the canonical simulation state and the script's private state.
     /// `GameEvent`s are outputs, not state, and are not hashed.
     pub fn state_hash(&self) -> u64 {
-        let core = self.game.core();
+        let core = &self.core;
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         let mut feed = |bytes: &[u8]| {
             for byte in bytes {
@@ -997,39 +972,30 @@ impl GameHost {
     }
 
     pub fn player(&self, id: usize) -> Player {
-        self.game
-            .core()
+        self.core
             .sim
-            .map_mut()
+            .map()
             .get_player(id)
             .expect("no such player")
             .clone()
     }
 
     pub fn player_count(&self) -> usize {
-        self.game.core().sim.map_mut().player_count()
+        self.core.sim.map().player_count()
     }
 
     /// Gametype-defined HUD values for one player, computed and cached on first access
     /// after a tick or out-of-tick mutation (see the script's `hud` hook).
     pub fn hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
-        if let Some(values) = self.game.core().sim.map_mut().hud(id) {
+        if let Some(values) = self.core.sim.map_mut().hud(id) {
             return Ok(values.clone());
         }
         if !self.hooks.contains("hud") {
-            self.game
-                .core()
-                .sim
-                .map_mut()
-                .publish_hud(id, BTreeMap::new());
+            self.core.sim.map_mut().publish_hud(id, BTreeMap::new());
             return Ok(BTreeMap::new());
         }
         let values = self.compute_hud(id)?;
-        self.game
-            .core()
-            .sim
-            .map_mut()
-            .publish_hud(id, values.clone());
+        self.core.sim.map_mut().publish_hud(id, values.clone());
         Ok(values)
     }
 
@@ -1040,20 +1006,20 @@ impl GameHost {
         id: usize,
         f: impl FnOnce(&BTreeMap<String, Value>) -> R,
     ) -> Result<R, GameError> {
-        if self.game.core().sim.map_mut().hud(id).is_none() {
+        if self.core.sim.map_mut().hud(id).is_none() {
             let values = if self.hooks.contains("hud") {
                 self.compute_hud(id)?
             } else {
                 BTreeMap::new()
             };
-            self.game.core().sim.map_mut().publish_hud(id, values);
+            self.core.sim.map_mut().publish_hud(id, values);
         }
-        let mut core = self.game.core();
+        let core = &mut self.core;
         let map = core.sim.map_mut();
         Ok(f(map.hud(id).expect("HUD cache was populated")))
     }
     fn compute_hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
-        let result = self.call("hud", (self.game.clone(), id as i64))?;
+        let result = self.call("hud", (Game, id as i64))?;
         let map = result.try_cast::<Map>().unwrap_or_default();
         Ok(map
             .iter()
