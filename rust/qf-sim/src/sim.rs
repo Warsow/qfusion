@@ -209,10 +209,6 @@ impl SimLog {
 pub struct Sim {
     map: MapEntities,
     events: Vec<SimEvent>,
-    weapon_events: Vec<WeaponEvent>,
-    trigger_events: Vec<crate::entities::TriggerEvent>,
-    pickup_events: Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
-    sound_events: Vec<crate::sound::SoundEvent>,
     log: Option<SimLog>,
 }
 
@@ -223,10 +219,6 @@ impl Sim {
         Self {
             map,
             events: Vec::new(),
-            weapon_events: Vec::new(),
-            trigger_events: Vec::new(),
-            pickup_events: Vec::new(),
-            sound_events: Vec::new(),
             log: None,
         }
     }
@@ -273,47 +265,7 @@ impl Sim {
     ) -> Result<(), StepError> {
         let time_ms = (self.map.tick() as i64 + 1) * TICK_DURATION.as_millis() as i64;
         let result = self.map.tick_players(collision, models, time_ms);
-        self.events.extend(
-            self.map
-                .take_player_events()
-                .into_iter()
-                .map(SimEvent::from),
-        );
-        self.map.take_weapon_events_into(&mut self.weapon_events);
-        for event in self.weapon_events.drain(..) {
-            let request = match event {
-                WeaponEvent::Damage {
-                    victim,
-                    attacker,
-                    amount,
-                    ..
-                } => self.map.player_damage_request(
-                    victim,
-                    Some(attacker),
-                    amount,
-                    DamageCause::Weapon,
-                ),
-                _ => None,
-            };
-            self.events.push(SimEvent::Weapon(event));
-            self.events.extend(request.map(SimEvent::Damage));
-        }
-        self.map.drain_events_into(&mut self.trigger_events);
-        for event in self.trigger_events.drain(..) {
-            let requests = self.map.damage_requests(&event);
-            self.events.push(SimEvent::Trigger(event));
-            self.events
-                .extend(requests.into_iter().map(SimEvent::Damage));
-        }
-        self.map.drain_pickup_events_into(&mut self.pickup_events);
-        self.events.extend(
-            self.pickup_events
-                .drain(..)
-                .map(|(event, origin)| SimEvent::Pickup { event, origin }),
-        );
-        self.map.drain_sound_events_into(&mut self.sound_events);
-        self.events
-            .extend(self.sound_events.drain(..).map(SimEvent::Sound));
+        self.map.drain_tick_events(&mut self.events);
         result
     }
 

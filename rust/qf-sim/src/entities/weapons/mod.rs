@@ -63,6 +63,12 @@ pub(super) struct ShotIds(pub u32);
 #[derive(Resource, Default)]
 pub(super) struct PendingShots(pub Vec<Projectile>);
 
+#[derive(Resource, Default)]
+pub(super) struct ActiveShotCount(pub usize);
+
+#[derive(Resource, Default)]
+pub(super) struct HasPendingKnockback(pub bool);
+
 pub(super) type TargetQueryData = (
     Entity,
     &'static Hitbox,
@@ -82,6 +88,8 @@ pub(super) type TargetQuery<'w, 's> = Query<'w, 's, TargetQueryData, TargetQuery
 pub(super) fn install(world: &mut World) {
     world.init_resource::<ShotIds>();
     world.init_resource::<PendingShots>();
+    world.init_resource::<ActiveShotCount>();
+    world.init_resource::<HasPendingKnockback>();
 }
 
 pub(super) fn shots(world: &World) -> Vec<Projectile> {
@@ -106,16 +114,6 @@ pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {
         .collect();
     shots.sort_unstable_by_key(|view| view.projectile.id);
     shots
-}
-
-#[allow(clippy::extend_with_drain)]
-pub(super) fn take_events_into(world: &mut World, out: &mut Vec<WeaponEvent>) {
-    out.extend(
-        world
-            .resource_mut::<super::components::Outbox>()
-            .weapons
-            .drain(..),
-    );
 }
 
 pub(super) fn take_events(world: &mut World) -> Vec<WeaponEvent> {

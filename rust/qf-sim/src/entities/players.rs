@@ -68,6 +68,9 @@ pub(super) struct HudState(
 #[derive(Resource, Debug, Default)]
 pub(super) struct SlotIndex(pub Vec<Option<Entity>>);
 
+#[derive(Resource, Debug, Default)]
+pub(super) struct HasNoclipPlayers(pub bool);
+
 pub(super) const SLOT_CAPACITY: usize = 64;
 pub(super) type SlotOrder = [Option<Entity>; SLOT_CAPACITY];
 
@@ -186,6 +189,7 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
         }
     }
     sync_slot_index(world, usize::from(slot), entity);
+    refresh_noclip_players(world);
 }
 
 pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
@@ -219,6 +223,7 @@ pub(super) fn add_roster_player(world: &mut World, team: Team) -> usize {
         PlayerStats::default(),
         Noclip(team.is_spectator()),
     ));
+    refresh_noclip_players(world);
     usize::from(slot)
 }
 
@@ -319,6 +324,7 @@ pub(super) fn with_player_mut<R>(
             entity_mut.insert(hitbox);
         }
     }
+    refresh_noclip_players(world);
     Some(result)
 }
 
@@ -334,7 +340,15 @@ pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
     {
         *entry = None;
     }
+    if removed {
+        refresh_noclip_players(world);
+    }
     removed
+}
+
+pub(super) fn refresh_noclip_players(world: &mut World) {
+    let has_noclip = world.query::<&Noclip>().iter(world).any(|noclip| noclip.0);
+    world.insert_resource(HasNoclipPlayers(has_noclip));
 }
 
 pub(super) fn entity_of(world: &mut World, slot: u8) -> Option<Entity> {

@@ -231,46 +231,55 @@ impl MapEntities {
             .collect()
     }
 
-    /// Takes the events produced since the last call.
-    #[allow(clippy::extend_with_drain)]
-    pub(crate) fn drain_events_into(&mut self, out: &mut Vec<TriggerEvent>) {
+    pub(crate) fn drain_tick_events(&mut self, out: &mut Vec<crate::sim::SimEvent>) {
         out.extend(
-            self.world
-                .resource_mut::<components::Outbox>()
-                .events
-                .drain(..),
+            self.take_player_events()
+                .into_iter()
+                .map(crate::sim::SimEvent::from),
         );
+        let (weapons, events, pickups, sounds) = {
+            let mut outbox = self.world.resource_mut::<components::Outbox>();
+            (
+                std::mem::take(&mut outbox.weapons),
+                std::mem::take(&mut outbox.events),
+                std::mem::take(&mut outbox.pickups),
+                std::mem::take(&mut outbox.sounds),
+            )
+        };
+        for event in weapons {
+            let request = match event {
+                crate::combat::WeaponEvent::Damage {
+                    victim,
+                    attacker,
+                    amount,
+                    ..
+                } => {
+                    self.player_damage_request(victim, Some(attacker), amount, DamageCause::Weapon)
+                }
+                _ => None,
+            };
+            out.push(crate::sim::SimEvent::Weapon(event));
+            out.extend(request.map(crate::sim::SimEvent::Damage));
+        }
+        for event in events {
+            let requests = self.damage_requests(&event);
+            out.push(crate::sim::SimEvent::Trigger(event));
+            out.extend(requests.into_iter().map(crate::sim::SimEvent::Damage));
+        }
+        out.extend(
+            pickups
+                .into_iter()
+                .map(|(event, origin)| crate::sim::SimEvent::Pickup { event, origin }),
+        );
+        out.extend(sounds.into_iter().map(crate::sim::SimEvent::Sound));
     }
 
     pub fn drain_events(&mut self) -> Vec<TriggerEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)
     }
 
-    #[allow(clippy::extend_with_drain)]
-    pub(crate) fn drain_pickup_events_into(
-        &mut self,
-        out: &mut Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
-    ) {
-        out.extend(
-            self.world
-                .resource_mut::<components::Outbox>()
-                .pickups
-                .drain(..),
-        );
-    }
-
     pub fn drain_pickup_events(&mut self) -> Vec<(crate::combat::pickups::PickupEvent, Vec3)> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().pickups)
-    }
-
-    #[allow(clippy::extend_with_drain)]
-    pub(crate) fn drain_sound_events_into(&mut self, out: &mut Vec<crate::sound::SoundEvent>) {
-        out.extend(
-            self.world
-                .resource_mut::<components::Outbox>()
-                .sounds
-                .drain(..),
-        );
     }
 
     pub fn drain_sound_events(&mut self) -> Vec<crate::sound::SoundEvent> {

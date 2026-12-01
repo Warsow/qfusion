@@ -36,6 +36,7 @@ pub fn player_touch_bounds(origin: Vec3) -> Bounds {
 pub enum PickupState {
     Available,
     RespawnAt(u64),
+    Disabled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

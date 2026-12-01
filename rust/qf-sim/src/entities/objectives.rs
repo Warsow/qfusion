@@ -137,9 +137,13 @@ pub(super) struct TimerIds(pub u32);
 #[derive(Resource, Default)]
 pub(super) struct DueTimers(pub Vec<DueTimer>);
 
+#[derive(Resource, Default)]
+pub(super) struct ActiveTimerCount(pub usize);
+
 pub(super) fn step_scheduled_timers(
     level: Res<super::components::Level>,
     mut due: ResMut<DueTimers>,
+    mut active_timers: ResMut<ActiveTimerCount>,
     mut scratch: Local<Vec<(i64, u32, Entity)>>,
     mut commands: Commands,
     timers: Query<(Entity, &TimerId, &ScheduledTimerComp)>,
@@ -166,6 +170,7 @@ pub(super) fn step_scheduled_timers(
         });
         commands.entity(entity).despawn();
     }
+    active_timers.0 -= scratch.len();
 }
 
 pub(super) fn sync_bomb_world_model(

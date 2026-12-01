@@ -13,8 +13,11 @@ use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
 use super::super::schedule::Borrowed;
 use super::fire::{collision_world, fill_target_bounds, target_active, target_of};
-use super::{PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery};
+use super::{
+    ActiveShotCount, HasPendingKnockback, PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery,
+};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_instant_hit(
     targets: &mut TargetQuery<'_, '_>,
     target_order: &[(u8, u32, Entity)],
@@ -22,6 +25,7 @@ pub(super) fn apply_instant_hit(
     weapon: WeaponId,
     direction: Vec3,
     hit: &Hit,
+    pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
     let def = weapon.def();
@@ -33,10 +37,12 @@ pub(super) fn apply_instant_hit(
             let Some(entity) = target_of(target_order, target) else {
                 return;
             };
-            if let Ok((_, _, _, _, _, _, _, knockback)) = targets.get_mut(entity)
+            if def.knockback > 0.0
+                && let Ok((_, _, _, _, _, _, _, knockback)) = targets.get_mut(entity)
                 && let Some(mut knockback) = knockback
             {
                 knockback.0 = knockback_delta(knockback.0, direction, def.knockback);
+                pending_knockback.0 = true;
             }
             events.push(WeaponEvent::Damage {
                 victim,
@@ -110,6 +116,7 @@ pub(super) fn splash_on_targets(
     owner: usize,
     center: Vec3,
     skip: Option<CombatTarget>,
+    pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
     if weapon.def().splash_radius <= 0.0 {
@@ -142,6 +149,7 @@ pub(super) fn splash_on_targets(
                 {
                     knockback.0 =
                         knockback_delta(knockback.0, effect.push_direction, effect.knockback);
+                    pending_knockback.0 = true;
                 }
                 if effect.damage > 0.0 {
                     events.push(WeaponEvent::Damage {
@@ -179,6 +187,7 @@ pub(super) fn detonate_on_targets(
     normal: Vec3,
     direction: Vec3,
     victim: Option<CombatTarget>,
+    pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
     let hit = Hit {
@@ -194,6 +203,7 @@ pub(super) fn detonate_on_targets(
         weapon,
         direction,
         &hit,
+        pending_knockback,
         events,
     );
     splash_on_targets(
@@ -204,6 +214,7 @@ pub(super) fn detonate_on_targets(
         owner,
         point + normal,
         victim,
+        pending_knockback,
         events,
     );
 }
@@ -213,6 +224,8 @@ pub(in crate::entities) fn step_projectiles(
     borrowed: Res<Borrowed>,
     movers: Res<MoverPoseCache>,
     mut pending_shots: ResMut<PendingShots>,
+    mut active_shots: ResMut<ActiveShotCount>,
+    mut pending_knockback: ResMut<HasPendingKnockback>,
     mut outbox: ResMut<Outbox>,
     mut shot_order: Local<Vec<(u32, Entity)>>,
     mut target_order: Local<Vec<(u8, u32, Entity)>>,
@@ -239,6 +252,8 @@ pub(in crate::entities) fn step_projectiles(
     shot_order.clear();
     shot_order.extend(shots.iter().map(|(entity, shot)| (shot.0.id, entity)));
     shot_order.sort_unstable_by_key(|&(id, _)| id);
+    let mut despawned = 0;
+    let mut spawned = 0;
     let spatial = collision_world(&borrowed, &movers);
     let dt_ms = TICK_DURATION.as_millis() as u32;
     for &(_, entity) in shot_order.iter() {
@@ -269,9 +284,11 @@ pub(in crate::entities) fn step_projectiles(
                 normal,
                 direction,
                 victim,
+                &mut pending_knockback,
                 &mut outbox.weapons,
             );
             commands.entity(entity).despawn();
+            despawned += 1;
         }
     }
     pending_shots
@@ -285,6 +302,7 @@ pub(in crate::entities) fn step_projectiles(
                 let assets = ShotAssets::for_weapon(projectile.weapon)
                     .expect("projectile weapon has no asset metadata");
                 commands.spawn((Shot(projectile), assets));
+                spawned += 1;
             }
             ProjectileStepOutcome::Detonate {
                 point,
@@ -301,15 +319,19 @@ pub(in crate::entities) fn step_projectiles(
                 normal,
                 direction,
                 victim,
+                &mut pending_knockback,
                 &mut outbox.weapons,
             ),
         }
     }
+    active_shots.0 = shot_order.len() - despawned + spawned;
 }
 
 pub(in crate::entities) fn apply_knockback(
+    mut pending_knockback: ResMut<HasPendingKnockback>,
     mut players: Query<(&mut Walker, &mut Knockback), With<Slot>>,
 ) {
+    pending_knockback.0 = false;
     if !players
         .iter()
         .any(|(_, knockback)| knockback.0 != Vec3::ZERO)

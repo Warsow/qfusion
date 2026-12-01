@@ -138,6 +138,9 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<Borrowed>();
     world.init_resource::<players::Fault>();
     world.init_resource::<players::SlotIndex>();
+    world.init_resource::<players::HasNoclipPlayers>();
+    world.init_resource::<pickups::HasActivePickups>();
+    world.init_resource::<super::objectives::ActiveTimerCount>();
     world.insert_resource(players::MovementLock(true));
     super::weapons::install(world);
 
@@ -156,7 +159,7 @@ pub(super) fn install(world: &mut World) {
     );
     schedule.add_systems((
         (
-            players::step_noclip_players,
+            players::step_noclip_players.run_if(|noclip: Res<players::HasNoclipPlayers>| noclip.0),
             players::step_walking_players,
             players::sync_player_hitboxes,
         )
@@ -165,19 +168,32 @@ pub(super) fn install(world: &mut World) {
             .in_set(Phase::Movement),
         (
             super::weapons::step_weapon_state_and_fire,
-            super::weapons::step_projectiles,
-            super::weapons::apply_knockback,
-            ApplyDeferred,
+            (super::weapons::step_projectiles, ApplyDeferred)
+                .chain()
+                .run_if(
+                    |shots: Res<super::weapons::ActiveShotCount>,
+                     pending: Res<super::weapons::PendingShots>| {
+                        shots.0 > 0 || !pending.0.is_empty()
+                    },
+                ),
+            super::weapons::apply_knockback
+                .run_if(|pending: Res<super::weapons::HasPendingKnockback>| pending.0),
         )
             .chain()
             .run_if(|run: Res<Run>| run.players)
             .in_set(Phase::Weapons),
         (
             thinks.run_if(|run: Res<Run>| run.thinks || run.touch),
-            pickups::respawn_pickups.run_if(|run: Res<Run>| run.players),
-            pickups::touch_pickups.run_if(|run: Res<Run>| run.players),
+            pickups::respawn_pickups.run_if(
+                |run: Res<Run>, active: Res<pickups::HasActivePickups>| run.players && active.0,
+            ),
+            pickups::touch_pickups.run_if(
+                |run: Res<Run>, active: Res<pickups::HasActivePickups>| run.players && active.0,
+            ),
             touch_pass.run_if(|run: Res<Run>| run.touch),
-            super::objectives::step_scheduled_timers,
+            (super::objectives::step_scheduled_timers, ApplyDeferred)
+                .chain()
+                .run_if(|timers: Res<super::objectives::ActiveTimerCount>| timers.0 > 0),
         )
             .chain()
             .in_set(Phase::Touch),
@@ -189,6 +205,8 @@ pub(super) fn install(world: &mut World) {
             .in_set(Phase::Movers),
         (super::objectives::sync_bomb_world_model, ApplyDeferred)
             .chain()
+            .run_if(|run: Res<Run>| run.players || run.thinks || run.movers)
+            .run_if(|bomb: Res<super::objectives::BombObjective>| bomb.is_changed())
             .in_set(Phase::Objectives),
         finish.in_set(Phase::Finish),
     ));
@@ -199,6 +217,12 @@ pub(super) fn initialize(world: &mut World) {
     let _ = world.try_schedule_scope(MapTick, |world, schedule| {
         let _ = schedule.initialize(world);
     });
+}
+
+/// Allocates one-shot executor state while no gameplay systems are selected.
+pub(super) fn warmup(world: &mut World) {
+    *world.resource_mut::<Run>() = Run::default();
+    world.run_schedule(MapTick);
 }
 
 fn thinks(world: &mut World) {

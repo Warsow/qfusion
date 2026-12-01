@@ -14,7 +14,7 @@ use super::super::components::{Level, Outbox, SimRng};
 use super::super::movers::{MoverPoseCache, MoverWorld};
 use super::super::players::{SlotIndex, Walker};
 use super::super::schedule::Borrowed;
-use super::super::weapons::{PendingShots, ShotIds, TargetQuery, WeaponCmd};
+use super::super::weapons::{HasPendingKnockback, PendingShots, ShotIds, TargetQuery, WeaponCmd};
 use super::projectiles::detonate_on_targets;
 
 fn collect_target_order(
@@ -116,6 +116,7 @@ fn fire_weapon(
     rng: &mut Rng,
     shot_ids: &mut ShotIds,
     pending_shots: &mut PendingShots,
+    pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
     let def = weapon.def();
@@ -147,6 +148,7 @@ fn fire_weapon(
                     spawn_hit.normal,
                     forward,
                     spawn_hit.victim,
+                    pending_knockback,
                     events,
                 );
                 return;
@@ -211,6 +213,7 @@ fn fire_weapon(
                 weapon,
                 direction,
                 hit,
+                pending_knockback,
                 events,
             );
         }
@@ -222,6 +225,7 @@ fn fire_weapon(
                 weapon,
                 direction,
                 &terminal,
+                pending_knockback,
                 events,
             );
         }
@@ -237,6 +241,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     slot_index: Res<SlotIndex>,
     mut shot_ids: ResMut<ShotIds>,
     mut pending_shots: ResMut<PendingShots>,
+    mut pending_knockback: ResMut<HasPendingKnockback>,
     mut outbox: ResMut<Outbox>,
     mut shooter_order: Local<Vec<(u8, Entity)>>,
     mut target_order: Local<Vec<(u8, u32, Entity)>>,
@@ -291,6 +296,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             &mut rng,
             &mut shot_ids,
             &mut pending_shots,
+            &mut pending_knockback,
             &mut outbox.weapons,
         );
     }

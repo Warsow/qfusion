@@ -18,6 +18,7 @@ use crate::value::Value;
 impl MapEntities {
     pub fn set_player(&mut self, slot: u8, player: WalkPlayer) {
         players::spawn(&mut self.world, slot, player);
+        schedule::warmup(&mut self.world);
     }
 
     /// Removes the player of `slot`; returns whether there was one.
@@ -106,6 +107,7 @@ impl MapEntities {
                 players::Noclip(noclip),
                 Damageable(alive && !noclip && !spectator),
             ));
+            players::refresh_noclip_players(&mut self.world);
         }
     }
 
@@ -150,11 +152,6 @@ impl MapEntities {
         players::roster_entity(&self.world, usize::from(slot))
             .and_then(|entity| self.world.get::<players::Noclip>(entity))
             .is_some_and(|n| n.0)
-    }
-
-    /// Weapon events (shots, impacts, damage) since the last call.
-    pub(crate) fn take_weapon_events_into(&mut self, out: &mut Vec<WeaponEvent>) {
-        weapons::take_events_into(&mut self.world, out);
     }
 
     pub fn take_weapon_events(&mut self) -> Vec<WeaponEvent> {
@@ -334,7 +331,9 @@ impl MapEntities {
     }
 
     pub fn add_roster_player(&mut self, team: crate::combat::player::Team) -> usize {
-        players::add_roster_player(&mut self.world, team)
+        let slot = players::add_roster_player(&mut self.world, team);
+        schedule::warmup(&mut self.world);
+        slot
     }
 
     pub fn get_player(&self, slot: usize) -> Option<PlayerView> {

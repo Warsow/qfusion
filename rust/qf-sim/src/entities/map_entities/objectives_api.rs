@@ -3,8 +3,8 @@ use qf_math::{Bounds, Vec3};
 use crate::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
 
 use super::super::objectives::{
-    BombObjective, BombObjectiveState, BombSiteComp, BombSiteSpec, DueTimer, DueTimers,
-    ScheduledTimerComp, ScheduledTimerSpec, SiteIndex, TimerId, TimerIds,
+    ActiveTimerCount, BombObjective, BombObjectiveState, BombSiteComp, BombSiteSpec, DueTimer,
+    DueTimers, ScheduledTimerComp, ScheduledTimerSpec, SiteIndex, TimerId, TimerIds,
 };
 use super::MapEntities;
 use crate::entities::{BrushModels, MoverWorld, movers};
@@ -154,6 +154,7 @@ impl MapEntities {
         }
         self.world.resource_mut::<TimerIds>().0 = 0;
         self.world.resource_mut::<DueTimers>().0.clear();
+        self.world.resource_mut::<ActiveTimerCount>().0 = 0;
     }
 
     pub fn schedule_timer(&mut self, mut spec: ScheduledTimerSpec) -> u32 {
@@ -161,6 +162,7 @@ impl MapEntities {
         self.world.resource_mut::<TimerIds>().0 = id.checked_add(1).expect("timer id overflow");
         spec.id = id;
         self.world.spawn((TimerId(id), ScheduledTimerComp(spec)));
+        self.world.resource_mut::<ActiveTimerCount>().0 += 1;
         id
     }
 

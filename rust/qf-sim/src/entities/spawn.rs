@@ -170,6 +170,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
 
     super::movers::spawn_all(&mut world, lump, models);
     schedule::initialize(&mut world);
+    schedule::warmup(&mut world);
 
     Spawned {
         world,
@@ -203,6 +204,9 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
                     item,
                     state: crate::combat::pickups::PickupState::Available,
                 });
+                self.world
+                    .resource_mut::<super::pickups::HasActivePickups>()
+                    .0 = true;
             }
             return Ok(true);
         }

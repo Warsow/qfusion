@@ -11,6 +11,9 @@ use super::components::{
 };
 use super::players::{Armor, PlayerStats};
 
+#[derive(Resource, Default)]
+pub(super) struct HasActivePickups(pub bool);
+
 pub(super) fn respawn_pickups(
     level: Res<Level>,
     mut outbox: ResMut<Outbox>,
@@ -32,8 +35,10 @@ pub(super) fn respawn_pickups(
     profiling::scope!("qf-sim::schedule::pickups_respawn");
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     scratch.clear();
-    for (entity, lump, _, _, _) in &pickups {
-        scratch.push((lump.0, entity));
+    for (entity, lump, _, pickup, _) in &pickups {
+        if pickup.state != crate::combat::pickups::PickupState::Disabled {
+            scratch.push((lump.0, entity));
+        }
     }
     scratch.sort_unstable_by_key(|&(lump, entity)| (lump, entity));
 
@@ -90,8 +95,10 @@ pub(super) fn touch_pickups(
     player_scratch.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
 
     pickup_scratch.clear();
-    for (entity, lump, _, _, _) in &pickups {
-        pickup_scratch.push((lump.0, entity));
+    for (entity, lump, _, pickup, _) in &pickups {
+        if pickup.state != crate::combat::pickups::PickupState::Disabled {
+            pickup_scratch.push((lump.0, entity));
+        }
     }
     pickup_scratch.sort_unstable_by_key(|&(lump, entity)| (lump, entity));
 

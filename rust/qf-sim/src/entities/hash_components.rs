@@ -133,6 +133,7 @@ pub(super) fn pickup(hash: &mut Fnv, value: &PickupItem) {
             hash.u8(1);
             hash.u64(at);
         }
+        PickupState::Disabled => hash.u8(2),
     }
 }
 

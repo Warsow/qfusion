@@ -7,8 +7,10 @@ pub(super) fn physics_pusher(world: &mut World, ctx: &mut Ctx, team: &[usize], t
     let mut moved: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut blocked = None;
     for &part in team {
-        let m = mv(world, part);
-        if m.velocity.is_zero() && m.avelocity.is_zero() {
+        let m = world
+            .get::<Mover>(mover_entity(world, part))
+            .expect("mover component");
+        if !m.active || (m.velocity.is_zero() && m.avelocity.is_zero() && m.linear.is_none()) {
             continue;
         }
         let amove = m.avelocity * FRAME_S;

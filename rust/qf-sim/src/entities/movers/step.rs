@@ -168,7 +168,10 @@ fn end_func(world: &mut World, i: usize, end: EndFunc) {
 
 fn run_think(world: &mut World, i: usize) {
     let time = now(world);
-    let Some((due, kind)) = mv(world, i).think else {
+    let Some((due, kind)) = world
+        .get::<Mover>(mover_entity(world, i))
+        .and_then(|mover| mover.think)
+    else {
         return;
     };
     if due > time {
