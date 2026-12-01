@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "qfusion simulation: movement, map entities, combat and device-free sound events"
 
+[lints]
+workspace = true
+
 [dependencies]
 clap = { workspace = true }
 qf-content = { path = "../qf-content" }
