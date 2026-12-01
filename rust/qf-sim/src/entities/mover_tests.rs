@@ -1,9 +1,11 @@
 //! Deterministic tests of the brush movers against box worlds.
 
 use super::*;
+use crate::movement::player::NoclipPlayer;
 use crate::movement::pmove::{
     CONTENTS_SOLID, PmTrace, PmoveCommand, PmoveRules, PmoveWorld, pmove_with_touch,
 };
+use crate::movement::walk::WalkPlayer;
 
 struct Models(Vec<(Vec3, Vec3)>);
 
@@ -308,6 +310,48 @@ fn player_standing_on_a_plat_rides_it_up() {
     assert_eq!(rig.ground, Some(1));
 }
 
+#[test]
+fn two_walking_players_are_carried_by_a_plat() {
+    let plat = ent(&[
+        ("classname", "func_plat"),
+        ("model", "*1"),
+        ("height", "100"),
+    ]);
+    let models = Models(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -16.0), Vec3::new(64.0, 64.0, 0.0)),
+    ]);
+    let solids = Solids(vec![(
+        Vec3::new(-4096.0, -4096.0, -364.0),
+        Vec3::new(4096.0, 4096.0, -300.0),
+    )]);
+    let entities = vec![ent(&[("classname", "worldspawn")]), plat];
+    let mut map = MapEntities::spawn(&entities, &models);
+    for (slot, x) in [(0, -40.0), (1, 40.0)] {
+        map.set_player(
+            slot,
+            WalkPlayer::from_noclip(&NoclipPlayer {
+                position: Vec3::new(x, 0.0, -76.0),
+                view_angles: qf_math::ViewAngles::ZERO,
+            }),
+        );
+    }
+
+    for tick in 1..=80 {
+        map.tick_players(&solids, &models, tick * 8)
+            .expect("two players should move");
+    }
+
+    for slot in [0, 1] {
+        let player = map.player(slot).expect("walking player");
+        assert_eq!(player.ground_entity, Some(1));
+        assert!(
+            (player.state.origin[2] - 24.0).abs() < 0.5,
+            "slot {slot} rode up with the plat: {}",
+            player.state.origin[2]
+        );
+    }
+}
 #[test]
 fn rotating_mover_carries_the_player_around_its_axis() {
     let spinner = ent(&[

@@ -150,7 +150,7 @@ pub(super) enum TouchKind {
     Multi {
         not_player: bool,
     },
-    /// Door trigger field or plat centre trigger of the mover at `owner`.
+    /// Door trigger field or plat centre trigger of the mover at stable lump `owner`.
     MoverTrigger {
         owner: usize,
         plat: bool,
@@ -189,7 +189,7 @@ pub(super) enum UseKind {
     },
     /// `use_killbox`.
     Killbox,
-    /// The `use` of the brush mover at this index of the mover list.
+    /// The `use` of the brush mover at this stable lump index.
     Mover(usize),
     Speaker,
 }

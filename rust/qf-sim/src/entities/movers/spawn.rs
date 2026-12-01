@@ -25,7 +25,8 @@ pub(in crate::entities) fn spawn_all(
     lump: &[LumpEntity],
     models: &(impl BrushModels + ?Sized),
 ) {
-    world.insert_resource(Movers::default());
+    world.insert_resource(MoverIndex::default());
+    world.insert_resource(MoverPoseCache::default());
     let mut movers = Vec::new();
     for (index, entity) in lump.iter().enumerate() {
         let Some(Some(ecs)) = world.resource::<Registry>().by_lump.get(index).copied() else {
@@ -54,17 +55,21 @@ pub(in crate::entities) fn spawn_all(
         movers.push(build(ecs, index, kind, model, mins, maxs, entity));
     }
     link_teams(&mut movers);
-    let count = movers.len();
-    for (i, mover) in movers.iter().enumerate() {
-        if mover.can_use {
-            world.entity_mut(mover.entity).insert(UseKind::Mover(i));
+    let mover_lumps: Vec<usize> = movers.iter().map(|mover| mover.lump).collect();
+    for mover in movers {
+        let (entity, lump, can_use) = (mover.entity, mover.lump, mover.can_use);
+        world.entity_mut(entity).insert(mover);
+        if can_use {
+            world.entity_mut(entity).insert(UseKind::Mover(lump));
         }
     }
-    world.resource_mut::<Movers>().list = movers;
+    world.resource_mut::<MoverIndex>().mover_lumps = mover_lumps.clone();
+    refresh_mover_poses(world);
 
-    for i in 0..count {
+    for lump in mover_lumps {
         let (kind, spawnflags, start_open_use) = {
-            let m = &world.resource::<Movers>().list[i];
+            let entity = mover_entity(world, lump);
+            let m = world.get::<Mover>(entity).expect("mover component");
             (
                 m.kind,
                 m.spawnflags,
@@ -72,14 +77,14 @@ pub(in crate::entities) fn spawn_all(
             )
         };
         if kind == MoverKind::Plat {
-            spawn_plat_trigger(world, i, spawnflags);
+            spawn_plat_trigger(world, lump, spawnflags);
         }
         if start_open_use {
-            use_mover(world, i);
+            use_mover(world, lump);
         }
     }
+    refresh_mover_poses(world);
 }
-
 #[allow(clippy::too_many_arguments)]
 fn build(
     entity: Entity,
@@ -130,8 +135,8 @@ fn build(
         decel: 0.0,
         current_speed: 0.0,
         team: source.get("team").map(str::to_owned),
-        leader: 0,
-        next: None,
+        leader_lump: 0,
+        next_lump: None,
         follower: false,
         pushes: true,
         trigger_stamp: i64::MIN / 2,
@@ -300,7 +305,7 @@ fn build(
 fn link_teams(movers: &mut [Mover]) {
     let mut linked = vec![false; movers.len()];
     for i in 0..movers.len() {
-        movers[i].leader = i;
+        movers[i].leader_lump = movers[i].lump;
         if linked[i] || movers[i].team.is_none() {
             continue;
         }
@@ -308,19 +313,25 @@ fn link_teams(movers: &mut [Mover]) {
         for j in i + 1..movers.len() {
             if !linked[j] && movers[j].team == movers[i].team {
                 linked[j] = true;
-                movers[j].leader = i;
+                movers[j].leader_lump = movers[i].lump;
                 movers[j].follower = true;
-                movers[tail].next = Some(j);
+                movers[tail].next_lump = Some(movers[j].lump);
                 tail = j;
             }
         }
     }
 }
 
-fn spawn_plat_trigger(world: &mut World, index: usize, spawnflags: i32) {
-    let m = &world.resource::<Movers>().list[index];
-    let (lump, mins, maxs, lip) = (m.lump, m.mins, m.maxs, m.distance);
-    let travel = (m.start_origin[2] - m.end_origin[2]).max(0.0);
+fn spawn_plat_trigger(world: &mut World, lump: usize, spawnflags: i32) {
+    let (mins, maxs, lip, travel) = {
+        let m = mv(world, lump);
+        (
+            m.mins,
+            m.maxs,
+            m.distance,
+            (m.start_origin[2] - m.end_origin[2]).max(0.0),
+        )
+    };
     let mut tmin = Vec3::new(
         mins[0] + PLAT_TRIGGER_MARGIN,
         mins[1] + PLAT_TRIGGER_MARGIN,
@@ -341,9 +352,8 @@ fn spawn_plat_trigger(world: &mut World, index: usize, spawnflags: i32) {
             tmax[axis] = tmin[axis] + 1.0;
         }
     }
-    spawn_trigger(world, lump, index, tmin, tmax, true);
+    spawn_trigger(world, lump, lump, tmin, tmax, true);
 }
-
 pub(super) fn spawn_trigger(
     world: &mut World,
     lump: usize,

@@ -1,11 +1,11 @@
-use bevy_ecs::prelude::World;
+use bevy_ecs::prelude::*;
 use qf_math::Vec3;
 
 use crate::movement::pmove::{
     CONTENTS_PLAYERCLIP, CONTENTS_SOLID, PmTrace, PmoveState, PmoveWorld,
 };
 
-use super::{BrushModels, MoverPose, Movers, pose_of};
+use super::{BrushModels, LumpIndex, Mover, MoverPose, MoverPoseCache, pose_of};
 
 /// Movement collision with movers added to a static world: every hit by a
 /// mover reports its lump index as the entity number.
@@ -77,26 +77,70 @@ impl PmoveWorld for MoverWorld<'_> {
     }
 }
 
-/// The local player as seen by the pushers.
+/// A player as seen by the pushers.
 pub struct PushedPlayer<'a> {
     pub state: &'a mut PmoveState,
     /// Entity standing on after the last movement command.
     pub ground_entity: Option<i32>,
 }
 
-pub(in crate::entities) fn poses(world: &World) -> Vec<MoverPose> {
-    world
-        .resource::<Movers>()
-        .list
-        .iter()
-        .filter(|m| m.active)
-        .map(|m| MoverPose {
-            entity: m.lump,
-            model: m.model,
-            origin: m.origin,
-            angles: m.angles,
-        })
-        .collect()
+fn active_poses(movers: &[(usize, MoverPose)]) -> impl Iterator<Item = MoverPose> + '_ {
+    movers.iter().map(|(_, pose)| *pose)
 }
 
+pub(in crate::entities) fn refresh_mover_poses(world: &mut World) {
+    let Some(index) = world.get_resource::<super::MoverIndex>() else {
+        return;
+    };
+    let lumps = index.mover_lumps.clone();
+    let mut ordered = Vec::with_capacity(lumps.len());
+    for lump in lumps {
+        let entity = super::mover_entity(world, lump);
+        let mover = world.get::<Mover>(entity).expect("mover component");
+        if mover.active {
+            ordered.push((
+                lump,
+                MoverPose {
+                    entity: lump,
+                    model: mover.model,
+                    origin: mover.origin,
+                    angles: mover.angles,
+                },
+            ));
+        }
+    }
+    ordered.sort_unstable_by_key(|&(lump, _)| lump);
+    world.resource_mut::<MoverPoseCache>().0 = active_poses(&ordered).collect();
+}
+
+pub(in crate::entities) fn sync_mover_poses(
+    mut cache: ResMut<MoverPoseCache>,
+    mut order: Local<Vec<(usize, MoverPose)>>,
+    changed_check: Query<(), Changed<Mover>>,
+    movers: Query<(&LumpIndex, &Mover)>,
+) {
+    profiling::scope!("qf-sim::schedule::mover_poses");
+    if changed_check.is_empty() {
+        return;
+    }
+    order.clear();
+    order.extend(
+        movers
+            .iter()
+            .filter(|(_, mover)| mover.active)
+            .map(|(lump, mover)| {
+                (
+                    lump.0,
+                    MoverPose {
+                        entity: lump.0,
+                        model: mover.model,
+                        origin: mover.origin,
+                        angles: mover.angles,
+                    },
+                )
+            }),
+    );
+    order.sort_unstable_by_key(|&(lump, _)| lump);
+    cache.0 = active_poses(&order).collect();
+}
 // ---------------------------------------------------------------- spawning

@@ -180,7 +180,7 @@ impl MapEntities {
     }
 
     /// One fixed tick of the schedule for every player entity: usercmd movement with
-    /// trigger touching in slot order, then the movers (carrying the lowest slot).
+    /// trigger touching in slot order, then the movers (carrying every walking player).
     pub fn tick_players(
         &mut self,
         collision: &dyn PmoveWorld,

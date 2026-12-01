@@ -9,7 +9,7 @@ use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
 
 use super::super::components::{Knockback, Outbox, Slot};
-use super::super::movers::Movers;
+use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
 use super::super::schedule::Borrowed;
 use super::fire::{collision_world, target_active, target_bounds, target_of};
@@ -211,7 +211,7 @@ pub(super) fn detonate_on_targets(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::entities) fn step_projectiles(
     borrowed: Res<Borrowed>,
-    movers: Res<Movers>,
+    movers: Res<MoverPoseCache>,
     mut pending_shots: ResMut<PendingShots>,
     mut outbox: ResMut<Outbox>,
     mut shot_order: Local<Vec<(u32, Entity)>>,

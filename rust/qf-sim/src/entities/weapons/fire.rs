@@ -11,8 +11,7 @@ use crate::movement::player::TICK_DURATION;
 use crate::rng::Rng;
 
 use super::super::components::{Level, Outbox, SimRng, Slot};
-use super::super::events::MoverPose;
-use super::super::movers::{MoverWorld, Movers};
+use super::super::movers::{MoverPoseCache, MoverWorld};
 use super::super::players::Walker;
 use super::super::schedule::Borrowed;
 use super::super::weapons::{PendingShots, ShotIds, TargetQuery, WeaponCmd};
@@ -98,24 +97,12 @@ fn shooter_alive(targets: &TargetQuery<'_, '_>, entity: Entity) -> bool {
         .is_ok_and(|(_, _, _, _, health, alive, _, _)| alive.0 && health.0 > 0.0)
 }
 
-fn mover_poses(movers: &Movers) -> Vec<MoverPose> {
-    movers
-        .list
-        .iter()
-        .filter(|mover| mover.active)
-        .map(|mover| MoverPose {
-            entity: mover.lump,
-            model: mover.model,
-            origin: mover.origin,
-            angles: mover.angles,
-        })
-        .collect()
+pub(super) fn collision_world<'a>(
+    borrowed: &'a Borrowed,
+    movers: &'a MoverPoseCache,
+) -> MoverWorld<'a> {
+    MoverWorld::new(borrowed.world(), borrowed.models(), movers.0.clone())
 }
-
-pub(super) fn collision_world<'a>(borrowed: &'a Borrowed, movers: &'a Movers) -> MoverWorld<'a> {
-    MoverWorld::new(borrowed.world(), borrowed.models(), mover_poses(movers))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fire_weapon(
     owner: usize,
@@ -251,7 +238,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     level: Res<Level>,
     sim_rng: Res<SimRng>,
     borrowed: Res<Borrowed>,
-    movers: Res<Movers>,
+    movers: Res<MoverPoseCache>,
     mut shot_ids: ResMut<ShotIds>,
     mut pending_shots: ResMut<PendingShots>,
     mut outbox: ResMut<Outbox>,

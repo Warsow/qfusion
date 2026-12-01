@@ -667,7 +667,11 @@ pub(super) fn step_walking_players(world: &mut World) {
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
             let bodies = player_bodies(world);
-            let movers = MoverWorld::new(collision, models, movers::poses(world));
+            let movers = MoverWorld::new(
+                collision,
+                models,
+                world.resource::<movers::MoverPoseCache>().0.clone(),
+            );
             let solid = PlayerWorld {
                 world: &movers,
                 bodies,

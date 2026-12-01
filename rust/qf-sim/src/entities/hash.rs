@@ -14,7 +14,7 @@ use super::components::{
     PickupItem, Placement, Registry, ScriptRng, SpeakerComp, Think, Timing, TouchKind, UseKind,
     Volume,
 };
-use super::movers::Movers;
+use super::movers::{Mover, MoverIndex};
 
 const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -67,8 +67,30 @@ pub(super) fn state_hash(world: &World) -> u64 {
         component::<Volume>(&mut hash, world, entity);
         component::<Timing>(&mut hash, world, entity);
         component::<Enabled>(&mut hash, world, entity);
-        component::<TouchKind>(&mut hash, world, entity);
-        component::<UseKind>(&mut hash, world, entity);
+        match world.get::<TouchKind>(entity) {
+            Some(TouchKind::MoverTrigger { owner, plat }) => {
+                let owner = world
+                    .resource::<MoverIndex>()
+                    .mover_lumps
+                    .binary_search(owner)
+                    .expect("mover index");
+                hash.text(&TouchKind::MoverTrigger { owner, plat: *plat });
+            }
+            Some(value) => hash.text(value),
+            None => hash.bytes(&[0]),
+        }
+        match world.get::<UseKind>(entity) {
+            Some(UseKind::Mover(lump)) => {
+                let index = world
+                    .resource::<MoverIndex>()
+                    .mover_lumps
+                    .binary_search(lump)
+                    .expect("mover index");
+                hash.text(&UseKind::Mover(index));
+            }
+            Some(value) => hash.text(value),
+            None => hash.bytes(&[0]),
+        }
         component::<Think>(&mut hash, world, entity);
         component::<PickupItem>(&mut hash, world, entity);
         component::<EntityVisible>(&mut hash, world, entity);
@@ -176,9 +198,15 @@ pub(super) fn state_hash(world: &World) -> u64 {
         hash.text(&skin.0);
     }
 
-    if let Some(movers) = world.get_resource::<Movers>() {
-        for mover in &movers.list {
-            hash.text(&mover.canonical());
+    if let Some(movers) = world.get_resource::<MoverIndex>() {
+        for &lump in &movers.mover_lumps {
+            let entity = world.resource::<Registry>().by_lump[lump].expect("mover entity");
+            hash.text(
+                &world
+                    .get::<Mover>(entity)
+                    .expect("mover component")
+                    .canonical(&movers.mover_lumps),
+            );
         }
     }
     hash.text(&world.resource::<Occupants>().0);

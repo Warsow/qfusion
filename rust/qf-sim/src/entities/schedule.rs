@@ -17,7 +17,7 @@ use qf_math::Vec3;
 
 use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent};
 
-use super::components::{Outbox, Player};
+use super::components::{Alive, Hitbox, Outbox, Player};
 use super::movers::PushedPlayer;
 use super::{BrushModels, logic, movers, pickups, players};
 
@@ -177,8 +177,11 @@ pub(super) fn install(world: &mut World) {
         )
             .chain()
             .in_set(Phase::Touch),
-        movers_step
-            .run_if(|run: Res<Run>| run.movers)
+        (
+            movers_step.run_if(|run: Res<Run>| run.movers),
+            movers::sync_mover_poses,
+        )
+            .chain()
             .in_set(Phase::Movers),
         finish.in_set(Phase::Finish),
     ));
@@ -204,37 +207,61 @@ fn movers_step(world: &mut World) {
         return;
     }
     let time_ms = world.resource::<super::components::Level>().time_ms;
-    // Only the lowest slot is carried, pushed and crushed by movers.
-    let lead = if world.resource::<Run>().players {
-        players::in_slot_order(world).first().map(|&(_, e)| e)
+    let run_players = world.resource::<Run>().players;
+    let mut frames: Vec<(Entity, PmoveState, Option<i32>)> = if run_players {
+        players::in_slot_order(world)
+            .into_iter()
+            .filter_map(|(_, entity)| {
+                let alive = world.get::<Alive>(entity)?.0;
+                let noclip = world.get::<players::Noclip>(entity)?.0;
+                let spectator = world.get::<players::TeamC>(entity)?.0.is_spectator();
+                if !alive || noclip || spectator {
+                    return None;
+                }
+                let walker = world.get::<players::Walker>(entity)?;
+                Some((entity, walker.0.state, walker.0.ground_entity))
+            })
+            .collect()
     } else {
-        None
-    };
-    let mut frame = match lead {
-        Some(entity) => world
-            .get::<players::Walker>(entity)
-            .map(|w| (w.0.state, w.0.ground_entity)),
-        None => std::mem::take(&mut world.resource_mut::<MoverFrame>().player),
+        std::mem::take(&mut world.resource_mut::<MoverFrame>().player)
+            .map(|(state, ground)| (Entity::PLACEHOLDER, state, ground))
+            .into_iter()
+            .collect()
     };
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
-        let player = frame.as_mut().map(|(state, ground)| PushedPlayer {
-            state,
-            ground_entity: *ground,
-        });
-        movers::step(world, borrowed.models(), borrowed.world(), time_ms, player);
+        let mut pushed: Vec<PushedPlayer<'_>> = frames
+            .iter_mut()
+            .map(|(_, state, ground)| PushedPlayer {
+                state,
+                ground_entity: *ground,
+            })
+            .collect();
+        movers::step(
+            world,
+            borrowed.models(),
+            borrowed.world(),
+            time_ms,
+            &mut pushed,
+        );
     });
-    match lead {
-        Some(entity) => {
-            if let (Some((state, _)), Some(mut walker)) =
-                (frame, world.get_mut::<players::Walker>(entity))
-            {
+    if run_players {
+        for (entity, state, _) in frames {
+            if let Some(mut walker) = world.get_mut::<players::Walker>(entity) {
                 walker.0.state = state;
             }
+            if let Some(mut hitbox) = world.get_mut::<Hitbox>(entity) {
+                hitbox.origin = state.origin;
+                hitbox.mins = state.mins;
+                hitbox.maxs = state.maxs;
+            }
         }
-        None => world.resource_mut::<MoverFrame>().player = frame,
+    } else {
+        world.resource_mut::<MoverFrame>().player = frames
+            .into_iter()
+            .next()
+            .map(|(_, state, ground)| (state, ground));
     }
 }
-
 fn finish(mut run: ResMut<Run>) {
     profiling::scope!("qf-sim::schedule::finish");
     *run = Run::default();

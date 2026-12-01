@@ -6,13 +6,13 @@ use super::*;
 
 fn move_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
     let time = now(world);
-    let current = world.resource::<Movers>().current;
+    let current = world.resource::<MoverIndex>().current_captain;
     let m = mv(world, i);
     m.velocity = Vec3::ZERO;
     m.dest = dest;
     m.end_func = Some(end);
     m.linear = None;
-    let captain = if m.follower { m.leader } else { i };
+    let captain = if m.follower { m.leader_lump } else { i };
     if current == Some(captain) {
         move_begin(world, i);
     } else {
@@ -72,12 +72,12 @@ pub(super) fn linear_position(linear: &Linear, time: i64) -> Vec3 {
 
 fn angle_calc(world: &mut World, i: usize, dest: Vec3, end: EndFunc) {
     let time = now(world);
-    let current = world.resource::<Movers>().current;
+    let current = world.resource::<MoverIndex>().current_captain;
     let m = mv(world, i);
     m.avelocity = Vec3::ZERO;
     m.dest_angles = dest;
     m.end_func = Some(end);
-    let captain = if m.follower { m.leader } else { i };
+    let captain = if m.follower { m.leader_lump } else { i };
     if current == Some(captain) {
         angle_begin(world, i);
     } else {
@@ -254,6 +254,7 @@ pub(in crate::entities) fn use_mover(world: &mut World, i: usize) {
         MoverKind::Explosive => explosive_use(world, i),
         MoverKind::Wall => wall_use(world, i),
     }
+    refresh_mover_poses(world);
 }
 
 fn explosive_use(world: &mut World, i: usize) {
@@ -314,24 +315,32 @@ fn wall_use(world: &mut World, i: usize) {
 /// Immediately destroys/hides the `func_explosive` at lump index `lump` (when a scripted
 /// gametype handles its own blast delay).
 pub(in crate::entities) fn destroy_explosive(world: &mut World, lump: usize) -> bool {
-    let Some(i) = world
-        .resource::<Movers>()
-        .list
-        .iter()
-        .position(|m| m.lump == lump && m.kind == MoverKind::Explosive)
+    let Some(entity) = world
+        .resource::<Registry>()
+        .by_lump
+        .get(lump)
+        .copied()
+        .flatten()
     else {
         return false;
     };
-    explode_mover(world, i);
+    if !world
+        .get::<Mover>(entity)
+        .is_some_and(|mover| mover.kind == MoverKind::Explosive)
+    {
+        return false;
+    }
+    explode_mover(world, lump);
+    refresh_mover_poses(world);
     true
 }
 
 /// Restores `func_explosive` entities to their spawn state at the start of a round.
 pub(in crate::entities) fn reset_explosives(world: &mut World) {
-    let count = world.resource::<Movers>().list.len();
-    for i in 0..count {
-        let (is_explosive, entity, can_use) = {
-            let m = mv(world, i);
+    let movers = world.resource::<MoverIndex>().mover_lumps.clone();
+    for lump in movers {
+        let (entity, can_use) = {
+            let m = mv(world, lump);
             if m.kind != MoverKind::Explosive {
                 continue;
             }
@@ -340,16 +349,15 @@ pub(in crate::entities) fn reset_explosives(world: &mut World) {
             m.max_health = m.initial_max_health;
             m.health = m.initial_max_health;
             m.think = None;
-            (true, m.entity, m.can_use)
+            (m.entity, m.can_use)
         };
-        if is_explosive {
-            if can_use {
-                world.entity_mut(entity).insert(UseKind::Mover(i));
-            } else {
-                world.entity_mut(entity).remove::<UseKind>();
-            }
+        if can_use {
+            world.entity_mut(entity).insert(UseKind::Mover(lump));
+        } else {
+            world.entity_mut(entity).remove::<UseKind>();
         }
     }
+    refresh_mover_poses(world);
 }
 
 fn door_use(world: &mut World, i: usize) {
@@ -510,17 +518,22 @@ pub(in crate::entities) fn trigger_touched(world: &mut World, owner: usize, plat
 
 /// `button_touch`: the player walked into a solid button.
 pub(in crate::entities) fn touched_by_player(world: &mut World, lump: usize, time_ms: i64) {
-    let Some(i) = world
-        .resource::<Movers>()
-        .list
-        .iter()
-        .position(|m| m.lump == lump)
+    let Some(entity) = world
+        .resource::<Registry>()
+        .by_lump
+        .get(lump)
+        .copied()
+        .flatten()
     else {
         return;
     };
-    if mv(world, i).touchable {
+    if world
+        .get::<Mover>(entity)
+        .is_some_and(|mover| mover.touchable)
+    {
         world.resource_mut::<Level>().set_time(time_ms);
-        button_fire(world, i);
+        button_fire(world, lump);
+        refresh_mover_poses(world);
     }
 }
 
@@ -531,15 +544,19 @@ pub(in crate::entities) fn shoot(
     damage: i32,
     time_ms: i64,
 ) -> bool {
-    let Some(i) = world
-        .resource::<Movers>()
-        .list
-        .iter()
-        .position(|m| m.lump == lump)
+    let Some(entity) = world
+        .resource::<Registry>()
+        .by_lump
+        .get(lump)
+        .copied()
+        .flatten()
     else {
         return false;
     };
-    let m = mv(world, i);
+    if world.get::<Mover>(entity).is_none() {
+        return false;
+    }
+    let m = mv(world, lump);
     if m.max_health == 0 {
         return false;
     }
@@ -551,10 +568,11 @@ pub(in crate::entities) fn shoot(
     m.health = m.max_health;
     world.resource_mut::<Level>().set_time(time_ms);
     if is_explosive {
-        explode_mover(world, i);
+        explode_mover(world, lump);
     } else {
-        use_mover(world, i);
+        use_mover(world, lump);
     }
+    refresh_mover_poses(world);
     true
 }
 
@@ -566,29 +584,33 @@ pub(in crate::entities) fn step(
     models: &dyn BrushModels,
     static_world: &dyn PmoveWorld,
     time_ms: i64,
-    player: Option<PushedPlayer<'_>>,
+    players: &mut [PushedPlayer<'_>],
 ) {
     world.resource_mut::<Level>().set_time(time_ms);
     let mut ctx = Ctx {
         models,
         world: static_world,
-        player,
+        players,
     };
     let captains: Vec<usize> = world
-        .resource::<Movers>()
-        .list
+        .resource::<MoverIndex>()
+        .mover_lumps
         .iter()
-        .enumerate()
-        .filter(|(_, m)| !m.follower)
-        .map(|(i, _)| i)
+        .copied()
+        .filter(|&lump| {
+            !world
+                .get::<Mover>(mover_entity(world, lump))
+                .expect("mover component")
+                .follower
+        })
         .collect();
     for captain in captains {
-        world.resource_mut::<Movers>().current = Some(captain);
+        world.resource_mut::<MoverIndex>().current_captain = Some(captain);
         let team = team_of(world, captain);
         for &part in &team {
             run_think(world, part);
         }
         physics_pusher(world, &mut ctx, &team, time_ms);
-        world.resource_mut::<Movers>().current = None;
+        world.resource_mut::<MoverIndex>().current_captain = None;
     }
 }

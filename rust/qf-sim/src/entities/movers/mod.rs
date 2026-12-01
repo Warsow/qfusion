@@ -4,10 +4,9 @@
 //!
 //! Movers are stepped once per 8 ms tick after the player's movement, in the
 //! legacy order: for every team captain in entity order, the thinks of the
-//! whole team run, then the team is pushed along its velocities. Only the local
-//! player can be pushed, ridden on or crushed.
+//! whole team run, then the team is pushed along its velocities. Active walking`n//! players can be pushed, ridden on or crushed.
 
-use bevy_ecs::prelude::{Entity, Resource, World};
+use bevy_ecs::prelude::{Component, Entity, Resource, World};
 use qf_math::{Angles, Bounds, Vec3};
 
 use qf_content::bsp::ModelPose;
@@ -100,7 +99,7 @@ struct Linear {
     duration: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Component)]
 pub(super) struct Mover {
     pub entity: Entity,
     pub lump: usize,
@@ -135,8 +134,8 @@ pub(super) struct Mover {
     decel: f32,
     current_speed: f32,
     team: Option<String>,
-    leader: usize,
-    next: Option<usize>,
+    leader_lump: usize,
+    next_lump: Option<usize>,
     follower: bool,
     pushes: bool,
     trigger_stamp: i64,
@@ -151,36 +150,66 @@ pub(super) struct Mover {
 
 impl Mover {
     /// Debug text without the ECS entity id, which depends on spawn layout.
-    pub(super) fn canonical(&self) -> String {
-        format!(
-            "{:?}",
-            Self {
-                entity: Entity::PLACEHOLDER,
-                ..self.clone()
-            }
-        )
+    pub(super) fn canonical(&self, mover_lumps: &[usize]) -> String {
+        let canonical = Self {
+            entity: Entity::PLACEHOLDER,
+            leader_lump: mover_lumps
+                .binary_search(&self.leader_lump)
+                .expect("mover team leader"),
+            next_lump: self.next_lump.map(|lump| {
+                mover_lumps
+                    .binary_search(&lump)
+                    .expect("mover team follower")
+            }),
+            ..self.clone()
+        };
+
+        format!("{canonical:?}")
+            .replace("leader_lump:", "leader:")
+            .replace("next_lump:", "next:")
     }
 }
 
-/// All movers in lump order, plus the team captain whose frame is running.
+/// Stable mover lookup and the team captain whose frame is running.
 #[derive(Resource, Default)]
-pub(in crate::entities) struct Movers {
-    pub list: Vec<Mover>,
-    current: Option<usize>,
+pub(in crate::entities) struct MoverIndex {
+    pub mover_lumps: Vec<usize>,
+    current_captain: Option<usize>,
 }
 
-fn mv(world: &mut World, index: usize) -> &mut Mover {
-    &mut world.resource_mut::<Movers>().into_inner().list[index]
+fn mover_entity(world: &World, lump: usize) -> Entity {
+    world
+        .resource::<Registry>()
+        .by_lump
+        .get(lump)
+        .copied()
+        .flatten()
+        .unwrap_or_else(|| panic!("mover lump {lump} has no entity"))
+}
+
+fn mv(world: &mut World, lump: usize) -> &mut Mover {
+    let entity = mover_entity(world, lump);
+    world
+        .get_mut::<Mover>(entity)
+        .unwrap_or_else(|| panic!("lump {lump} has no mover component"))
+        .into_inner()
 }
 
 fn now(world: &World) -> i64 {
     world.resource::<Level>().time_ms
 }
 
-fn team_of(world: &World, index: usize) -> Vec<usize> {
-    let movers = world.resource::<Movers>();
-    let mut chain = vec![movers.list[index].leader];
-    while let Some(next) = movers.list[*chain.last().unwrap()].next {
+fn team_of(world: &World, lump: usize) -> Vec<usize> {
+    let leader = world
+        .get::<Mover>(mover_entity(world, lump))
+        .expect("mover component")
+        .leader_lump;
+    let mut chain = vec![leader];
+    while let Some(next) = world
+        .get::<Mover>(mover_entity(world, *chain.last().unwrap()))
+        .expect("mover component")
+        .next_lump
+    {
         chain.push(next);
     }
     chain
@@ -207,10 +236,10 @@ fn abs_bounds(origin: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> Bounds {
     }
 }
 
-struct Ctx<'a, 'b> {
+struct Ctx<'a, 'b, 'p> {
     models: &'a dyn BrushModels,
     world: &'a dyn PmoveWorld,
-    player: Option<PushedPlayer<'b>>,
+    players: &'b mut [PushedPlayer<'p>],
 }
 
 mod push;
@@ -222,5 +251,9 @@ pub(in crate::entities) use self::spawn::spawn_all;
 pub(in crate::entities) use self::step::{
     destroy_explosive, reset_explosives, shoot, step, touched_by_player, trigger_touched, use_mover,
 };
-pub(in crate::entities) use self::world::poses;
 pub use world::{MoverWorld, PushedPlayer};
+
+#[derive(Resource, Default)]
+pub(in crate::entities) struct MoverPoseCache(pub Vec<MoverPose>);
+
+pub(in crate::entities) use self::world::{refresh_mover_poses, sync_mover_poses};
