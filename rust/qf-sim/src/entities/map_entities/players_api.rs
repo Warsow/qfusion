@@ -287,7 +287,7 @@ impl MapEntities {
         let Some(slots) = self.world.get_resource::<players::SlotIndex>() else {
             return Vec::new();
         };
-        let poses = &self.world.resource::<movers::MoverPoseCache>().0;
+        let poses = &self.world.resource::<movers::MoverPoseCache>().poses;
         let world = movers::MoverWorld::new(collision, models, poses);
         let center = bomb.origin + Vec3::new(0.0, 0.0, 8.0);
         slots

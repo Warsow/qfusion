@@ -233,6 +233,9 @@ pub(in crate::entities) use self::step::{
 pub use world::{MoverWorld, PushedPlayer};
 
 #[derive(Resource, Default)]
-pub(in crate::entities) struct MoverPoseCache(pub Vec<MoverPose>);
+pub(in crate::entities) struct MoverPoseCache {
+    pub poses: Vec<MoverPose>,
+    pub refreshed: bool,
+}
 
 pub(in crate::entities) use self::world::{refresh_mover_poses, sync_mover_poses};

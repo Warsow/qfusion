@@ -101,7 +101,7 @@ pub(super) fn collision_world<'a>(
     borrowed: &'a Borrowed,
     movers: &'a MoverPoseCache,
 ) -> MoverWorld<'a> {
-    MoverWorld::new(borrowed.world(), borrowed.models(), &movers.0)
+    MoverWorld::new(borrowed.world(), borrowed.models(), &movers.poses)
 }
 #[allow(clippy::too_many_arguments)]
 fn fire_weapon(

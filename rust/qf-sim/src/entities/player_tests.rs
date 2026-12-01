@@ -9,8 +9,9 @@ impl BrushModels for Models {
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
         match index {
             0 => Some((Vec3::ZERO, Vec3::ZERO)),
-            1 => Some((Vec3::new(-32.0, -32.0, -8.0), Vec3::new(32.0, 32.0, 8.0))),
+            1 => Some((Vec3::new(-32.0, -64.0, -8.0), Vec3::new(32.0, 64.0, 8.0))),
             2 => Some((Vec3::new(200.0, -64.0, 0.0), Vec3::new(232.0, 64.0, 128.0))),
+            3 => Some((Vec3::new(-32.0, -64.0, -32.0), Vec3::new(32.0, 64.0, 32.0))),
             _ => None,
         }
     }
@@ -238,6 +239,56 @@ fn movement_starts_locked() {
     assert!(map.movement_locked());
     map.set_movement_locked(false);
     assert!(!map.movement_locked());
+}
+
+#[test]
+fn next_player_uses_refreshed_pose_cache_after_mover_toggle() {
+    let lump = [
+        ent(&[("classname", "worldspawn"), ("gravity", "800")]),
+        ent(&[
+            ("classname", "trigger_once"),
+            ("model", "*1"),
+            ("origin", "-64 0 24"),
+            ("target", "wall"),
+        ]),
+        ent(&[
+            ("classname", "func_wall"),
+            ("model", "*3"),
+            ("origin", "0 0 24"),
+            ("targetname", "wall"),
+            ("spawnflags", "4"),
+        ]),
+    ];
+    let mut map = MapEntities::spawn(&lump, &Models);
+    let mut player0 = walker();
+    player0.state.origin = Vec3::new(-120.0, -48.0, 24.0);
+    player0.state.velocity = Vec3::new(320.0, 0.0, 0.0);
+    let mut player1 = walker();
+    player1.state.origin = Vec3::new(-120.0, 48.0, 24.0);
+    player1.state.velocity = Vec3::new(320.0, 0.0, 0.0);
+    map.set_player(0, player0);
+    map.set_player(1, player1);
+    let command = WalkCommand {
+        forward: 1.0,
+        ..WalkCommand::default()
+    };
+
+    for tick in 0..160 {
+        map.push_input(0, command);
+        map.push_input(1, command);
+        map.tick_players(&Floor, &Models, (tick as i64 + 1) * 8)
+            .unwrap();
+    }
+
+    assert!(
+        map.mover_poses().is_empty(),
+        "the func_wall should be inactive after Player 0 triggers it"
+    );
+    assert!(
+        map.player(1).unwrap().state.origin[0] > 64.0,
+        "Player 1 collided with stale func_wall poses: x={}",
+        map.player(1).unwrap().state.origin[0]
+    );
 }
 
 #[test]

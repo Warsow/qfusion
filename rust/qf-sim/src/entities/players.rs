@@ -723,7 +723,6 @@ pub(super) fn step_walking_players(world: &mut World) {
     profiling::scope!("qf-sim::schedule::movement");
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let slots = slot_order(world);
-    let poses = std::mem::take(&mut world.resource_mut::<movers::MoverPoseCache>().0);
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         let (models, collision) = (borrowed.models(), borrowed.world());
         for (slot, entity) in slots
@@ -738,6 +737,11 @@ pub(super) fn step_walking_players(world: &mut World) {
             if world.get::<Noclip>(entity).is_some_and(|n| n.0) {
                 continue;
             }
+            let poses = {
+                let mut cache = world.resource_mut::<movers::MoverPoseCache>();
+                cache.bypass_change_detection().refreshed = false;
+                std::mem::take(&mut cache.bypass_change_detection().poses)
+            };
             let command = world
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
@@ -757,21 +761,20 @@ pub(super) fn step_walking_players(world: &mut World) {
             };
             match result {
                 Ok(outcome) => {
-                    if world.get_entity(entity).is_err() {
-                        continue;
-                    }
-                    if let Some(mut w) = world.get_mut::<Walker>(entity) {
-                        w.0 = walker.clone();
-                    }
-                    if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
-                        lt.0 = Some(outcome);
-                    }
-                    for &touched in &walker.touched {
-                        if solid.is_player_entity(touched) {
-                            continue;
+                    if world.get_entity(entity).is_ok() {
+                        if let Some(mut w) = world.get_mut::<Walker>(entity) {
+                            w.0 = walker.clone();
                         }
-                        if let Ok(lump) = usize::try_from(touched) {
-                            movers::touched_by_player(world, lump, time_ms);
+                        if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
+                            lt.0 = Some(outcome);
+                        }
+                        for &touched in &walker.touched {
+                            if solid.is_player_entity(touched) {
+                                continue;
+                            }
+                            if let Ok(lump) = usize::try_from(touched) {
+                                movers::touched_by_player(world, lump, time_ms);
+                            }
                         }
                     }
                 }
@@ -783,12 +786,14 @@ pub(super) fn step_walking_players(world: &mut World) {
                     fault.get_or_insert(error);
                 }
             }
+            {
+                let mut cache = world.resource_mut::<movers::MoverPoseCache>();
+                if !cache.refreshed {
+                    cache.bypass_change_detection().poses = poses;
+                }
+            }
         }
     });
-    let mut cache = world.resource_mut::<movers::MoverPoseCache>();
-    if cache.0.is_empty() {
-        cache.bypass_change_detection().0 = poses;
-    }
 }
 
 /// Synchronizes ECS hitboxes and damageability from the authoritative walk state.

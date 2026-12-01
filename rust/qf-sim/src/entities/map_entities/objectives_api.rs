@@ -104,7 +104,7 @@ impl MapEntities {
         player_origin: Vec3,
     ) -> Option<usize> {
         let mut sites = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
-        let poses = &self.world.resource::<movers::MoverPoseCache>().0;
+        let poses = &self.world.resource::<movers::MoverPoseCache>().poses;
         let world = MoverWorld::new(collision, models, poses);
         let player_bounds = Bounds::at(
             player_origin,

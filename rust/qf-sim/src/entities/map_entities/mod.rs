@@ -341,7 +341,7 @@ impl MapEntities {
 
     /// Current pose of every brush mover, in lump order.
     pub fn mover_poses(&self) -> &[MoverPose] {
-        &self.world.resource::<movers::MoverPoseCache>().0
+        &self.world.resource::<movers::MoverPoseCache>().poses
     }
 
     /// Destroys/hides a `func_explosive` brush model by lump index.

@@ -90,7 +90,11 @@ fn blocked_by_player(world: &mut World, i: usize, victim: Option<u8>) {
 }
 
 fn blocked_at(world: &World, ctx: &Ctx, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
-    let all = MoverWorld::new(ctx.world, ctx.models, &world.resource::<MoverPoseCache>().0);
+    let all = MoverWorld::new(
+        ctx.world,
+        ctx.models,
+        &world.resource::<MoverPoseCache>().poses,
+    );
     let trace = all.trace(origin, mins, maxs, origin, MASK_PLAYERSOLID);
     trace.start_solid || trace.all_solid
 }

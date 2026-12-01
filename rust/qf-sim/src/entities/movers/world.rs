@@ -112,7 +112,8 @@ pub(in crate::entities) fn refresh_mover_poses(world: &mut World) {
     }
     ordered.sort_unstable_by_key(|&(lump, _)| lump);
     if let Some(mut cache) = world.get_resource_mut::<MoverPoseCache>() {
-        cache.0 = active_poses(&ordered).collect();
+        cache.poses = active_poses(&ordered).collect();
+        cache.refreshed = true;
     }
 }
 
@@ -144,6 +145,7 @@ pub(in crate::entities) fn sync_mover_poses(
             }),
     );
     order.sort_unstable_by_key(|&(lump, _)| lump);
-    cache.0 = active_poses(&order).collect();
+    cache.poses = active_poses(&order).collect();
+    cache.refreshed = true;
 }
 // ---------------------------------------------------------------- spawning
