@@ -265,6 +265,7 @@ impl ScriptRng {
 pub(super) struct PlayerPresence {
     pub state: PmoveState,
     pub context: TouchContext,
+    pub slot: Option<u8>,
 }
 
 #[derive(Resource, Default)]

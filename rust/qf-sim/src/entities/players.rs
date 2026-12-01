@@ -338,7 +338,7 @@ pub(super) fn in_slot_order(world: &mut World) -> Vec<(u8, Entity)> {
         .iter(world)
         .map(|(entity, slot)| (slot.0, entity))
         .collect();
-    players.sort_unstable_by_key(|&(slot, _)| slot);
+    players.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
     players
 }
 
@@ -351,7 +351,7 @@ pub(super) fn in_slot_order_ro(world: &World) -> Vec<(u8, Entity)> {
         .iter(world)
         .map(|(entity, slot)| (slot.0, entity))
         .collect();
-    players.sort_unstable_by_key(|&(slot, _)| slot);
+    players.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
     players
 }
 
@@ -359,6 +359,7 @@ pub(super) fn in_slot_order_ro(world: &World) -> Vec<(u8, Entity)> {
 struct TouchHook<'a> {
     world: &'a mut World,
     models: &'a dyn BrushModels,
+    slot: u8,
 }
 
 impl PmoveTouch for TouchHook<'_> {
@@ -372,6 +373,7 @@ impl PmoveTouch for TouchHook<'_> {
         world.resource_mut::<Player>().0 = Some(PlayerPresence {
             state: *state,
             context: *context,
+            slot: Some(self.slot),
         });
         let swept = logic::swept_bounds(state, context.previous_origin);
         logic::run_thinks(world);
@@ -434,19 +436,26 @@ impl PmoveWorld for PlayerWorld<'_> {
 }
 
 fn player_bodies(world: &mut World) -> Vec<PlayerBody> {
-    world
-        .query::<(&Slot, &Walker, &Alive, Option<&Noclip>)>()
+    let mut bodies: Vec<(u8, Entity, PlayerBody)> = world
+        .query::<(Entity, &Slot, &Walker, &Alive, Option<&Noclip>)>()
         .iter(world)
-        .filter(|(_, _, alive, noclip)| alive.0 && noclip.is_none_or(|value| !value.0))
-        .map(|(slot, walker, _, _)| PlayerBody {
-            entity: PLAYER_ENTITY_BASE + i32::from(slot.0),
-            origin: walker.0.state.origin,
-            mins: walker.0.state.mins,
-            maxs: walker.0.state.maxs,
+        .filter(|(_, _, _, alive, noclip)| alive.0 && noclip.is_none_or(|value| !value.0))
+        .map(|(entity, slot, walker, _, _)| {
+            (
+                slot.0,
+                entity,
+                PlayerBody {
+                    entity: PLAYER_ENTITY_BASE + i32::from(slot.0),
+                    origin: walker.0.state.origin,
+                    mins: walker.0.state.mins,
+                    maxs: walker.0.state.maxs,
+                },
+            )
         })
-        .collect()
+        .collect();
+    bodies.sort_unstable_by_key(|&(slot, entity, _)| (slot, entity));
+    bodies.into_iter().map(|(_, _, body)| body).collect()
 }
-
 #[derive(Clone, Copy)]
 struct CollisionPlane {
     normal: Vec3,
@@ -594,56 +603,69 @@ fn support_point(origin: Vec3, mins: Vec3, maxs: Vec3, normal: Vec3) -> Vec3 {
     })
 }
 
-/// The `Movement` system: every player moves once, in slot order.
-pub(super) fn movement(world: &mut World) {
+/// Advances noclip players in ascending slot order without an exclusive world borrow.
+pub(super) fn step_noclip_players(
+    locked: Res<MovementLock>,
+    mut fault: ResMut<Fault>,
+    mut scratch: Local<Vec<(u8, Entity)>>,
+    mut players: Query<(Entity, &Slot, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
+) {
+    profiling::scope!("qf-sim::schedule::noclip");
+    let _ = locked.0;
+    scratch.clear();
+    for (entity, slot, _, noclip, _, _) in &players {
+        if noclip.0 {
+            scratch.push((slot.0, entity));
+        }
+    }
+    scratch.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
+
+    for &(slot, entity) in scratch.iter() {
+        let Ok((_, _, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
+            continue;
+        };
+        let _ = slot;
+        let mut flier = walker.0.to_noclip();
+        let step = flier.step(PlayerCommand {
+            forward: cmd.0.forward,
+            right: cmd.0.right,
+            up: cmd.0.up,
+            view_angles: cmd.0.view_angles,
+        });
+        match step {
+            Ok(()) => {
+                walker.0.state.origin = flier.position;
+                walker.0.state.velocity = Vec3::ZERO;
+                walker.0.view_angles = flier.view_angles;
+                walker.0.ground_entity = None;
+                walker.0.touched.clear();
+                last_tick.0 = None;
+            }
+            Err(error) => {
+                fault.0.get_or_insert(error);
+            }
+        }
+    }
+}
+
+/// Steps walking players in ascending slot order with a mid-move touch hook.
+pub(super) fn step_walking_players(world: &mut World) {
     profiling::scope!("qf-sim::schedule::movement");
     let time_ms = world.resource::<super::components::Level>().time_ms;
     let players = in_slot_order(world);
     world.resource_scope(|world, borrowed: Mut<Borrowed>| {
         let (models, collision) = (borrowed.models(), borrowed.world());
-        for (_, entity) in players {
+        for (slot, entity) in players {
             let Some(Walker(mut walker)) = world.entity_mut(entity).take::<Walker>() else {
                 continue;
             };
+            if world.get::<Noclip>(entity).is_some_and(|n| n.0) {
+                world.entity_mut(entity).insert(Walker(walker));
+                continue;
+            }
             let command = world
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
-            if world.get::<Noclip>(entity).is_some_and(|n| n.0) {
-                let mut flier = walker.to_noclip();
-                let step = flier.step(PlayerCommand {
-                    forward: command.forward,
-                    right: command.right,
-                    up: command.up,
-                    view_angles: command.view_angles,
-                });
-                match step {
-                    Ok(()) => {
-                        walker.state.origin = flier.position;
-                        walker.state.velocity = Vec3::ZERO;
-                        walker.view_angles = flier.view_angles;
-                        walker.ground_entity = None;
-                        walker.touched.clear();
-                        let hitbox = Hitbox {
-                            origin: walker.state.origin,
-                            mins: walker.state.mins,
-                            maxs: walker.state.maxs,
-                        };
-                        world
-                            .entity_mut(entity)
-                            .insert((Walker(walker), hitbox, LastTick(None)));
-                    }
-                    Err(error) => {
-                        let hitbox = Hitbox {
-                            origin: walker.state.origin,
-                            mins: walker.state.mins,
-                            maxs: walker.state.maxs,
-                        };
-                        world.entity_mut(entity).insert((Walker(walker), hitbox));
-                        world.resource_mut::<Fault>().0.get_or_insert(error);
-                    }
-                }
-                continue;
-            }
             let bodies = player_bodies(world);
             let movers = MoverWorld::new(collision, models, movers::poses(world));
             let solid = PlayerWorld {
@@ -651,7 +673,11 @@ pub(super) fn movement(world: &mut World) {
                 bodies,
             };
             let result = {
-                let mut hook = TouchHook { world, models };
+                let mut hook = TouchHook {
+                    world,
+                    models,
+                    slot,
+                };
                 walker.step_with_outcome(&solid, command, Some(&mut hook))
             };
             match result {
@@ -664,24 +690,12 @@ pub(super) fn movement(world: &mut World) {
                             movers::touched_by_player(world, lump, time_ms);
                         }
                     }
-                    let hitbox = Hitbox {
-                        origin: walker.state.origin,
-                        mins: walker.state.mins,
-                        maxs: walker.state.maxs,
-                    };
-                    world.entity_mut(entity).insert((
-                        Walker(walker),
-                        hitbox,
-                        LastTick(Some(outcome)),
-                    ));
+                    world
+                        .entity_mut(entity)
+                        .insert((Walker(walker), LastTick(Some(outcome))));
                 }
                 Err(error) => {
-                    let hitbox = Hitbox {
-                        origin: walker.state.origin,
-                        mins: walker.state.mins,
-                        maxs: walker.state.maxs,
-                    };
-                    world.entity_mut(entity).insert((Walker(walker), hitbox));
+                    world.entity_mut(entity).insert(Walker(walker));
                     let fault = &mut world.resource_mut::<Fault>().0;
                     fault.get_or_insert(error);
                 }
@@ -690,6 +704,29 @@ pub(super) fn movement(world: &mut World) {
     });
 }
 
+/// Synchronizes ECS hitboxes and damageability from the authoritative walk state.
+#[allow(clippy::type_complexity)]
+pub(super) fn sync_player_hitboxes(
+    mut players: Query<
+        (
+            &Walker,
+            &Alive,
+            &Noclip,
+            &TeamC,
+            &mut Hitbox,
+            &mut Damageable,
+        ),
+        With<Slot>,
+    >,
+) {
+    profiling::scope!("qf-sim::schedule::sync_hitboxes");
+    for (walker, alive, noclip, team, mut hitbox, mut damageable) in &mut players {
+        hitbox.origin = walker.0.state.origin;
+        hitbox.mins = walker.0.state.mins;
+        hitbox.maxs = walker.0.state.maxs;
+        damageable.0 = alive.0 && !noclip.0 && !team.0.is_spectator();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
