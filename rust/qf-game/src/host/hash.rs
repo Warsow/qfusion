@@ -30,6 +30,9 @@ impl ScriptHash {
     fn bool(&mut self, value: bool) {
         self.u8(u8::from(value));
     }
+    fn u32(&mut self, value: u32) {
+        self.bytes(&value.to_le_bytes());
+    }
     fn u64(&mut self, value: u64) {
         self.bytes(&value.to_le_bytes());
     }
@@ -56,8 +59,17 @@ impl ScriptHash {
         } else if let Ok(value) = value.as_float() {
             self.u8(3);
             self.f64(value);
+        } else if let Some(value) = value.read_lock::<f32>() {
+            self.u8(16);
+            self.u32(if *value == 0.0 { 0 } else { value.to_bits() });
+        } else if let Some(value) = value.read_lock::<char>() {
+            self.u8(12);
+            self.u64(*value as u64);
         } else if let Some(value) = value.read_lock::<rhai::ImmutableString>() {
             self.u8(4);
+            self.str(&value);
+        } else if let Some(value) = value.read_lock::<String>() {
+            self.u8(17);
             self.str(&value);
         } else if let Some(value) = value.read_lock::<rhai::Array>() {
             self.u8(5);
@@ -89,24 +101,31 @@ impl ScriptHash {
             self.u8(value.0);
         } else if let Some(value) = value.read_lock::<rhai::FnPtr>() {
             self.u8(10);
-            self.str(&format!("{value:?}"));
             self.str(value.fn_name());
-            self.u64(value.curry().len() as u64);
-            for item in value.curry() {
+            let curry_len = value.iter_curry().count();
+            self.u64(curry_len as u64);
+            for item in value.iter_curry() {
                 self.dynamic(item);
             }
         } else if value.read_lock::<Game>().is_some() {
             self.u8(11);
+        } else if let Some(value) = value.read_lock::<rhai::Blob>() {
+            self.u8(13);
+            self.u64(value.len() as u64);
+            self.bytes(&value);
+        } else if let Some(value) = value.read_lock::<std::ops::Range<rhai::INT>>() {
+            self.u8(14);
+            self.i64(value.start);
+            self.i64(value.end);
+        } else if let Some(value) = value.read_lock::<std::ops::RangeInclusive<rhai::INT>>() {
+            self.u8(15);
+            self.i64(*value.start());
+            self.i64(*value.end());
         } else {
-            let value_type = value.type_name();
-            let value_debug = format!("{value:?}");
-            debug_assert!(
-                false,
-                "unsupported Rhai value while hashing: {value_type} = {value_debug}"
+            panic!(
+                "unsupported Rhai Dynamic type in canonical state_hash: {}",
+                value.type_name()
             );
-            self.u8(255);
-            self.str(value_type);
-            self.str(&value_debug);
         }
     }
 }
@@ -150,6 +169,23 @@ mod tests {
         second.add_curry(2_i64.into());
 
         assert_ne!(hash(&Dynamic::from(first)), hash(&Dynamic::from(second)));
+    }
+
+    #[test]
+    fn function_pointer_curried_maps_are_canonical() {
+        let mut first_map = Map::new();
+        first_map.insert("z".into(), 9_i64.into());
+        first_map.insert("a".into(), Dynamic::from(true));
+        let mut second_map = Map::new();
+        second_map.insert("a".into(), Dynamic::from(true));
+        second_map.insert("z".into(), 9_i64.into());
+
+        let mut first = FnPtr::new("callback").unwrap();
+        first.add_curry(Dynamic::from(first_map));
+        let mut second = FnPtr::new("callback").unwrap();
+        second.add_curry(Dynamic::from(second_map));
+
+        assert_eq!(hash(&Dynamic::from(first)), hash(&Dynamic::from(second)));
     }
 
     #[test]
