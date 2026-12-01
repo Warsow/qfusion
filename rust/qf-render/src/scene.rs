@@ -15,6 +15,7 @@ pub struct SceneFrame<'a> {
     pub movers: &'a [MoverPose],
     pub projectiles: &'a [Projectile],
     pub fx: &'a Fx,
+    pub local_player: Option<usize>,
     pub dynamic_lights: &'a [DynamicLight],
     pub view_weapon: Option<&'a ViewWeaponDraw>,
     pub player_models: &'a [PlayerModelDraw],
@@ -35,6 +36,7 @@ impl<'a> SceneFrame<'a> {
             movers,
             projectiles,
             fx,
+            local_player: None,
             dynamic_lights: &[],
             view_weapon: None,
             player_models: &[],
@@ -102,9 +104,17 @@ impl SceneRenderer {
         let mvp = frame.camera.view_projection();
         let eye = frame.camera.eye;
         let view_angles = frame.camera.view_angles;
-        self.world
-            .prepare(uploads, encoder, mvp, eye, frame.time, frame.movers);
-        self.models.prepare(uploads, encoder, mvp, eye, frame.time);
+        self.world.prepare(
+            uploads,
+            encoder,
+            mvp,
+            eye,
+            frame.time,
+            frame.movers,
+            frame.dynamic_lights,
+        );
+        self.models
+            .prepare(uploads, encoder, mvp, eye, frame.time, frame.dynamic_lights);
         self.fx.prepare(
             device,
             uploads,
@@ -112,6 +122,10 @@ impl SceneRenderer {
             mvp,
             eye,
             view_angles,
+            frame.local_player,
+            frame.camera.aspect,
+            frame.camera.effective_fov_x(),
+            frame.camera.zoom_time > 0,
             frame.time,
             frame.projectiles,
             frame.fx,

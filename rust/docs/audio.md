@@ -63,6 +63,12 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 
 ---
 
+## Render-Only Effect Lights
+
+Bomb explosion events also create a warm dynamic light with a 0.6-second linear fade. The render client selects the four brightest lights for the world lightmap stage and lit model shading; no light state is fed back into the simulation. Use repeatable `--shot-light x,y,z` with `--screenshot` for headless visual checks. Projectile flight lights are outside this explosion-light path.
+
+---
+
 ## Planned Audio Additions
 
 - **Weapon & pickup events**: Play weapon fire, reload/switch, projectile flyby, impact, and item pickup/respawn sounds directly from `SimEvent::Weapon` and ECS pickup events.

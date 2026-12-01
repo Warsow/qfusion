@@ -148,6 +148,7 @@ impl Renderer {
             movers: frame.movers,
             projectiles: frame.projectiles,
             fx: frame.fx,
+            local_player: frame.local_player,
             dynamic_lights: frame.dynamic_lights,
             view_weapon: frame.view_weapon,
             player_models: frame.player_models,
@@ -249,13 +250,15 @@ impl Renderer {
             fov_x: self.fov_x,
             zoom_time,
         };
-        let frame = SceneFrame::new(
+        let dynamic_lights = fx.dynamic_lights();
+        let mut frame = SceneFrame::new(
             camera,
             self.start.elapsed().as_secs_f32(),
             movers,
             projectiles,
             fx,
         );
+        frame.dynamic_lights = &dynamic_lights;
         self.render(&frame, hud, 1.0);
     }
 }

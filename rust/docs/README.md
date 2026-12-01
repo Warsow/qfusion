@@ -125,7 +125,7 @@ match rules.
 | `--record <file.qfrec>` | Start recording walking movement ticks immediately on launch. |
 | `--trace <file.json>` | Write a Chrome/Perfetto trace when built with `--features profile`. |
 | `--trace-frames <N>` | Exit after N redraw frames to produce a bounded trace. Requires `--trace` or `QF_TRACE`. |
-| `--screenshot <out.png>` | Render one offscreen frame and exit. Supports `--shot-eye x,y,z`, `--shot-angles p,y,r`, and `--shot-size WxH` (default `1280x720`). |
+| `--screenshot <out.png>` | Render one offscreen frame and exit. Supports `--shot-eye x,y,z`, `--shot-angles p,y,r`, `--shot-size WxH` (default `1280x720`), and repeatable `--shot-light x,y,z`. |
 
 ### Controls
 

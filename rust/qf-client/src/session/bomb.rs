@@ -519,6 +519,16 @@ impl LocalGameSession {
         }
     }
 
+    pub fn trace_solid(
+        &self,
+        start: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+        end: Vec3,
+    ) -> qf_sim::movement::pmove::PmTrace {
+        self.host.trace_solid(start, mins, maxs, end)
+    }
+
     pub fn team_alive_counts(&self) -> (i32, i32) {
         let mut counts = (0, 0);
         for id in 0..self.host.player_count() {

@@ -67,8 +67,10 @@ pub struct WeaponDef {
     pub switch_down_ms: u32,
     /// Time between two shots (legacy `reload_time`).
     pub refire_ms: u32,
-    /// Projectile lifetime, or the range of instant weapons.
+    /// Projectile lifetime, or a mode-specific instant-weapon timing value.
     pub timeout: u32,
+    /// Authoritative range for instant weapons.
+    pub ray_range: f32,
     pub smooth_refire: bool,
     pub damage: f32,
     pub self_damage_ratio: f32,
@@ -101,6 +103,7 @@ impl WeaponDef {
 const UP_MS: u32 = 50;
 const DOWN_MS: u32 = 50;
 const LASERGUN_RANGE: u32 = 850;
+const ELECTROBOLT_RANGE: u32 = 9001;
 
 #[allow(clippy::too_many_arguments)]
 const fn def(
@@ -113,6 +116,14 @@ const fn def(
     projectile: (f32, f32, f32),
     ammo: (u32, u32, u32),
 ) -> WeaponDef {
+    let ray_range = if projectile.0 == 0.0 {
+        (match id {
+            Electrobolt => ELECTROBOLT_RANGE,
+            _ => timing.3,
+        }) as f32
+    } else {
+        0.0
+    };
     WeaponDef {
         id,
         name,
@@ -123,6 +134,7 @@ const fn def(
         switch_down_ms: timing.1,
         refire_ms: timing.2,
         timeout: timing.3,
+        ray_range,
         smooth_refire: timing.4,
         damage: damage[0],
         self_damage_ratio: damage[1],
@@ -275,6 +287,9 @@ mod tests {
         assert_eq!((mg.refire_ms, mg.ammo_pickup, mg.low_ammo), (50, 100, 20));
         assert!(WeaponId::Lasergun.def().smooth_refire);
         assert_eq!(WeaponId::Shockwave.def().switch_up_ms, 300);
+        let eb = WeaponId::Electrobolt.def();
+        assert_eq!(eb.timeout, 900);
+        assert_eq!(eb.ray_range, ELECTROBOLT_RANGE as f32);
     }
 
     #[test]

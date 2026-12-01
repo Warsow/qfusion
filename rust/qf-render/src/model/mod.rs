@@ -7,8 +7,8 @@ use mesh::{
 };
 pub use mesh::{strip_extension, surface_looks, tag_matrix};
 
+use crate::seams::{DynamicLight, PackedDynamicLights, pack_dynamic_lights};
 use crate::upload;
-
 use crate::world::Content;
 #[cfg(test)]
 use qf_content::assets::entity_models::models_for_classname;
@@ -177,6 +177,7 @@ pub struct ModelRenderer {
     animated_indices: Vec<usize>,
     dynamic_dirty: bool,
     last_view_mvp: Option<Mat4>,
+    last_view_lights: Option<(PackedDynamicLights, u32)>,
 }
 
 impl ModelRenderer {
@@ -304,6 +305,7 @@ impl ModelRenderer {
             animated_indices: Vec::new(),
             dynamic_dirty: false,
             last_view_mvp: None,
+            last_view_lights: None,
         };
         for prop in props {
             let placed = renderer.place_prop(device, queue, content, prop);
@@ -509,9 +511,11 @@ impl ModelRenderer {
         mvp: Mat4,
         eye: [f32; 3],
         time: f32,
+        dynamic_lights: &[DynamicLight],
     ) {
         profiling::scope!("render::models_prepare");
-        if self.last_view_mvp != Some(mvp) {
+        let (lights, light_count) = pack_dynamic_lights(dynamic_lights);
+        if self.last_view_mvp != Some(mvp) || self.last_view_lights != Some((lights, light_count)) {
             upload::write_buffer(
                 belt,
                 encoder,
@@ -520,9 +524,12 @@ impl ModelRenderer {
                 bytemuck::bytes_of(&ViewUniform {
                     mvp,
                     eye: [eye[0], eye[1], eye[2], 0.0],
+                    light_count: [light_count as f32, 0.0, 0.0, 0.0],
+                    lights,
                 }),
             );
             self.last_view_mvp = Some(mvp);
+            self.last_view_lights = Some((lights, light_count));
         }
 
         let stride = self.instance_stride as usize;

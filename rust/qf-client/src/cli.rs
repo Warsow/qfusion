@@ -4,7 +4,7 @@ use clap::{CommandFactory, Parser, error::ErrorKind};
 use qf_sim::combat::Team;
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta|spec] [--enemy] [--gametype bomb|freeplay] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH]]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+pub const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta|spec] [--enemy] [--gametype bomb|freeplay] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH] [--shot-light x,y,z]...]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
 pub const DEFAULT_SENSITIVITY: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +13,7 @@ pub struct ScreenshotArgs {
     pub eye: Option<[f32; 3]>,
     pub angles: Option<[f32; 3]>,
     pub size: (u32, u32),
+    pub lights: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,14 +95,16 @@ struct CliArgs {
     #[arg(
         long = "shot-eye",
         value_name = "X,Y,Z",
-        value_parser = parse_shot_eye
+        value_parser = parse_shot_eye,
+        allow_hyphen_values = true
     )]
     shot_eye: Option<[f32; 3]>,
 
     #[arg(
         long = "shot-angles",
         value_name = "P,Y,R",
-        value_parser = parse_shot_angles
+        value_parser = parse_shot_angles,
+        allow_hyphen_values = true
     )]
     shot_angles: Option<[f32; 3]>,
 
@@ -111,6 +114,14 @@ struct CliArgs {
         value_parser = parse_shot_size
     )]
     shot_size: Option<(u32, u32)>,
+
+    #[arg(
+        long = "shot-light",
+        value_name = "X,Y,Z",
+        value_parser = parse_shot_light,
+        allow_hyphen_values = true
+    )]
+    shot_lights: Vec<[f32; 3]>,
 }
 
 pub fn parse_args() -> Result<CliAction, String> {
@@ -137,7 +148,7 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
     let screenshot_index = raw
         .iter()
         .position(|arg| arg == "--screenshot" || arg.starts_with("--screenshot="));
-    for shot_flag in ["--shot-eye", "--shot-angles", "--shot-size"] {
+    for shot_flag in ["--shot-eye", "--shot-angles", "--shot-size", "--shot-light"] {
         if let Some(shot_index) = raw.iter().position(|arg| arg == shot_flag) {
             match screenshot_index {
                 Some(screenshot_index) if screenshot_index < shot_index => {}
@@ -174,6 +185,7 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
                 eye: cli.shot_eye,
                 angles: cli.shot_angles,
                 size: cli.shot_size.unwrap_or((1280, 720)),
+                lights: cli.shot_lights,
             }),
             hud_override: cli.hud,
             fullscreen: cli.fullscreen,
@@ -226,9 +238,10 @@ fn parse_triple(value: &str, flag: &str) -> Result<[f32; 3], String> {
         .map(|item| item.trim().parse::<f32>())
         .collect::<Result<_, _>>()
         .map_err(|_| format!("{flag} requires three comma-separated numbers"))?;
-    parsed
-        .try_into()
-        .map_err(|_| format!("{flag} requires three comma-separated numbers"))
+    if parsed.len() != 3 || parsed.iter().any(|value| !value.is_finite()) {
+        return Err(format!("{flag} requires three comma-separated numbers"));
+    }
+    Ok([parsed[0], parsed[1], parsed[2]])
 }
 
 fn parse_shot_eye(value: &str) -> Result<[f32; 3], String> {
@@ -237,6 +250,10 @@ fn parse_shot_eye(value: &str) -> Result<[f32; 3], String> {
 
 fn parse_shot_angles(value: &str) -> Result<[f32; 3], String> {
     parse_triple(value, "--shot-angles")
+}
+
+fn parse_shot_light(value: &str) -> Result<[f32; 3], String> {
+    parse_triple(value, "--shot-light")
 }
 
 fn parse_shot_size(value: &str) -> Result<(u32, u32), String> {
@@ -262,7 +279,7 @@ fn parse_trace_frames(value: &str) -> Result<u64, String> {
 fn missing_value_error(raw: &[String]) -> Option<String> {
     for (index, arg) in raw.iter().enumerate() {
         let missing =
-            index + 1 == raw.len() || raw[index + 1].starts_with('-') && raw[index + 1] != "-h";
+            index + 1 == raw.len() || raw[index + 1].starts_with("--") || raw[index + 1] == "-h";
         if !missing {
             continue;
         }
@@ -271,6 +288,7 @@ fn missing_value_error(raw: &[String]) -> Option<String> {
             "--shot-eye" => "--shot-eye requires three comma-separated numbers",
             "--shot-angles" => "--shot-angles requires three comma-separated numbers",
             "--shot-size" => "--shot-size requires WIDTHxHEIGHT",
+            "--shot-light" => "--shot-light requires three comma-separated numbers",
             "--hud" => "--hud requires a name",
             "--team" => "--team requires alpha, beta, spec, or spectator",
             "--gametype" => "--gametype requires bomb or freeplay",
@@ -307,6 +325,7 @@ fn unknown_argument(raw: &[String]) -> Option<&str> {
         "--shot-eye",
         "--shot-angles",
         "--shot-size",
+        "--shot-light",
     ];
     let value_flags = [
         "--entry",
@@ -323,6 +342,7 @@ fn unknown_argument(raw: &[String]) -> Option<&str> {
         "--shot-eye",
         "--shot-angles",
         "--shot-size",
+        "--shot-light",
     ];
 
     raw.iter().enumerate().find_map(|(index, arg)| {
@@ -351,6 +371,7 @@ fn map_clap_error(error: clap::Error) -> String {
         "--shot-eye requires three comma-separated numbers",
         "--shot-angles requires three comma-separated numbers",
         "--shot-size requires WIDTHxHEIGHT",
+        "--shot-light requires three comma-separated numbers",
     ] {
         if text.contains(needle) {
             return needle.to_owned();
@@ -411,6 +432,10 @@ mod tests {
             "10,20,30",
             "--shot-size",
             "640x480",
+            "--shot-light",
+            "4,5,6",
+            "--shot-light",
+            "-1,-2,-3",
         ])
         .unwrap();
         let CliAction::Run(o) = r else { panic!("run") };
@@ -423,6 +448,7 @@ mod tests {
         assert_eq!(s.eye, Some([1.0, 2.0, 3.0]));
         assert_eq!(s.angles, Some([10.0, 20.0, 30.0]));
         assert_eq!(s.size, (640, 480));
+        assert_eq!(s.lights, vec![[4.0, 5.0, 6.0], [-1.0, -2.0, -3.0]]);
     }
 
     #[test]
@@ -430,6 +456,10 @@ mod tests {
         assert_eq!(
             parse(&["map.bsp", "--shot-eye", "1,2,3"]),
             Err("--shot-eye must follow --screenshot".into())
+        );
+        assert_eq!(
+            parse(&["map.bsp", "--shot-light", "1,2,3"]),
+            Err("--shot-light must follow --screenshot".into())
         );
         assert_eq!(
             parse(&["map.bsp", "--team", "green"]),

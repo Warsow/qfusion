@@ -8,6 +8,7 @@ use qf_content::bsp::{Bsp, WorldMesh};
 use qf_sim::combat::Projectile;
 use qf_sim::entities::{EntityAssetRequirements, Gametype, MapEntities, MoverPose};
 
+use crate::DynamicLight;
 use crate::camera::{CameraView, begin_world_pass_with_timestamps, create_depth_view};
 use crate::canvas::Canvas;
 use crate::fx::Fx;
@@ -38,6 +39,7 @@ pub fn screenshot(
     size: (u32, u32),
     fov_x: f32,
     freeplay: bool,
+    dynamic_lights: &[DynamicLight],
 ) -> Result<(), Box<dyn std::error::Error>> {
     profiling::scope!("render::screenshot");
     screenshot_scene_inner(
@@ -52,6 +54,7 @@ pub fn screenshot(
         0.0,
         &[],
         &Fx::default(),
+        dynamic_lights,
         if freeplay {
             Gametype::free_for_all()
         } else {
@@ -74,6 +77,7 @@ pub fn screenshot_with_hud(
     fov_x: f32,
     world: ScreenshotWorld,
     hud_canvas: &Canvas,
+    dynamic_lights: &[DynamicLight],
 ) -> Result<(), Box<dyn std::error::Error>> {
     screenshot_scene_inner(
         path,
@@ -87,6 +91,7 @@ pub fn screenshot_with_hud(
         0.0,
         &[],
         &Fx::default(),
+        dynamic_lights,
         Gametype::bomb(),
         Some(world),
         Some((Arc::clone(&content), hud_canvas)),
@@ -106,6 +111,7 @@ fn screenshot_scene_inner(
     time: f32,
     projectiles: &[Projectile],
     fx: &Fx,
+    dynamic_lights: &[DynamicLight],
     gametype: Gametype,
     sim_snapshot: Option<ScreenshotWorld>,
     hud: Option<(Arc<AssetManager>, &Canvas)>,
@@ -167,7 +173,8 @@ fn screenshot_scene_inner(
         fov_x,
         zoom_time: 0,
     };
-    let frame = SceneFrame::new(camera, time, &mover_poses, projectiles, fx);
+    let mut frame = SceneFrame::new(camera, time, &mover_poses, projectiles, fx);
+    frame.dynamic_lights = dynamic_lights;
     let mut uploads = crate::upload::create_staging_belt(&context.device);
     let mut encoder = context.device.create_command_encoder(&Default::default());
     scene.prepare(&context.device, &mut uploads, &mut encoder, &frame);
@@ -426,6 +433,10 @@ mod tests {
             mvp,
             eye,
             angles,
+            None,
+            width as f32 / height as f32,
+            110.0,
+            false,
             0.25,
             &projectiles,
             &fx,

@@ -22,7 +22,7 @@
 
 - `world/` batches BSP shaders, stage uniforms, reversed-Z depth, and skyboxes. Material and sky implementations are split into `world/material.rs` and `world/sky.rs`.
 - `model/` renders MD3 and baked IQM props. Loading, skins, GPU surfaces, `strip_extension`, `surface_looks`, and `tag_matrix` live in `model/mesh.rs`; `model/mod.rs` owns prop placement and `ModelRenderer`.
-- `fx/` owns CPU effect state and GPU effects. Stock projectile/hit/sprite/beam assets and math live in `fx/assets.rs`; state/update logic remains in `fx/mod.rs` and GPU upload/draw in `fx/render.rs`.
+- `fx/` owns CPU effect state and GPU effects. Stock projectile/hit/sprite/beam assets and math live in `fx/assets.rs`; state/update logic remains in `fx/mod.rs` and GPU upload/draw in `fx/render.rs`. Bomb explosion events also add a warm, 0.6-second render-only light; the four brightest active lights are applied to the BSP lightmap stage and lit model surfaces without entering simulation state.
 
 ### Overlay and headless output
 
@@ -34,4 +34,4 @@
 
 ## Configuration and screenshots
 
-`config/` owns shared config paths, HUD layout persistence, and keybind parsing. `content.rs` mounts game archives and returns `LoadedMap`. `screenshot.rs` builds a session and `Canvas`, then delegates PNG rendering to `qf_render::headless`.
+`config/` owns shared config paths, HUD layout persistence, and keybind parsing. `content.rs` mounts game archives and returns `LoadedMap`. `screenshot.rs` builds a session and `Canvas`, then delegates PNG rendering to `qf_render::headless`. Repeatable `--shot-light x,y,z` arguments inject static full-intensity explosion lights for headless visual checks.

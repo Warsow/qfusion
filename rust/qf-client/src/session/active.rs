@@ -34,6 +34,16 @@ impl ActiveSession {
             Self::Local(s) | Self::Bomb(s) | Self::Freeplay(s) => s,
         }
     }
+
+    pub fn trace_solid(
+        &self,
+        start: qf_math::Vec3,
+        mins: qf_math::Vec3,
+        maxs: qf_math::Vec3,
+        end: qf_math::Vec3,
+    ) -> qf_sim::movement::pmove::PmTrace {
+        self.session().trace_solid(start, mins, maxs, end)
+    }
 }
 
 impl ClientSession for ActiveSession {

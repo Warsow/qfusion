@@ -183,6 +183,8 @@ pub(super) fn step(world: &mut World) {
         combatants[usize::from(slot)] = Combatant {
             alive: world.get::<Alive>(entity).is_none_or(|alive| alive.0),
             origin: walker.0.state.origin,
+            mins: walker.0.state.mins,
+            maxs: walker.0.state.maxs,
             view_height: walker.0.state.view_height,
             yaw: angles.yaw,
             pitch: angles.pitch,

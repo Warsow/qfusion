@@ -24,7 +24,7 @@ const KNOCKBACK_PUSH: f32 = 1000.0 / 200.0;
 const MAX_KNOCKBACK: f32 = 200.0;
 const GRENADE_GRAVITY: f32 = 800.0;
 const GRENADE_RESTITUTION: f32 = 0.5;
-const BULLET_RANGE: f32 = 8192.0;
+pub const LASERGUN_TRACE_EXTENT: f32 = 0.5;
 const PROJECTILE_PRESTEP: f32 = 72.0;
 const MAX_PROJECTILE_AGE_MS: u32 = 10_000;
 const RNG_PURPOSE_FIRE: u32 = 0x1000;
@@ -46,6 +46,8 @@ pub struct PlayerInput {
 pub struct Combatant {
     pub alive: bool,
     pub origin: Vec3,
+    pub mins: Vec3,
+    pub maxs: Vec3,
     pub view_height: f32,
     /// Degrees; pitch is positive looking down (legacy convention).
     pub yaw: f32,
@@ -61,6 +63,8 @@ impl Default for Combatant {
         Self {
             alive: false,
             origin: Vec3::ZERO,
+            mins: PLAYER_MINS,
+            maxs: PLAYER_MAXS,
             view_height: PLAYER_STAND_VIEWHEIGHT as f32,
             yaw: 0.0,
             pitch: 0.0,
@@ -72,6 +76,10 @@ impl Default for Combatant {
 }
 
 impl Combatant {
+    pub fn bounds(&self) -> Bounds {
+        Bounds::at(self.origin, self.mins, self.maxs)
+    }
+
     pub fn forward(&self) -> Vec3 {
         Angles::new(self.pitch, self.yaw, 0.0).to_vectors().forward
     }
@@ -155,7 +163,8 @@ pub enum WeaponEvent {
         origin: Vec3,
         direction: Vec3,
     },
-    /// Visual for instant weapons: a line from the muzzle to where the shot ended.
+    /// Authoritative full ray for an instant weapon. Renderers may display a shorter tracer
+    /// segment or keep a single beam state for continuous weapons.
     Tracer {
         player: usize,
         weapon: WeaponId,
@@ -237,6 +246,7 @@ pub struct Weapons {
     next_id: u32,
 }
 
+#[derive(Clone, Copy)]
 struct Hit {
     fraction: f32,
     point: Vec3,
@@ -244,16 +254,58 @@ struct Hit {
     victim: Option<CombatTarget>,
 }
 
-fn sweep_targets(
+fn for_each_target_hit(
     players: &[Combatant],
-    enemies: &mut [EnemyCombatant],
-    world: &dyn PmoveWorld,
+    enemies: &[EnemyCombatant],
     ignore: usize,
     start: Vec3,
     end: Vec3,
-) -> Hit {
-    let trace = world.trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_SOLID);
-    let mut hit = Hit {
+    max_fraction: f32,
+    target_pad: f32,
+    mut visit: impl FnMut(Hit),
+) {
+    let normal = (start - end).normalized_or(Vec3::Z);
+    for (index, player) in players.iter().enumerate() {
+        if !player.alive || index == ignore {
+            continue;
+        }
+        if let Some(fraction) = player
+            .bounds()
+            .expanded_scalar(target_pad)
+            .intersect_segment(start, end)
+            && fraction < max_fraction
+        {
+            visit(Hit {
+                fraction,
+                point: start.lerp(end, fraction),
+                normal,
+                victim: Some(CombatTarget::Player(index)),
+            });
+        }
+    }
+    for enemy in enemies {
+        if !enemy.active() {
+            continue;
+        }
+        if let Some(fraction) = enemy
+            .bounds()
+            .expanded_scalar(target_pad)
+            .intersect_segment(start, end)
+            && fraction < max_fraction
+        {
+            visit(Hit {
+                fraction,
+                point: start.lerp(end, fraction),
+                normal,
+                victim: Some(CombatTarget::Enemy(enemy.id)),
+            });
+        }
+    }
+}
+
+fn sweep_world(world: &dyn PmoveWorld, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> Hit {
+    let trace = world.trace(start, mins, maxs, end, CONTENTS_SOLID);
+    Hit {
         fraction: trace.fraction,
         point: if trace.fraction >= 1.0 {
             end
@@ -262,39 +314,60 @@ fn sweep_targets(
         },
         normal: trace.plane_normal,
         victim: None,
-    };
-    for (index, player) in players.iter().enumerate() {
-        if !player.alive || index == ignore {
-            continue;
-        }
-        let bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
-        if let Some(fraction) = bounds.intersect_segment(start, end)
-            && fraction < hit.fraction
-        {
-            hit = Hit {
-                fraction,
-                point: start.lerp(end, fraction),
-                normal: (start - end).normalized_or(Vec3::Z),
-                victim: Some(CombatTarget::Player(index)),
-            };
-        }
     }
-    for enemy in enemies.iter_mut() {
-        if !enemy.active() {
-            continue;
-        }
-        if let Some(fraction) = enemy.bounds().intersect_segment(start, end)
-            && fraction < hit.fraction
-        {
-            hit = Hit {
-                fraction,
-                point: start.lerp(end, fraction),
-                normal: (start - end).normalized_or(Vec3::Z),
-                victim: Some(CombatTarget::Enemy(enemy.id)),
-            };
-        }
-    }
+}
+
+fn sweep_targets(
+    players: &[Combatant],
+    enemies: &[EnemyCombatant],
+    world: &dyn PmoveWorld,
+    ignore: usize,
+    start: Vec3,
+    end: Vec3,
+) -> Hit {
+    let mut hit = sweep_world(world, start, Vec3::ZERO, Vec3::ZERO, end);
+    for_each_target_hit(
+        players,
+        enemies,
+        ignore,
+        start,
+        end,
+        hit.fraction,
+        0.0,
+        |candidate| {
+            if candidate.fraction < hit.fraction {
+                hit = candidate;
+            }
+        },
+    );
     hit
+}
+
+fn sweep_penetrating_targets(
+    players: &[Combatant],
+    enemies: &[EnemyCombatant],
+    world: &dyn PmoveWorld,
+    ignore: usize,
+    start: Vec3,
+    end: Vec3,
+    target_pad: f32,
+) -> (Hit, Vec<Hit>) {
+    let trace_mins = Vec3::splat(-target_pad);
+    let trace_maxs = Vec3::splat(target_pad);
+    let terminal = sweep_world(world, start, trace_mins, trace_maxs, end);
+    let mut hits = Vec::new();
+    for_each_target_hit(
+        players,
+        enemies,
+        ignore,
+        start,
+        end,
+        terminal.fraction,
+        target_pad,
+        |hit| hits.push(hit),
+    );
+    hits.sort_by(|a, b| a.fraction.total_cmp(&b.fraction));
+    (terminal, hits)
 }
 
 fn push(player: &mut Combatant, direction: Vec3, knockback: f32) {
@@ -310,6 +383,72 @@ fn signed(rng: &mut Rng) -> f32 {
 
 fn muzzle(player: &Combatant) -> Vec3 {
     player.origin + Vec3::new(0.0, 0.0, player.view_height)
+}
+
+fn apply_instant_hit(
+    players: &mut [Combatant],
+    enemies: &mut [EnemyCombatant],
+    owner: usize,
+    weapon: WeaponId,
+    direction: Vec3,
+    hit: &Hit,
+    events: &mut Vec<WeaponEvent>,
+) {
+    let def = weapon.def();
+    match hit.victim {
+        Some(CombatTarget::Player(victim)) => {
+            if let Some(player) = players.get_mut(victim) {
+                push(player, direction, def.knockback);
+                events.push(WeaponEvent::Damage {
+                    victim,
+                    attacker: owner,
+                    weapon,
+                    amount: def.damage,
+                });
+                events.push(WeaponEvent::Impact {
+                    weapon,
+                    origin: hit.point,
+                    normal: hit.normal,
+                    victim: Some(victim),
+                });
+            }
+        }
+        Some(CombatTarget::Enemy(victim)) => {
+            if let Some(enemy) = enemies
+                .iter_mut()
+                .find(|enemy| enemy.id == victim && enemy.active())
+            {
+                enemy.apply_damage(def.damage);
+                events.push(WeaponEvent::EnemyDamage {
+                    victim,
+                    attacker: owner,
+                    weapon,
+                    amount: def.damage,
+                });
+                events.push(WeaponEvent::EnemyImpact {
+                    weapon,
+                    origin: hit.point,
+                    normal: hit.normal,
+                    victim,
+                });
+            }
+        }
+        None => {
+            events.push(WeaponEvent::Impact {
+                weapon,
+                origin: hit.point,
+                normal: hit.normal,
+                victim: None,
+            });
+        }
+    }
+}
+
+const fn penetrates_targets(weapon: WeaponId) -> bool {
+    matches!(
+        weapon,
+        WeaponId::Lasergun | WeaponId::Electrobolt | WeaponId::Instagun
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,7 +470,7 @@ fn splash_targets(
         if !player.alive || skip.is_some_and(|target| target == CombatTarget::Player(index)) {
             continue;
         }
-        let bounds = Bounds::at(player.origin, PLAYER_MINS, PLAYER_MAXS);
+        let bounds = player.bounds();
         let nearest =
             Vec3::from_fn(|axis| center[axis].clamp(bounds.mins[axis], bounds.maxs[axis]));
         let distance = (nearest - center).length();
@@ -668,73 +807,56 @@ impl Weapons {
             }
         };
         let up = right.cross(forward);
-        let range = if def.timeout > 0 {
-            def.timeout as f32
-        } else {
-            BULLET_RANGE
-        };
-        for _ in 0..def.projectiles_per_shot.max(1) {
-            let (r, u) = (signed(rng) * def.spread, signed(rng) * def.v_spread);
+        let range = def.ray_range;
+        let riot_phase = (weapon == WeaponId::Riotgun).then(|| rng.below(256) as f32);
+        for pellet in 0..def.projectiles_per_shot.max(1) {
+            let (r, u) = match weapon {
+                WeaponId::Machinegun => {
+                    let alpha = std::f32::consts::PI * signed(rng);
+                    let radius = signed(rng).abs();
+                    (
+                        radius * alpha.cos() * def.spread,
+                        radius * alpha.sin() * def.v_spread,
+                    )
+                }
+                WeaponId::Riotgun => {
+                    let fi = pellet as f32 * 2.4;
+                    let radius = fi.sqrt();
+                    let angle = riot_phase.unwrap_or_default() + fi;
+                    (
+                        angle.cos() * def.spread * radius,
+                        angle.sin() * def.v_spread * radius,
+                    )
+                }
+                _ => (0.0, 0.0),
+            };
             let end = start + forward * range + right * r + up * u;
-            let hit = sweep_targets(players, enemies, world, index, start, end);
+            let direction = (end - start).normalized_or(Vec3::Z);
+            let (terminal, targets) = if penetrates_targets(weapon) {
+                let target_pad = if weapon == WeaponId::Lasergun {
+                    LASERGUN_TRACE_EXTENT
+                } else {
+                    0.0
+                };
+                sweep_penetrating_targets(players, enemies, world, index, start, end, target_pad)
+            } else {
+                let hit = sweep_targets(players, enemies, world, index, start, end);
+                let targets = hit.victim.map(|_| vec![hit]).unwrap_or_default();
+                (hit, targets)
+            };
             events.push(WeaponEvent::Tracer {
                 player: index,
                 weapon,
                 from: start,
-                to: hit.point,
+                to: terminal.point,
             });
-            match hit.victim {
-                Some(CombatTarget::Player(victim)) => {
-                    if let Some(player) = players.get_mut(victim) {
-                        push(player, (end - start).normalized_or(Vec3::Z), def.knockback);
-                        events.push(WeaponEvent::Damage {
-                            victim,
-                            attacker: index,
-                            weapon,
-                            amount: def.damage,
-                        });
-                        if hit.fraction < 1.0 {
-                            events.push(WeaponEvent::Impact {
-                                weapon,
-                                origin: hit.point,
-                                normal: hit.normal,
-                                victim: Some(victim),
-                            });
-                        }
-                    }
-                }
-                Some(CombatTarget::Enemy(victim)) => {
-                    if let Some(enemy) = enemies
-                        .iter_mut()
-                        .find(|enemy| enemy.id == victim && enemy.active())
-                    {
-                        enemy.apply_damage(def.damage);
-                        events.push(WeaponEvent::EnemyDamage {
-                            victim,
-                            attacker: index,
-                            weapon,
-                            amount: def.damage,
-                        });
-                    }
-                    if hit.fraction < 1.0 {
-                        events.push(WeaponEvent::EnemyImpact {
-                            weapon,
-                            origin: hit.point,
-                            normal: hit.normal,
-                            victim,
-                        });
-                    }
-                }
-                None => {
-                    if hit.fraction < 1.0 {
-                        events.push(WeaponEvent::Impact {
-                            weapon,
-                            origin: hit.point,
-                            normal: hit.normal,
-                            victim: None,
-                        });
-                    }
-                }
+            for hit in &targets {
+                apply_instant_hit(players, enemies, index, weapon, direction, hit, events);
+            }
+            if terminal.fraction < 1.0 && terminal.victim.is_none() {
+                apply_instant_hit(
+                    players, enemies, index, weapon, direction, &terminal, events,
+                );
             }
         }
     }
@@ -840,6 +962,7 @@ mod tests {
     use super::*;
     use crate::movement::pmove::PmTrace;
     use WeaponId::*;
+    use std::cell::Cell;
 
     /// A solid wall on the plane x = 1000 facing -x.
     struct Wall;
@@ -854,6 +977,24 @@ mod tests {
                 trace.plane_normal = -Vec3::X;
                 return trace;
             }
+            PmTrace::miss(end)
+        }
+
+        fn point_contents(&self, _: Vec3) -> u32 {
+            0
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWorld {
+        mins: Cell<Vec3>,
+        maxs: Cell<Vec3>,
+    }
+
+    impl PmoveWorld for RecordingWorld {
+        fn trace(&self, _: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _: u32) -> PmTrace {
+            self.mins.set(mins);
+            self.maxs.set(maxs);
             PmTrace::miss(end)
         }
 
@@ -957,6 +1098,11 @@ mod tests {
         players[0].input.fire = true;
         let events = weapons.step(&mut players, &Wall, 1, 11, 8);
         assert_eq!(damage(&events), vec![(1, 70.0)]);
+        assert_eq!(
+            players[0].impulse,
+            Vec3::ZERO,
+            "the electrobolt shooter must not receive shot knockback"
+        );
         assert!(players[1].impulse[0] > 0.0);
         assert_eq!(players[0].inventory.ammo(Electrobolt), 9);
         assert!(
@@ -1143,6 +1289,80 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, WeaponEvent::Impact { victim: None, .. }))
+        );
+    }
+
+    #[test]
+    fn ray_weapons_continue_through_players_like_qfusion() {
+        for weapon in [Lasergun, Electrobolt, Instagun] {
+            let mut players = [
+                player(Vec3::ZERO, weapon, 100),
+                player(Vec3::new(200.0, 0.0, 0.0), Machinegun, 0),
+                player(Vec3::new(500.0, 0.0, 0.0), Machinegun, 0),
+            ];
+            let mut weapons = Weapons::default();
+            settle(&mut weapons, &mut players);
+            players[0].input.fire = true;
+            let events = weapons.step(&mut players, &Wall, 1, 11, 8);
+
+            let damaged: Vec<_> = damage(&events)
+                .into_iter()
+                .filter_map(|(victim, _)| (victim != 0).then_some(victim))
+                .collect();
+            assert_eq!(damaged, vec![1, 2], "{weapon:?}");
+
+            let endpoint = events
+                .iter()
+                .find_map(|event| match event {
+                    WeaponEvent::Tracer { to, .. } => Some(*to),
+                    _ => None,
+                })
+                .unwrap();
+            let expected = if weapon == Lasergun {
+                weapon.def().ray_range
+            } else {
+                1000.0
+            };
+            assert!(
+                (endpoint.x - expected).abs() < 1e-3,
+                "{weapon:?}: {endpoint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lasergun_traces_with_the_qfusion_half_unit_bounds() {
+        let world = RecordingWorld::default();
+        let mut players = [player(Vec3::ZERO, Lasergun, 10)];
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+
+        weapons.step(&mut players, &world, 1, 11, 8);
+
+        assert_eq!(world.mins.get(), Vec3::splat(-LASERGUN_TRACE_EXTENT));
+        assert_eq!(world.maxs.get(), Vec3::splat(LASERGUN_TRACE_EXTENT));
+    }
+
+    #[test]
+    fn hitscan_uses_each_players_current_bbox() {
+        let mut players = [
+            player(Vec3::ZERO, Electrobolt, 10),
+            player(Vec3::new(300.0, 0.0, 0.0), Machinegun, 0),
+        ];
+        players[1].mins = crate::movement::pmove::PLAYER_CROUCH_MINS;
+        players[1].maxs = crate::movement::pmove::PLAYER_CROUCH_MAXS;
+        players[1].view_height = crate::movement::pmove::PLAYER_CROUCH_VIEWHEIGHT as f32;
+        let mut weapons = Weapons::default();
+        settle(&mut weapons, &mut players);
+        players[0].input.fire = true;
+
+        let events = weapons.step(&mut players, &Wall, 1, 11, 8);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, WeaponEvent::Damage { .. })),
+            "the standing-height ray must miss a crouched target"
         );
     }
 

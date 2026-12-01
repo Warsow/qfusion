@@ -13,6 +13,8 @@ use qf_math::{Mat4, Vec4};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
+use crate::seams::PackedDynamicLights;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct ModelVertex {
@@ -27,6 +29,8 @@ pub(crate) struct ModelVertex {
 pub(crate) struct ViewUniform {
     pub(crate) mvp: Mat4,
     pub(crate) eye: [f32; 4],
+    pub(crate) light_count: [f32; 4],
+    pub(crate) lights: PackedDynamicLights,
 }
 
 #[repr(C)]

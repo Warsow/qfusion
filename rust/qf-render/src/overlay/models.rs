@@ -15,6 +15,7 @@ use qf_math::{Mat4, Vec3, Vec4, fov_y_from_x};
 
 use crate::canvas::{Canvas, HudModelDraw};
 use crate::model::{strip_extension, surface_looks, tag_matrix};
+use crate::seams::PackedDynamicLights;
 use crate::world::{DEPTH_FORMAT, blend_factor, upload_texture};
 
 const HUD_MODEL_FOV_X: f32 = 30.0;
@@ -33,6 +34,8 @@ struct Vertex {
 struct ViewUniform {
     mvp: Mat4,
     eye: [f32; 4],
+    light_count: [f32; 4],
+    lights: PackedDynamicLights,
 }
 
 #[repr(C)]
@@ -356,6 +359,8 @@ impl HudModelPass {
             let view = ViewUniform {
                 mvp: HudModelFraming::view_projection(aspect),
                 eye: [0.0; 4],
+                light_count: [0.0; 4],
+                lights: Default::default(),
             };
             let view = self.uniform_group(
                 device,

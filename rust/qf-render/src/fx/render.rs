@@ -14,8 +14,8 @@ use qf_math::{Mat4, Vec3, ViewAngles};
 use qf_sim::combat::{Projectile, WeaponId};
 
 use crate::fx::assets::{
-    BeamKind, Fx, HitModel, ProjectileModel, SpriteKind, beam_start, oriented_matrix,
-    projectile_visible,
+    BeamKind, Fx, HitModel, ProjectileModel, SpriteKind, WeaponProjectionRig, beam_start,
+    load_weapon_projection_rigs, oriented_matrix, projectile_visible,
 };
 use crate::model::strip_extension;
 use crate::upload;
@@ -111,6 +111,8 @@ pub struct FxRenderer {
     hit_models: [Option<FxModel>; HitModel::ALL.len()],
     sprite_shaders: [FxShader; SpriteKind::ALL.len()],
     beam_shaders: [FxShader; BeamKind::ALL.len()],
+    weapon_projection_rigs: HashMap<WeaponId, WeaponProjectionRig>,
+    first_person_beam_starts: HashMap<u64, Vec3>,
     dyn_vertices: Vec<FxVertex>,
     dyn_indices: Vec<u32>,
     uniform_bytes: Vec<u8>,
@@ -519,6 +521,7 @@ impl FxRenderer {
             }
             loader.build_shader(shader.shader(), true)
         });
+        let weapon_projection_rigs = load_weapon_projection_rigs(content);
         let pipelines = loader.pipelines.into_iter().map(|(_, p)| p).collect();
 
         let view_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -560,6 +563,8 @@ impl FxRenderer {
             hit_models,
             sprite_shaders,
             beam_shaders,
+            weapon_projection_rigs,
+            first_person_beam_starts: HashMap::new(),
             dyn_vertices: Vec::with_capacity(INITIAL_DYN_VERTS),
             dyn_indices: Vec::with_capacity(INITIAL_DYN_INDICES),
             uniform_bytes: Vec::new(),
@@ -595,6 +600,10 @@ impl FxRenderer {
         mvp: Mat4,
         eye: [f32; 3],
         view_angles: [f32; 3],
+        local_player: Option<usize>,
+        aspect: f32,
+        view_fov_x: f32,
+        zoomed: bool,
         time: f32,
         projectiles: &[Projectile],
         fx: &Fx,
@@ -728,20 +737,58 @@ impl FxRenderer {
         }
 
         // 3. 3D weapon beams & tracers.
+        self.first_person_beam_starts
+            .retain(|id, _| fx.beams.iter().any(|beam| beam.id == *id));
         for b in &fx.beams {
             let alpha = b.alpha();
             if alpha <= 0.001 {
                 continue;
             }
-            let start = beam_start(b.from, b.to, eye_v, view_angles);
+            let is_local = local_player == Some(b.player);
+            let visual_start = if is_local && b.kind == BeamKind::LaserBeam {
+                beam_start(
+                    self.weapon_projection_rigs.get(&b.weapon),
+                    b.from,
+                    b.from,
+                    b.view_angles,
+                    b.animation_age,
+                    aspect,
+                    view_fov_x,
+                    zoomed,
+                )
+            } else if is_local {
+                if let Some(start) = self.first_person_beam_starts.get(&b.id) {
+                    *start
+                } else {
+                    let start = beam_start(
+                        self.weapon_projection_rigs.get(&b.weapon),
+                        b.from,
+                        b.from,
+                        b.view_angles,
+                        b.animation_age,
+                        aspect,
+                        view_fov_x,
+                        zoomed,
+                    );
+                    self.first_person_beam_starts.insert(b.id, start);
+                    start
+                }
+            } else {
+                b.from
+            };
+            let Some((start, end)) = b.visible_segment(visual_start) else {
+                continue;
+            };
+            let visible_length = (end - start).length();
             let Some(mesh) = push_beam_geometry(
                 &mut self.dyn_vertices,
                 &mut self.dyn_indices,
                 start,
-                b.to,
+                end,
                 eye_v,
-                b.kind.width(),
-                b.kind.tile_length(),
+                b.width(),
+                b.tile_length(visible_length),
+                b.num_planes(),
             ) else {
                 continue;
             };
@@ -1135,6 +1182,7 @@ fn push_beam_geometry(
     eye: Vec3,
     width: f32,
     tile_length: f32,
+    num_planes: usize,
 ) -> Option<MeshRef> {
     let seg = end - start;
     let len = seg.length();
@@ -1144,24 +1192,54 @@ fn push_beam_geometry(
     let dir = seg * (1.0 / len);
     let half_w = width * 0.5;
     let u_max = (len / tile_length).max(1.0);
-    let side_at = |point: Vec3| -> Vec3 {
-        let mut s = dir.cross(eye - point);
-        if s.length_squared() < 1e-6 {
-            let fallback = if dir.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
-            s = dir.cross(fallback);
-        }
-        s.normalized_or(Vec3::Y) * half_w
-    };
-    let side_start = side_at(start);
-    let side_end = side_at(end);
-    Some(push_quad(
-        vertices,
-        indices,
-        [
-            (start - side_start, [0.0, 0.0]),
-            (end - side_end, [u_max, 0.0]),
-            (end + side_end, [u_max, 1.0]),
-            (start + side_start, [0.0, 1.0]),
-        ],
-    ))
+    let center = start.lerp(end, 0.5);
+    let mut base_side = (center - eye).cross(dir);
+    if base_side.length_squared() < 1e-6 {
+        let fallback = if dir.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
+        base_side = fallback.cross(dir);
+    }
+    base_side = base_side.normalized_or(Vec3::Y);
+
+    let first_index = indices.len() as u32;
+    let num_planes = num_planes.max(1);
+    let degrees_per_step = 180.0 / num_planes as f32;
+    for plane in 0..num_planes {
+        let degrees = if num_planes % 2 == 1 {
+            if plane == 0 {
+                0.0
+            } else {
+                let extra = plane - 1;
+                let sign = if extra % 2 == 1 { -1.0 } else { 1.0 };
+                sign * degrees_per_step * (1 + extra / 2) as f32
+            }
+        } else {
+            degrees_per_step * (plane as f32 + 0.5)
+        };
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let side = (base_side * cos + dir.cross(base_side) * sin) * half_w;
+        let base = vertices.len() as u32;
+        vertices.extend([
+            FxVertex {
+                position: (start - side).to_array(),
+                uv: [0.0, 0.0],
+            },
+            FxVertex {
+                position: (end - side).to_array(),
+                uv: [u_max, 0.0],
+            },
+            FxVertex {
+                position: (end + side).to_array(),
+                uv: [u_max, 1.0],
+            },
+            FxVertex {
+                position: (start + side).to_array(),
+                uv: [0.0, 1.0],
+            },
+        ]);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Some(MeshRef::Dynamic {
+        first_index,
+        index_count: 6 * num_planes as u32,
+    })
 }

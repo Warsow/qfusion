@@ -20,6 +20,14 @@ pub fn run_screenshot(
     let assets = Arc::new(load_content(&options.game_dirs, map.map_pk3()));
     let eye = (map.initial_spawn().position + Vec3::Z * 30.0).to_array();
     let angles = map.initial_spawn().view_angles.to_array();
+    let mut effect_lights = qf_render::fx::EffectLights::default();
+    for &origin in &shot.lights {
+        effect_lights.explosion(
+            Vec3::new(origin[0], origin[1], origin[2]),
+            qf_render::fx::EXPLOSION_LIGHT_RADIUS,
+        );
+    }
+    let dynamic_lights = effect_lights.lights();
     if options.hud_override.is_none() {
         return qf_render::headless::screenshot(
             &shot.path,
@@ -31,6 +39,7 @@ pub fn run_screenshot(
             shot.size,
             options.fov,
             options.gametype == crate::session::GametypeKind::Freeplay,
+            &dynamic_lights,
         );
     }
 
@@ -124,5 +133,6 @@ pub fn run_screenshot(
         options.fov,
         world,
         canvas,
+        &dynamic_lights,
     )
 }

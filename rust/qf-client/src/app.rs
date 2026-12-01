@@ -2,9 +2,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use qf_content::assets::AssetManager;
+use qf_math::{Vec3, ViewAngles};
 use qf_render::camera::CameraView;
 use qf_render::model::DynamicProp;
 use qf_render::scene::SceneFrame;
+use qf_sim::combat::{LASERGUN_TRACE_EXTENT, WeaponId, WeaponState};
 
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -371,7 +373,8 @@ impl App {
                         tracing::error!(%error, "failed to set carrier preference");
                     }
                     if let Some(loadout) = self.session.loadout() {
-                        self.ui.open_loadout(&loadout, crate::command::LoadoutMenuId::Loadout);
+                        self.ui
+                            .open_loadout(&loadout, crate::command::LoadoutMenuId::Loadout);
                         self.ui.menu.set_selected(2);
                     }
                 }
@@ -479,6 +482,28 @@ impl App {
             &step.events.weapons,
             &snapshot.projectiles,
         );
+        let laser_firing = snapshot.can_shoot
+            && self.input.weapon_input.is_firing()
+            && snapshot.inventory.as_ref().is_some_and(|inventory| {
+                inventory.selected() == Some(WeaponId::Lasergun)
+                    && inventory.target() == Some(WeaponId::Lasergun)
+                    && inventory.state() == WeaponState::Firing
+            });
+        if laser_firing || self.fx.has_laser_beam(snapshot.local_slot) {
+            let start = Vec3::from_array(eye);
+            let end = start
+                + ViewAngles::from_array(self.input.view_angles).forward()
+                    * WeaponId::Lasergun.def().ray_range;
+            let extent = Vec3::splat(LASERGUN_TRACE_EXTENT);
+            let trace = self.session.trace_solid(start, -extent, extent, end);
+            self.fx.track_laser_beam(
+                snapshot.local_slot,
+                start,
+                trace.end_position,
+                self.input.view_angles,
+                laser_firing,
+            );
+        }
         let mut dynamic_props = Vec::new();
         for dynamic in &snapshot.dynamic_models {
             let light = self.map.sample_prop_light(dynamic.origin);
@@ -508,10 +533,7 @@ impl App {
             ));
         }
         for player in &snapshot.players {
-            if !player.is_local
-                && player.alive
-                && snapshot.chase_target != Some(player.slot)
-            {
+            if !player.is_local && player.alive && snapshot.chase_target != Some(player.slot) {
                 dynamic_props.push(DynamicProp::enemy(
                     0x4000_0000 | player.slot as u32,
                     qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
@@ -550,6 +572,7 @@ impl App {
             },
         );
         if let Some(renderer) = &mut self.renderer {
+            let dynamic_lights = self.fx.dynamic_lights();
             renderer.set_entities_visible(&step.events.visibility);
             renderer.set_dynamic_props(&self.assets, &dynamic_props);
             let canvas = {
@@ -575,7 +598,8 @@ impl App {
                     movers: &snapshot.movers,
                     projectiles: &snapshot.projectiles,
                     fx: &self.fx,
-                    dynamic_lights: &[],
+                    local_player: Some(snapshot.local_slot),
+                    dynamic_lights: &dynamic_lights,
                     view_weapon: None,
                     player_models: &[],
                 },
@@ -724,15 +748,12 @@ impl ApplicationHandler for App {
                     self.ui.pointer_up();
                 }
             }
-            WindowEvent::MouseInput {
-                state,
-                button,
-                ..
-            } if self.input.mouse_grabbed
-                && !self.ui.is_active()
-                && self.session.is_spectating()
-                && state == ElementState::Pressed
-                => {
+            WindowEvent::MouseInput { state, button, .. }
+                if self.input.mouse_grabbed
+                    && !self.ui.is_active()
+                    && self.session.is_spectating()
+                    && state == ElementState::Pressed =>
+            {
                 match button {
                     MouseButton::Left => {
                         self.commands.push(ClientCommand::SpectateCycleTarget);

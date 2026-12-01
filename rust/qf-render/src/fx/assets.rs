@@ -2,8 +2,13 @@
 
 pub use super::Fx;
 use qf_content::assets::paths::{models, shaders};
-use qf_math::{Mat4, Vec3, ViewAngles};
+use qf_content::md3::Md3Tag;
+use qf_math::{Angles, Mat3, Mat4, Vec3, ViewAngles};
 use qf_sim::combat::{Projectile, WeaponId};
+use std::collections::HashMap;
+
+use crate::model::tag_matrix;
+use crate::world::Content;
 
 /// Stock projectile `.md3` assets (`source/common/facilities/gs_qrespath.h`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -166,16 +171,17 @@ impl BeamKind {
 
     pub const fn width(self) -> f32 {
         match self {
-            Self::BulletTracer => 2.0,
-            Self::LaserBeam => 6.0,
-            Self::ElectroBeam => 12.0,
-            Self::InstaBeam => 9.0,
+            Self::BulletTracer => 6.0,
+            Self::LaserBeam => 12.0,
+            Self::ElectroBeam => 32.0,
+            Self::InstaBeam => 48.0,
         }
     }
 
     pub const fn tile_length(self) -> f32 {
         match self {
-            Self::BulletTracer | Self::LaserBeam => 96.0,
+            Self::BulletTracer => 96.0,
+            Self::LaserBeam => 64.0,
             Self::ElectroBeam | Self::InstaBeam => 128.0,
         }
     }
@@ -215,22 +221,244 @@ pub fn projectile_visible(p: &Projectile, eye: Vec3) -> bool {
     (p.origin - eye).length_squared() >= min_dist * min_dist
 }
 
-/// Offsets first-person beams from the exact camera eye to the lower-right weapon muzzle so
-/// beams converge cleanly toward the crosshair instead of filling the near plane.
-pub fn beam_start(from: Vec3, to: Vec3, eye: Vec3, view_angles: [f32; 3]) -> Vec3 {
-    if (from - eye).length_squared() > 9.0 {
-        return from;
+#[derive(Clone, Debug)]
+pub struct WeaponProjectionRig {
+    hand_tags: Vec<Md3Tag>,
+    weapon_flash: Vec3,
+    hand_origin: Vec3,
+    hand_angles: [f32; 3],
+    strong_first_frame: usize,
+    strong_last_frame: usize,
+    strong_fps: f32,
+}
+
+fn hand_config(config: &[u8]) -> Option<(Vec3, [f32; 3], usize, usize, f32)> {
+    let text = std::str::from_utf8(config).ok()?;
+    let mut hand_offset = None;
+    let mut animations = Vec::new();
+    let mut strong = None;
+
+    for line in text.lines() {
+        let (code, comment) = line
+            .split_once("//")
+            .map_or((line, ""), |(code, comment)| (code, comment));
+        let tokens: Vec<_> = code.split_whitespace().collect();
+        if tokens
+            .first()
+            .is_some_and(|token| token.eq_ignore_ascii_case("handOffset"))
+            && tokens.len() >= 7
+        {
+            let values: Option<Vec<f32>> = tokens[1..7].iter().map(|v| v.parse().ok()).collect();
+            let values = values?;
+            hand_offset = Some((
+                Vec3::new(values[0], values[1], values[2]),
+                [values[3], values[4], values[5]],
+            ));
+            continue;
+        }
+        if tokens.len() >= 4 {
+            let values: Option<Vec<usize>> = tokens[..3].iter().map(|v| v.parse().ok()).collect();
+            let fps = tokens[3].parse::<f32>().ok();
+            if let (Some(values), Some(fps)) = (values, fps) {
+                let animation = (values[0], values[1], fps);
+                if comment.to_ascii_lowercase().contains("attack strong") {
+                    strong = Some(animation);
+                }
+                animations.push(animation);
+            }
+        }
     }
-    let cam = ViewAngles::from_array(view_angles).to_vectors();
-    let muzzle = eye + cam.forward * 28.0 + cam.right * 7.0 - cam.up * 7.0;
-    let dist = (to - eye).length();
-    if dist <= 36.0 {
-        from
-    } else if dist < 80.0 {
-        from.lerp(muzzle, (dist - 36.0) / 44.0)
-    } else {
-        muzzle
+
+    let (origin, angles) = hand_offset?;
+    let (first, last, fps) = strong.or_else(|| animations.get(2).copied())?;
+    (fps > 0.0 && first <= last).then_some((origin, angles, first, last, fps))
+}
+
+impl WeaponProjectionRig {
+    pub fn load(content: &Content, weapon: WeaponId) -> Result<Self, String> {
+        let name = weapon.def().name;
+        let weapon_path = format!("models/weapons/{name}/{name}.md3");
+        let hand_path = format!("models/weapons/{name}/{name}_hand.md3");
+        let config_path = format!("models/weapons/{name}/{name}.cfg");
+
+        let hand = content
+            .model(&hand_path)
+            .map_err(|error| format!("{hand_path}: {error}"))?;
+        let weapon_model = content
+            .model(&weapon_path)
+            .map_err(|error| format!("{weapon_path}: {error}"))?;
+        let config = content
+            .read(&config_path)
+            .map_err(|error| format!("{config_path}: {error}"))?;
+        let (hand_origin, hand_angles, strong_first_frame, strong_last_frame, strong_fps) =
+            hand_config(&config).ok_or_else(|| format!("{config_path}: invalid hand animation"))?;
+
+        let mut hand_tags = Vec::with_capacity(hand.frames.len());
+        for frame in 0..hand.frames.len() {
+            hand_tags.push(
+                hand.tag(frame, "tag_weapon")
+                    .cloned()
+                    .ok_or_else(|| format!("{hand_path}: frame {frame} has no tag_weapon"))?,
+            );
+        }
+        let weapon_flash = weapon_model
+            .tag(0, "tag_flash")
+            .map(|tag| tag.origin)
+            .ok_or_else(|| format!("{weapon_path}: no tag_flash"))?;
+
+        let max_frame = hand_tags.len().saturating_sub(1);
+        Ok(Self {
+            hand_tags,
+            weapon_flash,
+            hand_origin,
+            hand_angles,
+            strong_first_frame: strong_first_frame.min(max_frame),
+            strong_last_frame: strong_last_frame.min(max_frame),
+            strong_fps,
+        })
     }
+
+    fn hand_tag(&self, animation_age: f32) -> Md3Tag {
+        let position = (animation_age * self.strong_fps).clamp(
+            0.0,
+            (self.strong_last_frame - self.strong_first_frame) as f32,
+        );
+        let frame = position.floor() as usize;
+        let fraction = position - frame as f32;
+        let from = self.strong_first_frame + frame;
+        let to = (from + 1).min(self.strong_last_frame);
+        let from_tag = &self.hand_tags[from];
+        let to_tag = &self.hand_tags[to];
+        let rows: [Vec3; 3] = std::array::from_fn(|row| {
+            from_tag.axis.rows[row]
+                .lerp(to_tag.axis.rows[row], fraction)
+                .normalized_or(from_tag.axis.rows[row])
+        });
+        Md3Tag {
+            name: "tag_weapon".to_owned(),
+            origin: from_tag.origin.lerp(to_tag.origin, fraction),
+            axis: Mat3::from_rows(rows[0], rows[1], rows[2]),
+        }
+    }
+
+    pub fn projection_source(&self, eye: Vec3, view_angles: [f32; 3], animation_age: f32) -> Vec3 {
+        self.projection_source_scaled(eye, view_angles, animation_age, 1.0, 1.0)
+    }
+
+    fn projection_source_scaled(
+        &self,
+        eye: Vec3,
+        view_angles: [f32; 3],
+        animation_age: f32,
+        hand_origin_forward_scale: f32,
+        hand_axis_forward_scale: f32,
+    ) -> Vec3 {
+        let view = ViewAngles::from_array(view_angles);
+        let camera = view.to_vectors();
+        let hand_origin = eye
+            + camera.forward * (self.hand_origin.x * hand_origin_forward_scale)
+            + camera.right * self.hand_origin.y
+            + camera.up * self.hand_origin.z;
+        let hand_view = Angles::new(
+            -view.pitch + self.hand_angles[0],
+            view.yaw + self.hand_angles[1],
+            view.roll + self.hand_angles[2],
+        )
+        .to_vectors();
+        let hand_transform = Mat4::from_cols([
+            [
+                hand_view.forward.x * hand_axis_forward_scale,
+                hand_view.forward.y * hand_axis_forward_scale,
+                hand_view.forward.z * hand_axis_forward_scale,
+                0.0,
+            ],
+            [hand_view.right.x, hand_view.right.y, hand_view.right.z, 0.0],
+            [hand_view.up.x, hand_view.up.y, hand_view.up.z, 0.0],
+            [hand_origin.x, hand_origin.y, hand_origin.z, 1.0],
+        ]);
+        let weapon_transform = hand_transform.mul(&tag_matrix(&self.hand_tag(animation_age)));
+        let projected = weapon_transform.transform_point(self.weapon_flash);
+        Vec3::new(projected.x, projected.y, projected.z)
+    }
+
+    pub fn projection_source_for_view(
+        &self,
+        eye: Vec3,
+        view_angles: [f32; 3],
+        animation_age: f32,
+        aspect: f32,
+        view_fov_x: f32,
+        zoomed: bool,
+    ) -> Vec3 {
+        let adjusted_view_fov = adjusted_fov_x(view_fov_x, aspect);
+        let view_tangent = (0.5 * adjusted_view_fov.to_radians()).tan();
+        let origin_scale = aspect / view_tangent.max(1e-4);
+        let axis_scale = if zoomed {
+            1.0
+        } else {
+            let gun_fov = adjusted_fov_x(75.0, aspect);
+            let gun_tangent = (0.5 * gun_fov.to_radians()).tan();
+            gun_tangent / view_tangent.max(1e-4)
+        };
+        self.projection_source_scaled(eye, view_angles, animation_age, origin_scale, axis_scale)
+    }
+}
+
+fn calc_fov_y(fov_x: f32, aspect: f32) -> f32 {
+    ((0.5 * fov_x.to_radians()).tan() / aspect.max(1e-4))
+        .atan()
+        .to_degrees()
+        * 2.0
+}
+
+fn calc_fov_x(fov_y: f32, aspect: f32) -> f32 {
+    ((0.5 * fov_y.to_radians()).tan() * aspect.max(1e-4))
+        .atan()
+        .to_degrees()
+        * 2.0
+}
+
+fn adjusted_fov_x(fov_x: f32, aspect: f32) -> f32 {
+    if (aspect - 4.0 / 3.0).abs() < 1e-4 || (aspect - 5.0 / 4.0).abs() < 1e-4 || aspect < 1.0 {
+        return fov_x;
+    }
+    let four_by_three_y = calc_fov_y(fov_x, 4.0 / 3.0);
+    calc_fov_x(four_by_three_y, aspect).max(fov_x)
+}
+
+pub fn load_weapon_projection_rigs(content: &Content) -> HashMap<WeaponId, WeaponProjectionRig> {
+    [
+        WeaponId::Machinegun,
+        WeaponId::Riotgun,
+        WeaponId::Lasergun,
+        WeaponId::Electrobolt,
+        WeaponId::Instagun,
+    ]
+    .into_iter()
+    .filter_map(|weapon| match WeaponProjectionRig::load(content, weapon) {
+        Ok(rig) => Some((weapon, rig)),
+        Err(error) => {
+            tracing::warn!(?weapon, %error, "weapon projection rig unavailable");
+            None
+        }
+    })
+    .collect()
+}
+
+/// Projects the first-person ray through the stock hand/weapon tag hierarchy.
+pub fn beam_start(
+    rig: Option<&WeaponProjectionRig>,
+    from: Vec3,
+    eye: Vec3,
+    view_angles: [f32; 3],
+    animation_age: f32,
+    aspect: f32,
+    view_fov_x: f32,
+    zoomed: bool,
+) -> Vec3 {
+    rig.map_or(from, |rig| {
+        rig.projection_source_for_view(eye, view_angles, animation_age, aspect, view_fov_x, zoomed)
+    })
 }
 
 #[cfg(test)]
@@ -277,6 +505,59 @@ mod tests {
         assert!(projectile_visible(&rocket, Vec3::ZERO));
         rocket.age_ms = 200;
         assert!(projectile_visible(&rocket, Vec3::ZERO));
+    }
+
+    #[test]
+    fn weapon_projection_composes_hand_and_flash_tags() {
+        let rig = WeaponProjectionRig {
+            hand_tags: vec![Md3Tag {
+                name: "tag_weapon".to_owned(),
+                origin: Vec3::new(10.0, 2.0, -3.0),
+                axis: Mat3::IDENTITY,
+            }],
+            weapon_flash: Vec3::new(5.0, 0.0, 1.0),
+            hand_origin: Vec3::new(4.0, 1.0, -2.0),
+            hand_angles: [0.0; 3],
+            strong_first_frame: 0,
+            strong_last_frame: 0,
+            strong_fps: 30.0,
+        };
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+
+        let projected = rig.projection_source(eye, [0.0; 3], 0.0);
+        assert_eq!(projected, eye + Vec3::new(19.0, -3.0, -4.0));
+    }
+
+    #[test]
+    fn hand_config_selects_the_strong_attack_animation() {
+        let config = br#"
+            handOffset 4 5 -6 1 2 3
+            0 29 0 15 // IDLE
+            31 40 0 30 // ATTACK WEAK
+            41 50 0 24 // ATTACK STRONG
+        "#;
+        assert_eq!(
+            hand_config(config),
+            Some((Vec3::new(4.0, 5.0, -6.0), [1.0, 2.0, 3.0], 41, 50, 24.0))
+        );
+    }
+
+    #[test]
+    fn missing_weapon_rig_falls_back_to_authoritative_origin() {
+        let from = Vec3::new(10.0, 0.0, 0.0);
+        assert_eq!(
+            beam_start(
+                None,
+                from,
+                Vec3::ZERO,
+                [0.0; 3],
+                0.0,
+                16.0 / 9.0,
+                100.0,
+                false
+            ),
+            from
+        );
     }
 
     #[test]
@@ -335,6 +616,35 @@ mod tests {
         }
         for bk in BeamKind::ALL {
             check_shader(bk.shader());
+        }
+    }
+
+    #[test]
+    fn stock_weapon_rigs_match_qfusion_projection_sources() {
+        use qf_content::assets::AssetManager;
+        let dir: std::path::PathBuf = std::env::var("QF_BASEWSW")
+            .or_else(|_| std::env::var("WARSOW_BASEWSW"))
+            .unwrap_or_else(|_| r"C:\Program Files (x86)\Warsow 2.1\basewsw".into())
+            .into();
+        if !dir.is_dir() {
+            return;
+        }
+        let mut content = AssetManager::new();
+        content.mount_pk3_dir(&dir).unwrap();
+        let rigs = load_weapon_projection_rigs(&content);
+        let expected = [
+            (WeaponId::Machinegun, Vec3::new(30.956, -0.138, -13.644)),
+            (WeaponId::Riotgun, Vec3::new(17.313, -1.219, -10.924)),
+            (WeaponId::Electrobolt, Vec3::new(29.249, -1.397, -11.461)),
+            (WeaponId::Lasergun, Vec3::new(24.730, 0.381, -13.375)),
+            (WeaponId::Instagun, Vec3::new(31.122, -1.849, -9.008)),
+        ];
+        for (weapon, reference) in expected {
+            let actual = rigs[&weapon].projection_source(Vec3::ZERO, [0.0; 3], 0.0);
+            assert!(
+                (actual - reference).length() < 0.01,
+                "{weapon:?}: {actual:?} != {reference:?}"
+            );
         }
     }
 }

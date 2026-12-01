@@ -23,6 +23,7 @@ use qf_content::shader::{Blend, MapSource, Shader, Stage};
 use qf_math::{Mat4, Vec3};
 use qf_sim::entities::MoverPose;
 
+use crate::seams::{DynamicLight, PackedDynamicLights, pack_dynamic_lights};
 use crate::upload;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -52,6 +53,7 @@ struct ViewUniform {
     mvp: Mat4,
     eye_time: [f32; 4],
     params: [f32; 4],
+    lights: PackedDynamicLights,
 }
 
 fn build_vertices(mesh: &WorldMesh) -> Vec<Vertex> {
@@ -662,9 +664,11 @@ impl WorldRenderer {
         eye: [f32; 3],
         time: f32,
         movers: &[MoverPose],
+        dynamic_lights: &[DynamicLight],
     ) {
         profiling::scope!("render::world_prepare");
         self.time = time;
+        let (lights, light_count) = pack_dynamic_lights(dynamic_lights);
         upload::write_buffer(
             belt,
             encoder,
@@ -673,7 +677,8 @@ impl WorldRenderer {
             bytemuck::bytes_of(&ViewUniform {
                 mvp,
                 eye_time: [eye[0], eye[1], eye[2], time],
-                params: [LIGHT_SCALE, 0.0, 0.0, 0.0],
+                params: [LIGHT_SCALE, light_count as f32, 0.0, 0.0],
+                lights,
             }),
         );
 

@@ -9,8 +9,8 @@ pub mod player;
 pub mod weapons;
 
 pub use firing::{
-    CombatTarget, Combatant, EnemyCombatant, EnemyTarget, PlayerInput, Projectile, WeaponEvent,
-    Weapons,
+    CombatTarget, Combatant, EnemyCombatant, EnemyTarget, LASERGUN_TRACE_EXTENT, PlayerInput,
+    Projectile, WeaponEvent, Weapons,
 };
 pub use inventory::{Inventory, WeaponState};
 pub use items::{ItemDef, ItemId, ItemKind};

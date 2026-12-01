@@ -17,6 +17,7 @@ use qf_sim::combat::player::{DamageCause, DamageRequest, Player, Team};
 use qf_sim::combat::weapons::WeaponId;
 use qf_sim::entities::{Gametype, MapEntities, MoverPose, TriggerEvent, Victim};
 use qf_sim::movement::player::NoclipPlayer;
+use qf_sim::movement::pmove::PmTrace;
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
 use qf_sim::sim::{Sim, SimEvent, SimView};
 use qf_sim::value::Value;
@@ -974,6 +975,10 @@ impl GameHost {
 
     pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
         self.game.core().sim.mover_sound_specs()
+    }
+
+    pub fn trace_solid(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> PmTrace {
+        self.game.core().trace(start, mins, maxs, end)
     }
 
     pub fn view(&mut self) -> SimView {

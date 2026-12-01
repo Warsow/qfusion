@@ -9,21 +9,32 @@ use qf_math::Vec3;
 use qf_sim::combat::{Projectile, WeaponEvent, WeaponId};
 use std::collections::{HashMap, HashSet};
 
+use crate::DynamicLight;
+
 const MAX_BEAMS: usize = 256;
 const MAX_HITS: usize = 256;
 const MAX_SPRITES: usize = 512;
+const LASER_BEAM_LIFE: f32 = 0.065;
 const TRAIL_STEP_ROCKET: f32 = 22.0;
 const TRAIL_STEP_GRENADE: f32 = 26.0;
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
+const EXPLOSION_LIGHT_COLOR: [f32; 3] = [1.0, 0.75, 0.4];
+const EXPLOSION_LIGHT_SECONDS: f32 = 0.6;
+const EXPLOSION_LIGHT_MIN_RADIUS: f32 = 160.0;
+pub const EXPLOSION_LIGHT_RADIUS: f32 = 400.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BeamEffect {
+    pub id: u64,
     pub player: usize,
+    pub weapon: WeaponId,
     pub kind: BeamKind,
     pub from: Vec3,
     pub to: Vec3,
+    pub view_angles: [f32; 3],
     pub color: [f32; 3],
     pub age: f32,
+    pub animation_age: f32,
     pub life: f32,
 }
 
@@ -31,20 +42,74 @@ impl BeamEffect {
     pub fn alpha(&self) -> f32 {
         let t = (self.age / self.life).clamp(0.0, 1.0);
         let fade = match self.kind {
-            BeamKind::LaserBeam => 1.0 - t * 0.25,
+            BeamKind::LaserBeam => 1.0,
             BeamKind::ElectroBeam | BeamKind::InstaBeam => {
-                if t < 0.35 {
+                if t < 0.5 {
                     1.0
                 } else {
-                    (1.0 - (t - 0.35) / 0.65).clamp(0.0, 1.0)
+                    (1.0 - (t - 0.5) / 0.5).clamp(0.0, 1.0)
                 }
             }
-            BeamKind::BulletTracer => 1.0 - t,
+            BeamKind::BulletTracer => 1.0,
         };
         if self.kind == BeamKind::InstaBeam {
-            fade * 0.55
+            fade * 0.35
         } else {
             fade
+        }
+    }
+
+    pub(crate) fn visible_segment(&self, visual_from: Vec3) -> Option<(Vec3, Vec3)> {
+        if self.kind != BeamKind::BulletTracer {
+            return Some((visual_from, self.to));
+        }
+
+        let (prestep, min_length, distance_percentage): (f32, f32, f32) = match self.weapon {
+            WeaponId::Machinegun => (16.0, 96.0, 0.24),
+            WeaponId::Riotgun => (16.0, 200.0, 0.18),
+            _ => return Some((self.from, self.to)),
+        };
+        let segment = self.to - visual_from;
+        let total_distance = segment.length();
+        if total_distance <= prestep {
+            return None;
+        }
+
+        let dir = segment * (1.0 / total_distance);
+        let half_length = 0.5
+            * min_length
+                .max(distance_percentage * total_distance)
+                .min(total_distance);
+        let speed = (total_distance / self.life).max(3000.0);
+        let center = prestep + speed * self.age;
+        let near = center - half_length;
+        let far = center + half_length;
+        if near <= prestep || far >= total_distance {
+            return None;
+        }
+        Some((visual_from + dir * near, visual_from + dir * far))
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        match self.weapon {
+            WeaponId::Machinegun => 6.0,
+            WeaponId::Riotgun => 4.0,
+            _ => self.kind.width(),
+        }
+    }
+
+    pub(crate) fn num_planes(&self) -> usize {
+        match self.kind {
+            BeamKind::ElectroBeam | BeamKind::InstaBeam => 3,
+            BeamKind::LaserBeam | BeamKind::BulletTracer => 1,
+        }
+    }
+
+    pub(crate) fn tile_length(&self, visible_length: f32) -> f32 {
+        if self.kind == BeamKind::BulletTracer {
+            visible_length.max(1.0)
+        } else {
+            self.kind.tile_length()
         }
     }
 }
@@ -119,13 +184,62 @@ impl SpriteEffect {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FlashLight {
+    origin: Vec3,
+    radius: f32,
+    color: [f32; 3],
+    age: f32,
+    life: f32,
+}
+
+/// Short-lived render-only lights with a linear intensity fade.
+#[derive(Debug, Default)]
+pub struct EffectLights {
+    flashes: Vec<FlashLight>,
+}
+
+impl EffectLights {
+    pub fn explosion(&mut self, origin: Vec3, radius: f32) {
+        self.flashes.push(FlashLight {
+            origin,
+            radius: radius.max(EXPLOSION_LIGHT_MIN_RADIUS),
+            color: EXPLOSION_LIGHT_COLOR,
+            age: 0.0,
+            life: EXPLOSION_LIGHT_SECONDS,
+        });
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        for flash in &mut self.flashes {
+            flash.age += dt;
+        }
+        self.flashes.retain(|flash| flash.age < flash.life);
+    }
+
+    pub fn lights(&self) -> Vec<DynamicLight> {
+        self.flashes
+            .iter()
+            .map(|flash| DynamicLight {
+                origin: flash.origin,
+                radius: flash.radius,
+                color: flash.color,
+                intensity: (1.0 - flash.age / flash.life).clamp(0.0, 1.0),
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Fx {
     pub beams: Vec<BeamEffect>,
     pub hits: Vec<HitEffect>,
     pub sprites: Vec<SpriteEffect>,
     trail_heads: HashMap<u32, Vec3>,
+    last_fire_directions: HashMap<usize, Vec3>,
     serial: u32,
+    next_beam_id: u64,
+    effect_lights: EffectLights,
 }
 
 impl Fx {
@@ -134,15 +248,73 @@ impl Fx {
         (self.serial as f32 * GOLDEN_ANGLE).rem_euclid(std::f32::consts::TAU)
     }
 
-    fn push_beam(&mut self, beam: BeamEffect) {
+    fn push_beam(&mut self, mut beam: BeamEffect) {
         if beam.kind == BeamKind::LaserBeam {
-            self.beams
-                .retain(|b| !(b.kind == BeamKind::LaserBeam && b.player == beam.player));
+            if let Some(existing) = self.beams.iter_mut().find(|existing| {
+                existing.kind == BeamKind::LaserBeam && existing.player == beam.player
+            }) {
+                beam.id = existing.id;
+                beam.animation_age = existing.animation_age;
+                *existing = beam;
+                return;
+            }
+        }
+        if beam.id == 0 {
+            self.next_beam_id = self.next_beam_id.wrapping_add(1).max(1);
+            beam.id = self.next_beam_id;
         }
         if self.beams.len() >= MAX_BEAMS {
             self.beams.remove(0);
         }
         self.beams.push(beam);
+    }
+
+    pub fn has_laser_beam(&self, player: usize) -> bool {
+        self.beams
+            .iter()
+            .any(|beam| beam.kind == BeamKind::LaserBeam && beam.player == player)
+    }
+
+    /// Updates the local LG pose. `keep_alive` refreshes its lifetime only while fire is held.
+    pub fn track_laser_beam(
+        &mut self,
+        player: usize,
+        from: Vec3,
+        to: Vec3,
+        view_angles: [f32; 3],
+        keep_alive: bool,
+    ) -> bool {
+        if let Some(beam) = self
+            .beams
+            .iter_mut()
+            .find(|beam| beam.kind == BeamKind::LaserBeam && beam.player == player)
+        {
+            beam.from = from;
+            beam.to = to;
+            beam.view_angles = view_angles;
+            if keep_alive {
+                beam.age = 0.0;
+                beam.life = LASER_BEAM_LIFE;
+            }
+            return true;
+        }
+        if !keep_alive {
+            return false;
+        }
+        self.push_beam(BeamEffect {
+            id: 0,
+            player,
+            weapon: WeaponId::Lasergun,
+            kind: BeamKind::LaserBeam,
+            from,
+            to,
+            view_angles,
+            color: [1.0; 3],
+            age: 0.0,
+            animation_age: 0.0,
+            life: LASER_BEAM_LIFE,
+        });
+        true
     }
 
     fn push_hit(&mut self, hit: HitEffect) {
@@ -162,8 +334,10 @@ impl Fx {
     /// Ages active effects by `dt` seconds, spawns effects for `events`, and emits trail
     /// sprites behind flying projectiles.
     pub fn update(&mut self, dt: f32, events: &[WeaponEvent], projectiles: &[Projectile]) {
+        self.effect_lights.advance(dt);
         for b in &mut self.beams {
             b.age += dt;
+            b.animation_age += dt;
         }
         for h in &mut self.hits {
             h.age += dt;
@@ -172,12 +346,13 @@ impl Fx {
             s.age += dt;
             s.origin += s.velocity * dt;
         }
-        self.beams.retain(|b| b.age < b.life);
-        self.hits.retain(|h| h.age < h.life);
-        self.sprites.retain(|s| s.age < s.life);
-
         for event in events {
             match *event {
+                WeaponEvent::Fired {
+                    player, direction, ..
+                } => {
+                    self.last_fire_directions.insert(player, direction);
+                }
                 WeaponEvent::Tracer {
                     player,
                     weapon,
@@ -200,12 +375,17 @@ impl Fx {
             }
         }
 
+        self.beams.retain(|b| b.age < b.life);
+        self.hits.retain(|h| h.age < h.life);
+        self.sprites.retain(|s| s.age < s.life);
+
         self.update_trails(projectiles);
     }
 
     /// Spawns large explosion fireballs and shockwave rings (e.g. Bomb site detonations).
     pub fn add_explosions(&mut self, origins: &[Vec3]) {
         for &origin in origins {
+            self.effect_lights.explosion(origin, EXPLOSION_LIGHT_RADIUS);
             let rot = self.next_angle();
             self.push_sprite(SpriteEffect {
                 kind: SpriteKind::RocketExplosion,
@@ -236,24 +416,47 @@ impl Fx {
         }
     }
 
+    pub fn dynamic_lights(&self) -> Vec<DynamicLight> {
+        self.effect_lights.lights()
+    }
+
     fn spawn_tracer(&mut self, player: usize, weapon: WeaponId, from: Vec3, to: Vec3) {
         let (kind, color, life) = match weapon {
-            WeaponId::Lasergun => (BeamKind::LaserBeam, [1.0, 0.9, 0.4], 0.065),
-            WeaponId::Electrobolt => (BeamKind::ElectroBeam, [0.75, 0.9, 1.0], 0.50),
-            WeaponId::Instagun => (BeamKind::InstaBeam, [1.0, 0.15, 0.55], 0.50),
-            WeaponId::Machinegun => (BeamKind::BulletTracer, [1.0, 0.85, 0.4], 0.08),
-            WeaponId::Riotgun => (BeamKind::BulletTracer, [1.0, 0.8, 0.35], 0.07),
+            WeaponId::Lasergun => (BeamKind::LaserBeam, [1.0; 3], LASER_BEAM_LIFE),
+            WeaponId::Electrobolt => (BeamKind::ElectroBeam, [1.0; 3], 0.40),
+            WeaponId::Instagun => (BeamKind::InstaBeam, [1.0, 0.0, 0.4], 0.40),
+            WeaponId::Machinegun => (BeamKind::BulletTracer, [1.0; 3], 0.20),
+            WeaponId::Riotgun => (BeamKind::BulletTracer, [1.0; 3], 0.125),
             _ => return,
         };
+        let direction = self
+            .last_fire_directions
+            .get(&player)
+            .copied()
+            .unwrap_or((to - from).normalized_or(Vec3::X));
+        let view_angles = Self::direction_to_view_angles(direction);
         self.push_beam(BeamEffect {
+            id: 0,
             player,
+            weapon,
             kind,
             from,
             to,
+            view_angles,
             color,
             age: 0.0,
+            animation_age: 0.0,
             life,
         });
+    }
+
+    fn direction_to_view_angles(direction: Vec3) -> [f32; 3] {
+        let direction = direction.normalized_or(Vec3::X);
+        [
+            direction.z.atan2(direction.length_xy()).to_degrees(),
+            direction.y.atan2(direction.x).to_degrees(),
+            0.0,
+        ]
     }
 
     fn spawn_impact(&mut self, weapon: WeaponId, origin: Vec3, normal: Vec3) {
@@ -609,6 +812,33 @@ mod tests {
     }
 
     #[test]
+    fn explosion_light_fades_and_expires() {
+        let mut lights = EffectLights::default();
+        lights.explosion(Vec3::new(1.0, 2.0, 3.0), 100.0);
+
+        let initial = lights.lights();
+        assert_eq!(initial[0].origin, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(initial[0].radius, EXPLOSION_LIGHT_MIN_RADIUS);
+        assert_eq!(initial[0].intensity, 1.0);
+
+        lights.advance(EXPLOSION_LIGHT_SECONDS * 0.5);
+        assert!((lights.lights()[0].intensity - 0.5).abs() < 1e-4);
+
+        lights.advance(EXPLOSION_LIGHT_SECONDS);
+        assert!(lights.lights().is_empty());
+    }
+
+    #[test]
+    fn explosion_effects_include_render_only_light() {
+        let mut fx = Fx::default();
+        fx.add_explosions(&[Vec3::ZERO]);
+        assert_eq!(fx.dynamic_lights().len(), 1);
+
+        fx.update(EXPLOSION_LIGHT_SECONDS, &[], &[]);
+        assert!(fx.dynamic_lights().is_empty());
+    }
+
+    #[test]
     fn enemy_impacts_spawn_normal_hit_effects() {
         let mut fx = Fx::default();
         fx.update(
@@ -642,5 +872,151 @@ mod tests {
         }
         assert_eq!(fx.beams.len(), 1);
         assert_eq!(fx.beams[0].to, Vec3::new(200.0, 0.0, 0.0));
+        let id = fx.beams[0].id;
+        fx.beams[0].animation_age = 0.2;
+        fx.update(
+            0.01,
+            &[WeaponEvent::Tracer {
+                player: 0,
+                weapon: WeaponId::Lasergun,
+                from: Vec3::ZERO,
+                to: Vec3::X * 300.0,
+            }],
+            &[],
+        );
+        assert_eq!(fx.beams[0].id, id);
+        assert!(
+            fx.beams[0].animation_age >= 0.2,
+            "smooth refire must not reset the hand animation phase"
+        );
+    }
+
+    #[test]
+    fn tracked_lasergun_updates_in_place_every_frame() {
+        let mut fx = Fx::default();
+        assert!(fx.track_laser_beam(2, Vec3::ZERO, Vec3::X * 100.0, [0.0; 3], true));
+        assert!(fx.track_laser_beam(
+            2,
+            Vec3::Y,
+            Vec3::Y + Vec3::X * 200.0,
+            [0.0, 10.0, 0.0],
+            true
+        ));
+
+        assert_eq!(fx.beams.len(), 1);
+        assert_eq!(fx.beams[0].from, Vec3::Y);
+        assert_eq!(fx.beams[0].to, Vec3::Y + Vec3::X * 200.0);
+        assert_eq!(fx.beams[0].age, 0.0);
+
+        fx.update(0.01, &[], &[]);
+        assert!(fx.track_laser_beam(
+            2,
+            Vec3::Z,
+            Vec3::Z + Vec3::X * 250.0,
+            [0.0, 20.0, 0.0],
+            false
+        ));
+        assert_eq!(fx.beams[0].to, Vec3::Z + Vec3::X * 250.0);
+        assert!(
+            fx.beams[0].age > 0.0,
+            "release tracking must not restart the linger timer"
+        );
+
+        fx.update(1.0, &[], &[]);
+        assert!(fx.beams.is_empty());
+        assert!(!fx.track_laser_beam(2, Vec3::Z, Vec3::Z + Vec3::X * 300.0, [0.0; 3], false));
+        assert!(fx.track_laser_beam(2, Vec3::Z, Vec3::Z + Vec3::X * 300.0, [0.0; 3], true));
+        assert_eq!(fx.beams.len(), 1, "held fire recreates a stale-free beam");
+    }
+
+    #[test]
+    fn transient_beam_remembers_the_fired_view_instead_of_later_camera_motion() {
+        let mut fx = Fx::default();
+        fx.update(
+            0.0,
+            &[
+                WeaponEvent::Fired {
+                    player: 0,
+                    weapon: WeaponId::Electrobolt,
+                    origin: Vec3::ZERO,
+                    direction: Vec3::new(0.0, 1.0, 0.0),
+                },
+                WeaponEvent::Tracer {
+                    player: 0,
+                    weapon: WeaponId::Electrobolt,
+                    from: Vec3::ZERO,
+                    to: Vec3::Y * 500.0,
+                },
+            ],
+            &[],
+        );
+
+        assert_eq!(fx.beams[0].view_angles, [0.0, 90.0, 0.0]);
+        let frozen_from = fx.beams[0].from;
+        fx.update(0.02, &[], &[]);
+        assert_eq!(fx.beams[0].from, frozen_from);
+        assert_eq!(fx.beams[0].view_angles, [0.0, 90.0, 0.0]);
+    }
+
+    #[test]
+    fn bullet_tracers_are_moving_segments_not_full_rays() {
+        let mut fx = Fx::default();
+        fx.update(
+            0.0,
+            &[WeaponEvent::Tracer {
+                player: 0,
+                weapon: WeaponId::Machinegun,
+                from: Vec3::ZERO,
+                to: Vec3::new(1000.0, 0.0, 0.0),
+            }],
+            &[],
+        );
+        let beam = fx.beams[0];
+
+        assert!(beam.visible_segment(beam.from).is_none());
+        let mut advanced = beam;
+        advanced.age = 0.03;
+        let visual_muzzle = advanced.from + Vec3::Y * 10.0;
+        let (from, to) = advanced.visible_segment(visual_muzzle).unwrap();
+        assert!(from.x > 0.0);
+        assert!(from.y > 0.0 && from.y < visual_muzzle.y);
+        assert!(
+            (to - from)
+                .normalized_or(Vec3::ZERO)
+                .cross((advanced.to - visual_muzzle).normalized_or(Vec3::ZERO))
+                .length()
+                < 1e-5
+        );
+        assert!(to.x < 1000.0);
+        assert!((to - from).length() < 300.0);
+    }
+
+    #[test]
+    fn beam_dimensions_match_qfusion_defaults() {
+        let mut fx = Fx::default();
+        for weapon in [
+            WeaponId::Lasergun,
+            WeaponId::Electrobolt,
+            WeaponId::Instagun,
+        ] {
+            fx.update(
+                0.0,
+                &[WeaponEvent::Tracer {
+                    player: 0,
+                    weapon,
+                    from: Vec3::ZERO,
+                    to: Vec3::X * 500.0,
+                }],
+                &[],
+            );
+            let beam = *fx.beams.last().unwrap();
+            let expected = match weapon {
+                WeaponId::Lasergun => (12.0, 1),
+                WeaponId::Electrobolt => (32.0, 3),
+                WeaponId::Instagun => (48.0, 3),
+                _ => unreachable!(),
+            };
+            assert_eq!((beam.width(), beam.num_planes()), expected);
+        }
     }
 }
