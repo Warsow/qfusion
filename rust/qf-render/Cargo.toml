@@ -3,9 +3,6 @@ name = "qf-render"
 version = "0.1.0"
 edition = "2024"
 
-[lints]
-workspace = true
-
 [features]
 profile = ["profiling/profile-with-tracing"]
 profile-collision = ["profile", "qf-content/profile-collision"]

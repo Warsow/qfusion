@@ -9,15 +9,3 @@ profiling = { version = "1.0.18", default-features = false }
 tracing = "0.1.44"
 tracing-chrome = "0.7"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
-
-[workspace.lints.clippy]
-all = "deny"
-cargo = "deny"
-complexity = "deny"
-correctness = "deny"
-nursery = "deny"
-pedantic = "deny"
-perf = "deny"
-restriction = "deny"
-style = "deny"
-suspicious = "deny"

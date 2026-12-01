@@ -133,7 +133,11 @@ impl MapEntities {
                     maxs: walker.0.state.maxs,
                 });
             if let Some(hitbox) = hitbox {
-                self.world.entity_mut(entity).insert(hitbox);
+                if let Some(mut existing_hitbox) = self.world.get_mut::<Hitbox>(entity) {
+                    *existing_hitbox = hitbox;
+                } else {
+                    self.world.entity_mut(entity).insert(hitbox);
+                }
             }
         }
     }

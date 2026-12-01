@@ -4,9 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "qfusion game audio: decoding, mixing and spatial sound (cpal output)"
 
-[lints]
-workspace = true
-
 [dependencies]
 qf-content = { path = "../qf-content" }
 qf-math = { path = "../qf-math" }

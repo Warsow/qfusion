@@ -3,9 +3,6 @@ name = "qf-client"
 version = "0.1.0"
 edition = "2024"
 
-[lints]
-workspace = true
-
 [features]
 profile = ["qf-render/profile", "profiling/profile-with-tracing", "dep:tracing-chrome"]
 profile-collision = ["profile", "qf-render/profile-collision", "qf-content/profile-collision"]

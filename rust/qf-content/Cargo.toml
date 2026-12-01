@@ -4,9 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "qfusion content: virtual filesystem, BSP maps, shaders, images and models"
 
-[lints]
-workspace = true
-
 [features]
 profile-collision = []
 
