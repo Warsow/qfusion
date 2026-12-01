@@ -49,39 +49,39 @@ pub(crate) struct DynamicModelId(pub u32);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct EnemyId(pub u32);
 
-/// Fixed position and yaw of a static enemy.
+/// Spawn-time origin and angles (`s.origin`, `s.angles`).
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub(crate) struct EnemyPlacement {
+pub(crate) struct Placement {
     pub origin: Vec3,
-    pub yaw_degrees: f32,
+    pub angles: Vec3,
 }
 
-/// Canonical standing-player combat AABB, stored locally at origin + mins/maxs.
+/// Canonical entity combat AABB, with world-space origin and local bounds.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub(crate) struct EnemyHitbox {
+pub(crate) struct Hitbox {
+    pub origin: Vec3,
     pub mins: Vec3,
     pub maxs: Vec3,
 }
 
-/// Authoritative health and damageability of a static enemy.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub(crate) struct EnemyCombat {
-    pub health: f32,
-    pub max_health: f32,
-    pub alive: bool,
-    pub damage_active: bool,
-}
+pub(crate) struct Health(pub f32);
 
-/// Visual-only visibility. This never changes combat damageability.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaxHealth(pub f32);
+
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EnemyVisible(pub bool);
+pub(crate) struct Alive(pub bool);
 
-/// Model and optional skin reference for static enemy presentation.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Damageable(pub bool);
+
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Knockback(pub Vec3);
+
+/// Optional presentation skin shared by all model-bearing entities.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EnemyAssets {
-    pub model: EntityModelReference,
-    pub skin: Option<String>,
-}
+pub(crate) struct EntitySkin(pub Option<String>);
 
 /// Stable engine-facing player slot. Shared by physics and gametype entities,
 /// so there is no separate roster entity per player.
@@ -105,13 +105,6 @@ pub(super) struct Links {
     pub killtarget: Option<String>,
     pub message: Option<String>,
     pub delay_ms: i64,
-}
-
-/// Spawn-time origin and angles (`s.origin`, `s.angles`).
-#[derive(Component, Clone, Copy, Debug)]
-pub(super) struct Placement {
-    pub origin: Vec3,
-    pub angles: Vec3,
 }
 
 /// Brush model volume of an entity.

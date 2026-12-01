@@ -5,9 +5,9 @@ use crate::combat::pickups::{
     PickupEvent, apply_item_parts, item_bounds, player_touch_bounds, respawn_if_due,
 };
 
+use super::components::{Alive, Health};
 use super::components::{EntityVisible, Level, LumpIndex, Outbox, PickupItem, Placement};
-use super::players::{Armor, Health, Noclip, PlayerStats, TeamC, Walker};
-use super::weapons::Alive;
+use super::players::{Armor, Noclip, PlayerStats, TeamC, Walker};
 
 pub(super) fn step(world: &mut World) {
     let now_ms = u64::try_from(world.resource::<Level>().time_ms.max(0)).unwrap_or(0);

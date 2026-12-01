@@ -46,7 +46,6 @@ mod pickups;
 #[cfg(test)]
 mod player_tests;
 mod players;
-pub mod roster;
 mod schedule;
 mod spawn;
 #[cfg(test)]

@@ -14,7 +14,10 @@ use crate::combat::inventory::Inventory;
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
 
-use super::components::{EnemyCombat, EnemyHitbox, EnemyId, EnemyPlacement, Level, Outbox, SimRng};
+use super::components::{
+    Alive, Damageable, EnemyId, Health, Hitbox, Knockback, Level, MaxHealth, Outbox, Placement,
+    SimRng,
+};
 use super::movers::MoverWorld;
 use super::players::{Walker, in_slot_order};
 use super::schedule::Borrowed;
@@ -22,10 +25,6 @@ use super::schedule::Borrowed;
 /// Attack/select buttons of the usercmd; select and cycle are consumed by the tick.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct WeaponCmd(pub PlayerInput);
-
-/// Dead players keep their entity but neither shoot nor get hit.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Alive(pub bool);
 
 /// A projectile in flight.
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -102,24 +101,32 @@ pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {
 }
 
 fn enemy_targets(world: &World) -> Vec<EnemyCombatant> {
-    let Some(mut query) =
-        world.try_query::<(&EnemyId, &EnemyPlacement, &EnemyHitbox, &EnemyCombat)>()
-    else {
+    let Some(mut query) = world.try_query::<(
+        &EnemyId,
+        &Placement,
+        &Hitbox,
+        &Health,
+        &MaxHealth,
+        &Alive,
+        &Damageable,
+    )>() else {
         return Vec::new();
     };
     let mut enemies: Vec<_> = query
         .iter(world)
-        .filter(|(_, _, _, combat)| combat.alive && combat.damage_active && combat.health > 0.0)
-        .map(|(id, placement, hitbox, combat)| EnemyCombatant {
-            id: id.0,
-            origin: placement.origin,
-            mins: hitbox.mins,
-            maxs: hitbox.maxs,
-            health: combat.health,
-            max_health: combat.max_health,
-            alive: combat.alive,
-            damage_active: combat.damage_active,
-        })
+        .filter(|(_, _, _, health, _, alive, damageable)| alive.0 && damageable.0 && health.0 > 0.0)
+        .map(
+            |(id, placement, hitbox, health, max_health, alive, damageable)| EnemyCombatant {
+                id: id.0,
+                origin: placement.origin,
+                mins: hitbox.mins,
+                maxs: hitbox.maxs,
+                health: health.0,
+                max_health: max_health.0,
+                alive: alive.0,
+                damage_active: damageable.0,
+            },
+        )
         .collect();
     enemies.sort_unstable_by_key(|enemy| enemy.id);
     enemies
@@ -140,17 +147,25 @@ fn apply_enemy_events(world: &mut World, events: &[WeaponEvent]) {
         let Some(entity) = existing else {
             continue;
         };
-        let Some(mut combat) = world.get_mut::<EnemyCombat>(entity) else {
-            continue;
-        };
-        if !combat.damage_active || !combat.alive || combat.health <= 0.0 {
+        if !world.get::<Damageable>(entity).is_some_and(|value| value.0)
+            || !world.get::<Alive>(entity).is_some_and(|value| value.0)
+        {
             continue;
         }
-        combat.health = (combat.health - amount).max(0.0);
-        if combat.health <= 0.0 {
-            combat.health = 0.0;
-            combat.alive = false;
-            combat.damage_active = false;
+        let Some(health) = world.get::<Health>(entity).map(|value| value.0) else {
+            continue;
+        };
+        if health <= 0.0 {
+            continue;
+        }
+        let health = (health - amount).max(0.0);
+        world.get_mut::<Health>(entity).expect("enemy health").0 = health;
+        if health <= 0.0 {
+            world.get_mut::<Alive>(entity).expect("enemy alive").0 = false;
+            world
+                .get_mut::<Damageable>(entity)
+                .expect("enemy damageable")
+                .0 = false;
         }
     }
 }
@@ -182,9 +197,15 @@ pub(super) fn step(world: &mut World) {
         let angles = walker.0.view_angles.to_entity();
         combatants[usize::from(slot)] = Combatant {
             alive: world.get::<Alive>(entity).is_none_or(|alive| alive.0),
-            origin: walker.0.state.origin,
-            mins: walker.0.state.mins,
-            maxs: walker.0.state.maxs,
+            origin: world
+                .get::<Hitbox>(entity)
+                .map_or(walker.0.state.origin, |hitbox| hitbox.origin),
+            mins: world
+                .get::<Hitbox>(entity)
+                .map_or(walker.0.state.mins, |hitbox| hitbox.mins),
+            maxs: world
+                .get::<Hitbox>(entity)
+                .map_or(walker.0.state.maxs, |hitbox| hitbox.maxs),
             view_height: walker.0.state.view_height,
             yaw: angles.yaw,
             pitch: angles.pitch,
@@ -256,7 +277,11 @@ pub(super) fn step(world: &mut World) {
     for &(slot, entity) in &players {
         let combatant = std::mem::take(&mut combatants[usize::from(slot)]);
         let mut entity = world.entity_mut(entity);
-        entity.insert((combatant.inventory, WeaponCmd(combatant.input)));
+        entity.insert((
+            combatant.inventory,
+            WeaponCmd(combatant.input),
+            Knockback(combatant.impulse),
+        ));
         if let Some(mut walker) = entity.get_mut::<Walker>() {
             walker.0.state.velocity += combatant.impulse;
         }

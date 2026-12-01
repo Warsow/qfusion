@@ -392,7 +392,7 @@ impl GameHost {
         let result = self
             .call("on_reload", (self.game.clone(), old_version))
             .map(drop);
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         if result.is_ok() {
             tracing::info!(version = self.reloads, "gametype script reloaded");
@@ -408,7 +408,7 @@ impl GameHost {
 
     pub fn start_match(&mut self) -> Result<(), GameError> {
         let result = self.call("start_match", (self.game.clone(),)).map(drop);
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
@@ -474,13 +474,15 @@ impl GameHost {
                     }
                     SimEvent::Trigger(TriggerEvent::Hurt { damage, kill, .. }) => {
                         if !core
-                            .roster()
-                            .get(0)
+                            .sim
+                            .map_mut()
+                            .get_player(0)
                             .is_some_and(|player| player.team.is_spectator())
                         {
                             let amount = if *kill {
-                                core.roster()
-                                    .get(0)
+                                core.sim
+                                    .map_mut()
+                                    .get_player(0)
                                     .map_or(1.0, |player| player.health + player.armor + 1.0)
                             } else {
                                 *damage as f32
@@ -495,8 +497,9 @@ impl GameHost {
                     }
                     SimEvent::Trigger(TriggerEvent::Crush { damage, .. }) => {
                         if !core
-                            .roster()
-                            .get(0)
+                            .sim
+                            .map_mut()
+                            .get_player(0)
                             .is_some_and(|player| player.team.is_spectator())
                         {
                             damage_dispatches.push(DamageDispatch::Player(DamageRequest {
@@ -509,16 +512,18 @@ impl GameHost {
                     }
                     SimEvent::Trigger(TriggerEvent::Kill { .. }) => {
                         if !core
-                            .roster()
-                            .get(0)
+                            .sim
+                            .map_mut()
+                            .get_player(0)
                             .is_some_and(|player| player.team.is_spectator())
                         {
                             damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                                 victim: 0,
                                 attacker: None,
                                 amount: core
-                                    .roster()
-                                    .get(0)
+                                    .sim
+                                    .map_mut()
+                                    .get_player(0)
                                     .map_or(1.0, |player| player.health + player.armor + 1.0),
                                 cause: DamageCause::World,
                             }));
@@ -530,16 +535,18 @@ impl GameHost {
                             Victim::Occupant(id) => usize::try_from(*id).unwrap_or(0),
                         };
                         if !core
-                            .roster()
-                            .get(victim)
+                            .sim
+                            .map_mut()
+                            .get_player(victim)
                             .is_some_and(|player| player.team.is_spectator())
                         {
                             damage_dispatches.push(DamageDispatch::Player(DamageRequest {
                                 victim,
                                 attacker: None,
                                 amount: core
-                                    .roster()
-                                    .get(victim)
+                                    .sim
+                                    .map_mut()
+                                    .get_player(victim)
                                     .map_or(1.0, |player| player.health + player.armor + 1.0),
                                 cause: DamageCause::Telefrag,
                             }));
@@ -567,7 +574,7 @@ impl GameHost {
             }
         }
         let result = self.call("tick", (self.game.clone(),)).map(drop);
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
@@ -575,7 +582,7 @@ impl GameHost {
     pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
         let id = {
             let mut core = self.game.core();
-            let id = core.roster().add(team);
+            let id = core.sim.map_mut().add_roster_player(team);
             core.sim.add_player(
                 u8::try_from(id).expect("maximum player slot count exceeded"),
                 WalkPlayer::from_noclip(&NoclipPlayer {
@@ -592,7 +599,7 @@ impl GameHost {
         let result = self
             .call("on_player_joined", (self.game.clone(), id as i64))
             .map(drop);
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         result?;
         Ok(id)
     }
@@ -604,7 +611,7 @@ impl GameHost {
                 (self.game.clone(), id as i64, team.index() as i64),
             )
             .map(drop);
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
     }
@@ -621,7 +628,7 @@ impl GameHost {
                 args.to_owned(),
             ),
         );
-        self.game.core().roster().clear_hud();
+        self.game.core().sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         let handled = result?.as_bool().unwrap_or(false);
         Ok(handled)
@@ -860,7 +867,10 @@ impl GameHost {
         pitch: f32,
     ) {
         let mut core = self.game.core();
-        assert!(core.roster().get(id).is_some(), "no such player");
+        assert!(
+            core.sim.map_mut().get_player(id).is_some(),
+            "no such player"
+        );
         if let Ok(slot) = u8::try_from(id) {
             core.sim
                 .map_mut()
@@ -918,7 +928,8 @@ impl GameHost {
             .ok_or_else(|| script_error(format!("no such weapon {name}")))?;
         let mut core = self.game.core();
         Ok(core
-            .roster()
+            .sim
+            .map_mut()
             .with_player_mut(id, |player| player.inventory.request_select(weapon))
             .unwrap_or(false))
     }
@@ -1006,7 +1017,7 @@ impl GameHost {
     }
 
     pub fn movement_locked(&self) -> bool {
-        self.game.core().roster().movement_locked()
+        self.game.core().sim.map_mut().movement_locked()
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1031,28 +1042,37 @@ impl GameHost {
     pub fn player(&self, id: usize) -> Player {
         self.game
             .core()
-            .roster()
-            .get(id)
+            .sim
+            .map_mut()
+            .get_player(id)
             .expect("no such player")
             .clone()
     }
 
     pub fn player_count(&self) -> usize {
-        self.game.core().roster().len()
+        self.game.core().sim.map_mut().player_count()
     }
 
     /// Gametype-defined HUD values for one player, computed and cached on first access
     /// after a tick or out-of-tick mutation (see the script's `hud` hook).
     pub fn hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
-        if let Some(values) = self.game.core().roster().hud(id) {
+        if let Some(values) = self.game.core().sim.map_mut().hud(id) {
             return Ok(values.clone());
         }
         if !self.hooks.contains("hud") {
-            self.game.core().roster().publish_hud(id, BTreeMap::new());
+            self.game
+                .core()
+                .sim
+                .map_mut()
+                .publish_hud(id, BTreeMap::new());
             return Ok(BTreeMap::new());
         }
         let values = self.compute_hud(id)?;
-        self.game.core().roster().publish_hud(id, values.clone());
+        self.game
+            .core()
+            .sim
+            .map_mut()
+            .publish_hud(id, values.clone());
         Ok(values)
     }
 
@@ -1063,17 +1083,17 @@ impl GameHost {
         id: usize,
         f: impl FnOnce(&BTreeMap<String, Value>) -> R,
     ) -> Result<R, GameError> {
-        if self.game.core().roster().hud(id).is_none() {
+        if self.game.core().sim.map_mut().hud(id).is_none() {
             let values = if self.hooks.contains("hud") {
                 self.compute_hud(id)?
             } else {
                 BTreeMap::new()
             };
-            self.game.core().roster().publish_hud(id, values);
+            self.game.core().sim.map_mut().publish_hud(id, values);
         }
         let mut core = self.game.core();
-        let roster = core.roster();
-        Ok(f(roster.hud(id).expect("HUD cache was populated")))
+        let map = core.sim.map_mut();
+        Ok(f(map.hud(id).expect("HUD cache was populated")))
     }
     fn compute_hud(&mut self, id: usize) -> Result<BTreeMap<String, Value>, GameError> {
         let result = self.call("hud", (self.game.clone(), id as i64))?;

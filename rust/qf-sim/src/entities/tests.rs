@@ -508,13 +508,12 @@ fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
 
     let mut map = MapEntities::spawn(&entities, &boxes);
     map.init_roster();
-    assert_eq!(map.roster().add(Team::Alpha), 0);
-    map.roster()
-        .with_player_mut(0, |player| {
-            player.alive = true;
-            player.health = 90.0;
-        })
-        .unwrap();
+    assert_eq!(map.add_roster_player(Team::Alpha), 0);
+    map.with_player_mut(0, |player| {
+        player.alive = true;
+        player.health = 90.0;
+    })
+    .unwrap();
     let mut sim = Sim::new(map, 7);
     sim.add_player(
         0,
@@ -536,7 +535,7 @@ fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
     assert!(pickups.iter().all(|(event, origin)| {
         *origin == Vec3::ZERO && matches!(event, PickupEvent::PickedUp { player: 0, .. })
     }));
-    assert_eq!(sim.map_mut().roster().get(0).unwrap().health, 95.0);
+    assert_eq!(sim.map_mut().get_player(0).unwrap().health, 95.0);
     assert_eq!(sim.inventory(0).unwrap().ammo(WeaponId::Machinegun), 100);
     assert_eq!(sim.entity_visibility(), vec![(0, false), (1, false)]);
 
@@ -576,7 +575,7 @@ fn spectator_players_do_not_touch_pickups() {
     let boxes = Boxes(Vec::new());
     let mut map = MapEntities::spawn(&entities, &boxes);
     map.init_roster();
-    assert_eq!(map.roster().add(Team::Spectator), 0);
+    assert_eq!(map.add_roster_player(Team::Spectator), 0);
     map.set_alive(0, true);
     map.set_noclip(0, false);
 

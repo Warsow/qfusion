@@ -14,8 +14,8 @@ use qf_content::assets::stock_asset_references;
 use qf_content::bsp::entities::Entity as LumpEntity;
 
 use super::components::{
-    Classname, Enabled, EntityAssets, EntityVisible, Level, LumpIndex, MoverSoundComp, Occupants,
-    Outbox, PendingTouches, PickupItem, Placement, Player, Registry, ScriptRng, SimRng,
+    Classname, Enabled, EntityAssets, EntitySkin, EntityVisible, Level, LumpIndex, MoverSoundComp,
+    Occupants, Outbox, PendingTouches, PickupItem, Placement, Player, Registry, ScriptRng, SimRng,
     SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::{
@@ -116,6 +116,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
                             has_origin: entity.get("origin").and_then(Vec3::parse).is_some(),
                         },
                         EntityVisible(true),
+                        EntitySkin(None),
                     ));
                 }
                 Some(entity_id)
