@@ -5,8 +5,6 @@ use qf_content::bsp::entities::Entity;
 use qf_math::{Bounds, Vec3};
 use rhai::{Dynamic, Map};
 
-use super::api::export_entity;
-
 pub(super) struct CatalogEntry {
     pub(super) index: usize,
     pub(super) classname_lower: Option<String>,
@@ -181,4 +179,36 @@ fn vector(value: Vec3) -> rhai::Array {
         .iter()
         .map(|component| Dynamic::from_float(f64::from(*component)))
         .collect()
+}
+
+pub(super) fn export_entity(entity: &Entity, models: &[Model]) -> Map {
+    let mut map = Map::new();
+    for (key, value) in &entity.properties {
+        let parsed = match key.as_str() {
+            "origin" | "angles" => Vec3::parse(value).map(|v| Dynamic::from(vector(v))),
+            _ => None,
+        };
+        map.insert(
+            key.as_str().into(),
+            parsed.unwrap_or_else(|| Dynamic::from(value.clone())),
+        );
+    }
+    let model = entity
+        .get("model")
+        .and_then(|model| model.strip_prefix('*'))
+        .and_then(|index| index.parse::<usize>().ok())
+        .and_then(|index| models.get(index));
+    if let Some(model) = model {
+        let mut bounds = Map::new();
+        bounds.insert(
+            "mins".into(),
+            Dynamic::from(vector(Vec3::from_array(model.mins))),
+        );
+        bounds.insert(
+            "maxs".into(),
+            Dynamic::from(vector(Vec3::from_array(model.maxs))),
+        );
+        map.insert("bounds".into(), Dynamic::from(bounds));
+    }
+    map
 }

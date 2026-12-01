@@ -13,20 +13,34 @@ fn init(g) {
     this.beta_spawns = [];
     this.fallback_spawns = [];
 
-    for e in g.entities() {
-        if e.classname == () || e.origin == () {
-            continue;
+    for e in g.entities_by_classname("team_ctf_alphaspawn") {
+        this.alpha_spawns.push(spawn_point(e));
+    }
+    for e in g.entities_by_classname("team_ctf_betaspawn") {
+        this.beta_spawns.push(spawn_point(e));
+    }
+
+    let fallback_entities = [];
+    for classname in ["info_player_deathmatch", "info_player_start", "info_player_intermission"] {
+        for e in g.entities_by_classname(classname) {
+            fallback_entities.push(e);
         }
-        let class = e.classname.to_lower();
-        if class == "team_ctf_alphaspawn" {
-            this.alpha_spawns.push(spawn_point(e));
-        } else if class == "team_ctf_betaspawn" {
-            this.beta_spawns.push(spawn_point(e));
-        } else if class == "info_player_deathmatch"
-               || class == "info_player_start"
-               || class == "info_player_intermission" {
-            this.fallback_spawns.push(spawn_point(e));
+    }
+    let i = 0;
+    while i + 1 < fallback_entities.len() {
+        let j = i;
+        while j + 1 < fallback_entities.len() {
+            if fallback_entities[j].index > fallback_entities[j + 1].index {
+                let tmp = fallback_entities[j];
+                fallback_entities[j] = fallback_entities[j + 1];
+                fallback_entities[j + 1] = tmp;
+            }
+            j += 1;
         }
+        i += 1;
+    }
+    for e in fallback_entities {
+        this.fallback_spawns.push(spawn_point(e));
     }
 
     if this.alpha_spawns.len() == 0
@@ -44,7 +58,8 @@ fn start_match(g) {
     this.match_state = "playing";
     this.started = true;
     g.set_movement_locked(false);
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.team(id) != 2 && !g.alive(id) {
             this.spawn_player(g, id);
         }
@@ -93,7 +108,7 @@ fn spawn_player(g, id) {
     let free = [];
     for s in spawns {
         let taken = false;
-        for p in 0..g.player_count() {
+        for p in g.players() {
             if g.alive(p) && g.origin(p) == s.origin {
                 taken = true;
                 break;
@@ -139,7 +154,8 @@ fn on_team_change(g, id, team) {
 
 fn team_size(g, team) {
     let n = 0;
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.team(id) == team {
             n += 1;
         }
@@ -169,7 +185,8 @@ fn on_damage(g, victim, attacker, amount) {
 }
 
 fn tick(g) {
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.alive(id) && !g.is_spectator(id) && !g.in_world(g.origin(id)) {
             g.set_stat(id, "deaths", g.stat(id, "deaths") + 1);
             g.emit("killed", #{ victim: id, attacker: -1 });

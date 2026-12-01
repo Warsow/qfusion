@@ -3,7 +3,7 @@
 // This script owns the rules: match and round lifecycle, roles, bomb carrier, planting,
 // arming, defusing, explosions, scoring and the HUD data. It is not tied to a map: it
 // finds spawns and bomb sites by entity classname through the generic host API
-// (`g.entities()`, `g.trace()`, `g.los()`, `g.spawn()`, ...). Teams are 0 (alpha) and
+// (`g.entities_by_classname(...)`, `g.trace()`, `g.los()`, `g.spawn()`, ...). Teams are 0 (alpha) and
 // 1 (beta). Times are milliseconds unless a config value says seconds.
 
 // Legacy cvar defaults: g_bomb_roundtime, g_bomb_bombtimer, g_bomb_armtime,
@@ -135,21 +135,15 @@ fn init(g) {
 
 // Legacy roles pick spawns by role, not team colour: attackers use the beta spawns.
 fn scan_map(g) {
-    let entities = g.entities();
     let letters = ["A", "B"];
-    for e in entities {
-        if e.classname == () || e.origin == () {
-            continue;
-        }
-        let class = e.classname.to_lower();
-        if class == "team_ctf_betaspawn" {
-            this.atk_spawns.push(spawn_point(e));
-        } else if class == "team_ctf_alphaspawn" {
-            this.def_spawns.push(spawn_point(e));
-        }
+    for e in g.entities_by_classname("team_ctf_betaspawn") {
+        this.atk_spawns.push(spawn_point(e));
     }
-    for e in entities {
-        if e.classname == () || e.origin == () || e.classname.to_lower() != "misc_capture_area_indicator" {
+    for e in g.entities_by_classname("team_ctf_alphaspawn") {
+        this.def_spawns.push(spawn_point(e));
+    }
+    for e in g.entities_by_classname("misc_capture_area_indicator") {
+        if e.origin == () {
             continue;
         }
         if this.sites.len() >= 2 {
@@ -170,8 +164,8 @@ fn scan_map(g) {
         }
         let triggers = [];
         if e.targetname != () {
-            for o in entities {
-                if o.classname != () && o.classname.to_lower() == "trigger_capture_area" && o.target == e.targetname && o.bounds != () {
+            for o in g.entities_by_classname("trigger_capture_area") {
+                if o.target == e.targetname && o.bounds != () {
                     triggers.push(o.bounds);
                 }
             }
@@ -192,7 +186,8 @@ fn start_match(g) {
     this.ready = #{};
     g.set_movement_locked(true);
     g.emit("countdown", #{});
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if !g.is_spectator(id) {
             this.spawn_player(g, id);
         }
@@ -239,7 +234,7 @@ fn spawn_player(g, id) {
     let free = [];
     for s in spawns {
         let taken = false;
-        for p in 0..g.player_count() {
+        for p in g.players() {
             if g.alive(p) && g.origin(p) == s.origin {
                 taken = true;
                 break;
@@ -260,7 +255,8 @@ fn spawn_player(g, id) {
 
 fn team_alive(g, team) {
     let n = 0;
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.alive(id) && g.team(id) == team {
             n += 1;
         }
@@ -270,7 +266,8 @@ fn team_alive(g, team) {
 
 fn team_size(g, team) {
     let n = 0;
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.team(id) == team {
             n += 1;
         }
@@ -383,7 +380,8 @@ fn on_command(g, id, name, args) {
 fn check_all_ready(g) {
     let active = 0;
     let all_ready = true;
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if !g.is_spectator(id) {
             active += 1;
             let key = id.to_string();
@@ -579,10 +577,12 @@ fn begin_pre(g) {
     this.pending = [];
     this.bomb = new_bomb();
     g.reset_explosives();
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         g.ghost(id);
     }
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if !g.is_spectator(id) {
             this.spawn_player(g, id);
         }
@@ -596,7 +596,8 @@ fn begin_pre(g) {
 fn give_bomb(g) {
     let attackers = [];
     let preferred = [];
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.team(id) == this.attacker && !g.is_spectator(id) {
             attackers.push(id);
             if this.cfg.carriers && g.stat(id, "no_carrier") == 0 {
@@ -755,7 +756,8 @@ fn step_dropping(g) {
 
 fn try_pickup(g) {
     let b = bomb_bounds(this.bomb.origin);
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if !g.alive(id) || g.team(id) != this.attacker {
             continue;
         }
@@ -827,7 +829,8 @@ fn try_plant(g, carrier) {
 fn nearby(g, team) {
     let center = vadd(this.bomb.origin, [0.0, 0.0, 8.0]);
     let found = [];
-    for id in 0..g.player_count() {
+    for p in g.players() {
+        let id = p.id;
         if g.alive(id) && g.team(id) == team && vdist(center, g.origin(id)) <= 100.0 && g.los(center, g.origin(id)) {
             found.push(id);
         }

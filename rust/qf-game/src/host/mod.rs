@@ -8,54 +8,44 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use qf_content::assets::{AssetManager, AssetReference};
 use qf_content::bsp::entities::Entity;
 use qf_content::bsp::{Bsp, Model};
 use qf_math::{Bounds, Vec3};
-use qf_sim::combat::firing::{PlayerInput, Projectile, WeaponEvent};
-use qf_sim::combat::player::{DamageCause, DamageRequest, Player, Team};
-use qf_sim::combat::weapons::WeaponId;
-use qf_sim::entities::{Gametype, MapEntities, MoverPose, TriggerEvent};
-use qf_sim::movement::player::NoclipPlayer;
-use qf_sim::movement::pmove::PmTrace;
-use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
-use qf_sim::sim::{Sim, SimEvent, SimView};
+use qf_sim::combat::firing::WeaponEvent;
+use qf_sim::combat::player::Player;
+use qf_sim::entities::{Gametype, MapEntities, TriggerEvent};
+use qf_sim::sim::{Sim, SimEvent};
 use qf_sim::value::Value;
 use rhai::{AST, CallFnOptions, Dynamic, Engine, FuncArgs, Map, Scope};
 
 use self::api::register_api;
 use self::catalog::EntityCatalog;
 use self::core::{Core, HostScope};
+use self::dispatch::DamageDispatch;
 use self::event::value_from_dynamic;
 use self::sandbox::{sandboxed_engine, script_error};
 use self::world::ModelBounds;
 
 pub const TICK_MS: u64 = 8;
-const MAX_DAMAGE_DISPATCHES: usize = 4096;
 
 mod api;
 mod catalog;
 mod core;
+mod dispatch;
 mod event;
+mod handles;
+mod lifecycle;
 mod sandbox;
 mod world;
 
-pub use core::{EntHandle, Game, PlayerHandle};
+#[cfg(test)]
+mod tests;
+
 pub use event::{GameError, GameEvent};
+pub use handles::{EntHandle, Game, PlayerHandle};
 pub use sandbox::MAX_HOOK_OPERATIONS;
 pub use world::{GameModels, GameWorld, OwnedBspWorld};
 
-enum DamageDispatch {
-    Player(DamageRequest),
-    Enemy {
-        enemy_id: u32,
-        attacker: i64,
-        amount: f32,
-        remaining_health: f32,
-    },
-}
-
-/// A loaded gametype running against one map.
 pub struct GameHost {
     core: Core,
     engine: Engine,
@@ -230,7 +220,6 @@ impl GameHost {
         host.sync_bomb_world_model();
         Ok(host)
     }
-
     fn call(&mut self, name: &str, args: impl FuncArgs) -> Result<Dynamic, GameError> {
         profiling::scope!("qf-game::GameHost::call");
         let result = match self.call_raw(name, args) {
@@ -284,123 +273,6 @@ impl GameHost {
         Ok(result)
     }
 
-    fn dispatch_player_damage(&mut self, request: DamageRequest) -> Result<(), GameError> {
-        let previous = self.core.active_damage.replace(request);
-        let result = self.call_raw(
-            "on_damage",
-            (
-                Game,
-                request.victim as i64,
-                request.attacker.map_or(-1, |attacker| attacker as i64),
-                f64::from(request.amount),
-            ),
-        );
-        self.core.active_damage = previous;
-        self.sync_bomb_world_model();
-        result.map(drop)
-    }
-
-    fn flush_pending_dispatches(&mut self) -> Result<(), GameError> {
-        let mut dispatched = 0;
-        loop {
-            let (players, enemies) = {
-                let core = &mut self.core;
-                (
-                    std::mem::take(&mut core.pending_damage),
-                    std::mem::take(&mut core.pending_enemy_damage),
-                )
-            };
-            if players.is_empty() && enemies.is_empty() {
-                return Ok(());
-            }
-            for request in players {
-                dispatched += 1;
-                if dispatched > MAX_DAMAGE_DISPATCHES {
-                    let core = &mut self.core;
-                    core.pending_damage.clear();
-                    core.pending_enemy_damage.clear();
-                    return Err(script_error(
-                        "damage callbacks exceeded the per-call dispatch limit",
-                    ));
-                }
-                if let Err(error) = self.dispatch_player_damage(request) {
-                    let core = &mut self.core;
-                    core.pending_damage.clear();
-                    core.pending_enemy_damage.clear();
-                    return Err(error);
-                }
-            }
-            for (enemy_id, attacker, amount, remaining_health) in enemies {
-                dispatched += 1;
-                if dispatched > MAX_DAMAGE_DISPATCHES {
-                    let core = &mut self.core;
-                    core.pending_damage.clear();
-                    core.pending_enemy_damage.clear();
-                    return Err(script_error(
-                        "damage callbacks exceeded the per-call dispatch limit",
-                    ));
-                }
-                if let Err(error) = self.call_raw(
-                    "on_enemy_damage",
-                    (
-                        Game,
-                        enemy_id as i64,
-                        attacker,
-                        f64::from(amount),
-                        f64::from(remaining_health),
-                    ),
-                ) {
-                    let core = &mut self.core;
-                    core.pending_damage.clear();
-                    core.pending_enemy_damage.clear();
-                    return Err(error);
-                }
-                self.sync_bomb_world_model();
-            }
-        }
-    }
-    fn sync_bomb_world_model(&mut self) {
-        let has_bomb = match self.state.read_lock::<Map>() {
-            Some(state) => state.contains_key("bomb"),
-            None => false,
-        };
-        if !has_bomb {
-            return;
-        }
-        let spec = (|| {
-            let state = self.state.read_lock::<Map>()?;
-            let bomb = state.get("bomb")?.read_lock::<Map>()?;
-            let bomb_state = bomb.get("state")?.clone().into_string().ok()?;
-            let origin = bomb
-                .get("origin")?
-                .clone()
-                .into_array()
-                .ok()
-                .and_then(|origin| api::to_vec3(&origin).ok())?;
-            let model = match bomb_state.as_str() {
-                "dropping" | "dropped" | "planting" | "planted" | "defused" => {
-                    qf_content::assets::paths::models::BOMB
-                }
-                "armed" => qf_content::assets::paths::models::BOMB_ACTIVE,
-                _ => return None,
-            };
-            Some((
-                origin,
-                0.0,
-                vec![qf_content::assets::EntityModelReference {
-                    model: model.to_owned(),
-                    attach_to_tag: None,
-                    animated: false,
-                }],
-            ))
-        })();
-        self.core.sim.set_dynamic_model(0, spec);
-    }
-
-    /// Number of hook invocations that errored or overran their budget. A hook fault
-    /// aborts only that invocation; earlier writes stand and a `script_fault` event is
-    /// queued. What to do after repeated faults (disable the gametype on a server) is
-    /// the caller's policy.
     pub fn faults(&self) -> u32 {
         self.faults
     }
@@ -457,7 +329,6 @@ impl GameHost {
         result
     }
 
-    /// Advances the simulation by one fixed 8 ms tick.
     pub fn tick(&mut self) -> Result<(), GameError> {
         profiling::scope!("qf-game::GameHost::tick");
         let damage_dispatches = {
@@ -532,412 +403,6 @@ impl GameHost {
         self.core.sim.map_mut().clear_hud();
         self.sync_bomb_world_model();
         result
-    }
-
-    pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
-        let id = {
-            let core = &mut self.core;
-            let id = core.sim.map_mut().add_roster_player(team);
-            core.sim.add_player(
-                u8::try_from(id).expect("maximum player slot count exceeded"),
-                WalkPlayer::from_noclip(&NoclipPlayer {
-                    position: Vec3::ZERO,
-                    view_angles: qf_math::ViewAngles::ZERO,
-                }),
-            );
-
-            let slot = u8::try_from(id).expect("maximum player slot count exceeded");
-            core.sim.set_noclip(slot, team.is_spectator());
-            core.sim.set_alive(slot, false);
-            id
-        };
-        let result = self.call("on_player_joined", (Game, id as i64)).map(drop);
-        self.core.sim.map_mut().clear_hud();
-        result?;
-        Ok(id)
-    }
-
-    pub fn change_team(&mut self, id: usize, team: Team) -> Result<(), GameError> {
-        let result = self
-            .call("on_team_change", (Game, id as i64, team.index() as i64))
-            .map(drop);
-        self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
-        result
-    }
-
-    /// Runs a player command such as `drop` or `primary rl eb`; returns whether the
-    /// script handled it.
-    pub fn command(&mut self, id: usize, name: &str, args: &str) -> Result<bool, GameError> {
-        let result = self.call(
-            "on_command",
-            (Game, id as i64, name.to_owned(), args.to_owned()),
-        );
-        self.core.sim.map_mut().clear_hud();
-        self.sync_bomb_world_model();
-        let handled = result?.as_bool().unwrap_or(false);
-        Ok(handled)
-    }
-
-    /// Damage from another player (or the world when `attacker` is `None`).
-    pub fn damage(
-        &mut self,
-        victim: usize,
-        attacker: Option<usize>,
-        amount: f32,
-    ) -> Result<(), GameError> {
-        self.dispatch_player_damage(DamageRequest {
-            victim,
-            attacker,
-            amount,
-            cause: DamageCause::World,
-        })?;
-        self.flush_pending_dispatches()
-    }
-
-    fn enemy_damage_hook(
-        &mut self,
-        enemy_id: u32,
-        attacker: i64,
-        amount: f32,
-        remaining_health: f32,
-    ) -> Result<(), GameError> {
-        let result = self
-            .call(
-                "on_enemy_damage",
-                (
-                    Game,
-                    enemy_id as i64,
-                    attacker,
-                    f64::from(amount),
-                    f64::from(remaining_health),
-                ),
-            )
-            .map(drop);
-        self.sync_bomb_world_model();
-        result
-    }
-
-    /// Spawns or replaces an enemy with the default Viciious model and skin.
-    pub fn set_enemy_at(
-        &mut self,
-        id: u32,
-        origin: Vec3,
-        yaw: f32,
-        health: f32,
-    ) -> Result<(), GameError> {
-        if !origin.to_array().iter().copied().all(f32::is_finite) {
-            return Err(script_error("enemy origin must be finite"));
-        }
-        if !yaw.is_finite() {
-            return Err(script_error("enemy yaw must be finite"));
-        }
-        if !health.is_finite() || health <= 0.0 {
-            return Err(script_error("enemy health must be finite and positive"));
-        }
-        if !self
-            .core
-            .sim
-            .map_mut()
-            .set_enemy_at(id, origin, yaw, health)
-        {
-            return Err(script_error("invalid static enemy specification"));
-        }
-        Ok(())
-    }
-
-    /// Script-facing spawn or replace for Rust callers and tests.
-    pub fn set_enemy(
-        &mut self,
-        id: u32,
-        origin: Vec3,
-        yaw: f32,
-        health: f32,
-        model: String,
-        skin: Option<String>,
-    ) -> Result<(), GameError> {
-        if !origin.to_array().iter().copied().all(f32::is_finite) {
-            return Err(script_error("enemy origin must be finite"));
-        }
-        if !yaw.is_finite() {
-            return Err(script_error("enemy yaw must be finite"));
-        }
-        if !health.is_finite() || health <= 0.0 {
-            return Err(script_error("enemy health must be finite and positive"));
-        }
-        if model.trim().is_empty() {
-            return Err(script_error("enemy model path must not be empty"));
-        }
-        let skin = skin.filter(|skin| !skin.trim().is_empty());
-        if !self.core.sim.map_mut().set_enemy_with_model(
-            id,
-            origin,
-            yaw,
-            health,
-            qf_content::assets::EntityModelReference {
-                model,
-                attach_to_tag: None,
-                animated: false,
-            },
-            skin,
-        ) {
-            return Err(script_error("invalid static enemy specification"));
-        }
-        Ok(())
-    }
-
-    pub fn clear_enemy(&mut self, id: u32) -> Result<(), GameError> {
-        if !self.enemy_exists(id) {
-            return Err(script_error(format!("no such enemy {id}")));
-        }
-        self.core.sim.map_mut().clear_enemy(id);
-        Ok(())
-    }
-
-    pub fn set_enemy_visible(&mut self, id: u32, visible: bool) -> Result<(), GameError> {
-        if !self.enemy_exists(id) {
-            return Err(script_error(format!("no such enemy {id}")));
-        }
-        self.core.sim.map_mut().set_enemy_visible(id, visible);
-        Ok(())
-    }
-
-    pub fn enemy_health(&self, id: u32) -> Option<f32> {
-        self.core.sim.map().enemy_health(id)
-    }
-
-    pub fn enemy_alive(&self, id: u32) -> bool {
-        self.core.sim.map().enemy_alive(id)
-    }
-
-    pub fn enemies(&self) -> Vec<qf_sim::entities::EnemyView> {
-        self.core.sim.map().enemies()
-    }
-
-    pub fn enemy_views(&self) -> Vec<qf_sim::entities::EnemyView> {
-        self.enemies()
-    }
-
-    fn enemy_exists(&self, id: u32) -> bool {
-        self.enemies().iter().any(|enemy| enemy.id == id)
-    }
-
-    /// Applies script-originated damage once in the simulation, then invokes
-    /// `on_enemy_damage(g, id, -1, amount, remaining_health)` if it is defined.
-    pub fn apply_enemy_damage(&mut self, id: u32, amount: f32) -> Result<bool, GameError> {
-        if !amount.is_finite() || amount <= 0.0 {
-            return Err(script_error("enemy damage must be finite and positive"));
-        }
-        if !self.enemy_exists(id) {
-            return Err(script_error(format!("no such enemy {id}")));
-        }
-        if !self.enemy_alive(id) {
-            return Ok(false);
-        }
-        let remaining = match self.core.sim.map_mut().apply_enemy_damage(id, amount) {
-            Some(remaining) => remaining,
-            None => return Ok(false),
-        };
-        self.enemy_damage_hook(id, -1, amount, remaining)?;
-        Ok(true)
-    }
-
-    /// Routes the damage of the simulation's weapon events through the script's
-    /// player `on_damage` or enemy `on_enemy_damage` rule; other event kinds are
-    /// for rendering and audio.
-    pub fn apply_weapon_events(&mut self, events: &[WeaponEvent]) -> Result<(), GameError> {
-        let mut enemy_health: BTreeMap<u32, f32> = BTreeMap::new();
-        {
-            let core = &mut self.core;
-            for enemy in core.sim.map_mut().enemies() {
-                if let Some(health) = core.sim.map_mut().enemy_health(enemy.id) {
-                    enemy_health.insert(enemy.id, health);
-                }
-            }
-        }
-        for event in events {
-            match event {
-                WeaponEvent::Damage {
-                    victim,
-                    attacker,
-                    amount,
-                    ..
-                } => {
-                    self.dispatch_player_damage(DamageRequest {
-                        victim: *victim,
-                        attacker: Some(*attacker),
-                        amount: *amount,
-                        cause: DamageCause::Weapon,
-                    })?;
-                    self.flush_pending_dispatches()?;
-                }
-                WeaponEvent::EnemyDamage {
-                    victim,
-                    attacker,
-                    amount,
-                    ..
-                } => {
-                    let remaining = enemy_health
-                        .entry(*victim)
-                        .and_modify(|health| {
-                            *health = (*health - *amount).max(0.0);
-                        })
-                        .or_insert(0.0);
-                    self.enemy_damage_hook(*victim, *attacker as i64, *amount, *remaining)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub fn set_player_motion(
-        &mut self,
-        id: usize,
-        origin: Vec3,
-        velocity: Vec3,
-        yaw: f32,
-        pitch: f32,
-    ) {
-        let core = &mut self.core;
-        assert!(
-            core.sim.map_mut().get_player(id).is_some(),
-            "no such player"
-        );
-        if let Ok(slot) = u8::try_from(id) {
-            core.sim
-                .map_mut()
-                .set_player_motion(slot, origin, velocity, yaw, pitch);
-        }
-    }
-
-    pub fn push_input(&mut self, id: usize, command: WalkCommand) {
-        if let Ok(slot) = u8::try_from(id) {
-            self.core.sim.push_input(slot, command);
-        }
-    }
-
-    pub fn push_weapon_input(&mut self, id: usize, input: PlayerInput) {
-        if let Ok(slot) = u8::try_from(id) {
-            self.core.sim.push_weapon_input(slot, input);
-        }
-    }
-
-    pub fn set_alive(&mut self, id: usize, alive: bool) {
-        if let Ok(slot) = u8::try_from(id) {
-            self.core.sim.set_alive(slot, alive);
-        }
-    }
-
-    pub fn set_noclip(&mut self, id: usize, noclip: bool) {
-        if let Ok(slot) = u8::try_from(id) {
-            self.core.sim.set_noclip(slot, noclip);
-        }
-    }
-
-    pub fn noclip(&self, id: usize) -> bool {
-        if let Ok(slot) = u8::try_from(id) {
-            let core = &self.core;
-            core.sim.noclip(slot)
-        } else {
-            false
-        }
-    }
-
-    pub fn last_outcome(&self, id: usize) -> Option<qf_sim::movement::walk::TickOutcome> {
-        let slot = u8::try_from(id).ok()?;
-        let core = &self.core;
-        core.sim.map().last_outcome(slot).cloned()
-    }
-
-    pub fn walk(&self, id: usize) -> Option<WalkPlayer> {
-        let slot = u8::try_from(id).ok()?;
-        let core = &self.core;
-        core.sim.map().player(slot).cloned()
-    }
-
-    pub fn select_weapon(&mut self, id: usize, name: &str) -> Result<bool, GameError> {
-        let weapon = WeaponId::from_name(name)
-            .ok_or_else(|| script_error(format!("no such weapon {name}")))?;
-        let core = &mut self.core;
-        Ok(core
-            .sim
-            .map_mut()
-            .with_player_mut(id, |player| player.inventory.request_select(weapon))
-            .unwrap_or(false))
-    }
-    pub fn inventory(&self, id: usize) -> Option<qf_sim::combat::inventory::Inventory> {
-        let slot = u8::try_from(id).ok()?;
-        let core = &self.core;
-        core.sim.inventory(slot).cloned()
-    }
-
-    pub fn projectiles(&self) -> Vec<Projectile> {
-        self.core.sim.map().projectiles()
-    }
-
-    pub fn movers(&self) -> Vec<MoverPose> {
-        self.core.sim.map().mover_poses()
-    }
-
-    pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
-        self.core.sim.set_asset_manager(assets);
-    }
-
-    pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
-        self.core.sim.asset_manager()
-    }
-
-    pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
-        self.core.sim.static_asset_references()
-    }
-
-    pub fn entity_asset_requirements(&self) -> Vec<qf_sim::entities::EntityAssetRequirements> {
-        self.core.sim.entity_asset_requirements()
-    }
-
-    pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
-        self.core.sim.entity_visibility()
-    }
-
-    pub fn dynamic_models(&self) -> Vec<qf_sim::entities::DynamicModelView> {
-        self.core.sim.dynamic_models()
-    }
-
-    pub fn speaker_sounds(&self) -> Vec<String> {
-        self.core.sim.speaker_sounds()
-    }
-
-    pub fn initial_speaker_events(&self) -> Vec<qf_sim::sound::SoundEvent> {
-        self.core.sim.initial_speaker_events()
-    }
-
-    pub fn speaker_warnings(&self) -> Vec<qf_sim::sound::SpeakerWarning> {
-        self.core.sim.speaker_warnings().to_vec()
-    }
-
-    pub fn mover_sound_specs(&self) -> Vec<qf_sim::sound::MoverSound> {
-        self.core.sim.mover_sound_specs()
-    }
-
-    pub fn trace_solid(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> PmTrace {
-        self.core.trace(start, mins, maxs, end)
-    }
-
-    pub fn view(&self) -> SimView {
-        self.core.sim.view()
-    }
-
-    pub fn edit_walk(&mut self, id: usize, edit: impl FnOnce(&mut WalkPlayer) -> bool) {
-        let Ok(slot) = u8::try_from(id) else {
-            return;
-        };
-        let core = &mut self.core;
-        if let Some(mut walk) = core.sim.map().player(slot).cloned()
-            && edit(&mut walk)
-        {
-            core.sim.add_player(slot, walk);
-        }
     }
 
     pub fn take_events(&mut self) -> Vec<GameEvent> {
@@ -1025,90 +490,5 @@ impl GameHost {
             .iter()
             .filter_map(|(key, value)| Some((key.to_string(), value_from_dynamic(value)?)))
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use qf_math::Vec3;
-    use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
-    use qf_sim::value::Value;
-
-    use super::GameHost;
-
-    struct EmptyWorld;
-
-    impl PmoveWorld for EmptyWorld {
-        fn trace(&self, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
-            PmTrace::miss(end)
-        }
-
-        fn point_contents(&self, _point: Vec3) -> u32 {
-            0
-        }
-    }
-
-    #[test]
-    fn hud_is_lazy_and_cached_until_game_state_changes() {
-        let script = r#"
-            fn init(g) {
-                this.ticks = 0;
-                this.commands = 0;
-                this.hud_calls = 0;
-            }
-            fn tick(g) { this.ticks += 1; }
-            fn on_command(g, id, name, args) {
-                this.commands += 1;
-                true
-            }
-            fn hud(g, id) {
-                this.hud_calls += 1;
-                #{ calls: this.hud_calls, ticks: this.ticks, commands: this.commands }
-            }
-        "#;
-        let mut host = GameHost::new(script, Arc::new(EmptyWorld), &[], &[], None, 1).unwrap();
-        for _ in 0..5 {
-            host.tick().unwrap();
-        }
-
-        let snapshot = |host: &mut GameHost| {
-            host.with_hud(0, |values| {
-                (
-                    values.get("calls").cloned(),
-                    values.get("ticks").cloned(),
-                    values.get("commands").cloned(),
-                )
-            })
-            .unwrap()
-        };
-        let after_ticks = (
-            Some(Value::Int(1)),
-            Some(Value::Int(5)),
-            Some(Value::Int(0)),
-        );
-        assert_eq!(snapshot(&mut host), after_ticks);
-        assert_eq!(snapshot(&mut host), after_ticks);
-
-        host.tick().unwrap();
-        assert_eq!(
-            snapshot(&mut host),
-            (
-                Some(Value::Int(2)),
-                Some(Value::Int(6)),
-                Some(Value::Int(0))
-            )
-        );
-
-        assert!(host.command(0, "bump", "").unwrap());
-        assert_eq!(
-            snapshot(&mut host),
-            (
-                Some(Value::Int(3)),
-                Some(Value::Int(6)),
-                Some(Value::Int(1))
-            )
-        );
     }
 }
