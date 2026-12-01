@@ -415,8 +415,8 @@ and authoritative commands:
 `qf-client` has a unified local implementation backed by `GameHost` and
 `LocalGameSession`, not separate one-off Bomb and Freeplay clients:
 
-- [`bomb.rhai`](../rust/qf-game/scripts/gametypes/bomb.rhai) provides Bomb and
-  Defuse round rules; [`freeplay.rhai`](../rust/qf-game/scripts/gametypes/freeplay.rhai)
+- [`bomb.rhai`](../qf-game/scripts/gametypes/bomb.rhai) provides Bomb and
+  Defuse round rules; [`freeplay.rhai`](../qf-game/scripts/gametypes/freeplay.rhai)
   provides team-based Freeplay. Both use the same `GameHost` session path, and
   `--gametype bomb|freeplay` selects the script (`--freeplay` is a shorthand).
 - Freeplay gives all weapons and infinite ammo, is team-based, respawns players
@@ -493,45 +493,45 @@ network/boot state machine remains future work.
 
 ### Base client
 
-- [`bomb.gtd`](../source/server/game/progs/gametypes/bomb.gtd) - title, maps,
+- [`bomb.gtd`](../../source/server/game/progs/gametypes/bomb.gtd) - title, maps,
   team/round flags, and bot configuration.
-- [`bomb.gt`](../source/server/game/progs/gametypes/bomb.gt) - script
+- [`bomb.gt`](../../source/server/game/progs/gametypes/bomb.gt) - script
   composition.
-- [`main.as`](../source/server/game/progs/gametypes/bomb/main.as) - gametype
+- [`main.as`](../../source/server/game/progs/gametypes/bomb/main.as) - gametype
   options, commands, HUD config strings, warmup/countdown hooks, and scoring.
-- [`player.as`](../source/server/game/progs/gametypes/bomb/player.as) -
+- [`player.as`](../../source/server/game/progs/gametypes/bomb/player.as) -
   loadouts, carrier preference, spawns, and per-player state.
-- [`round.as`](../source/server/game/progs/gametypes/bomb/round.as) - pre/live/
+- [`round.as`](../../source/server/game/progs/gametypes/bomb/round.as) - pre/live/
   finished/post round states, outcomes, timers, and role swaps.
-- [`bomb.as`](../source/server/game/progs/gametypes/bomb/bomb.as) - carrier,
+- [`bomb.as`](../../source/server/game/progs/gametypes/bomb/bomb.as) - carrier,
   drop, plant, arm, defuse, explosion, and objective progress.
-- [`site.as`](../source/server/game/progs/gametypes/bomb/site.as) - site
+- [`site.as`](../../source/server/game/progs/gametypes/bomb/site.as) - site
   discovery, trigger entry, world indicators, and explosion targets.
-- [`PrimaryMenu.qml`](../source/client/ui/PrimaryMenu.qml) - team, ready,
+- [`PrimaryMenu.qml`](../../source/client/ui/PrimaryMenu.qml) - team, ready,
   spectate, and loadout entry points.
-- [`InGameGametypeOptionsPage.qml`](../source/client/ui/InGameGametypeOptionsPage.qml)
+- [`InGameGametypeOptionsPage.qml`](../../source/client/ui/InGameGametypeOptionsPage.qml)
   - loadout selection UI.
-- [`HudObjectiveStatus.qml`](../source/client/ui/HudObjectiveStatus.qml) -
+- [`HudObjectiveStatus.qml`](../../source/client/ui/HudObjectiveStatus.qml) -
   objective icon/action/progress display.
 
 ### Rust port
 
-- [`bomb.rhai`](../rust/qf-game/scripts/gametypes/bomb.rhai) - complete local
+- [`bomb.rhai`](../qf-game/scripts/gametypes/bomb.rhai) - complete local
   Bomb match, round, bomb, warmup/readiness, and HUD state machine.
-- [`freeplay.rhai`](../rust/qf-game/scripts/gametypes/freeplay.rhai) - team
+- [`freeplay.rhai`](../qf-game/scripts/gametypes/freeplay.rhai) - team
   Freeplay spawning, weapons/ammo, damage/team rules, and instant respawns.
-- [`GameHost`](../rust/qf-game/src/host/mod.rs) and
-  [`LocalGameSession`](../rust/qf-client/src/session/bomb.rs) - unified
+- [`GameHost`](../qf-game/src/host/mod.rs) and
+  [`LocalGameSession`](../qf-client/src/session/local.rs) - unified
   authoritative host/session integration for both gametypes.
-- [`BombSession`](../rust/qf-client/src/session/bomb.rs) - client/session
+- [`ActiveSession::Local`](../qf-client/src/session/active.rs) - client/session
   integration, event-to-presentation mapping, spectator, team, and loadout commands.
-- [`BombHud`](../rust/qf-client/src/session/types.rs) - script-state to client
+- [`BombHud`](../qf-client/src/session/types.rs) - ECS Bomb/freeplay state to client
   HUD conversion and text formatting.
-- [`HudController`](../rust/qf-client/src/hud/mod.rs) - mapping Bomb state into
+- [`HudController`](../qf-client/src/hud/mod.rs) - mapping Bomb state into
   legacy Warsow HUD scripts and fallback Bomb/Freeplay drawing.
-- [`loadout.rs`](../rust/qf-client/src/ui/loadout.rs) - Primary, Secondary,
+- [`loadout.rs`](../qf-client/src/ui/loadout.rs) - Primary, Secondary,
   and Preferred Carrier lobby/loadout menu options.
-- [`menu.rs`](../rust/qf-client/src/ui/menu.rs) - state-aware lobby, team,
+- [`menu.rs`](../qf-client/src/ui/menu.rs) - state-aware lobby, team,
   ready, loadout, HUD, and spectator menu presentation.
-- [`hud/mod.rs`](../rust/qf-client/src/hud/mod.rs) - spectator/chase `HudEnv`
+- [`hud/mod.rs`](../qf-client/src/hud/mod.rs) - spectator/chase `HudEnv`
   population, `spec_hud` lookup, and fallback HUD selection.

@@ -7,15 +7,15 @@ The existing C/C++ codebase under `source/` serves as the behavioral and physics
 ## Documentation Index
 
 - **[Architecture, Seams, and Roadmap](./architecture.md)** — Design principles, crate boundaries, the nine high-level architectural seams, and the phased engineering plan.
-- **[Base Client Launch-to-Game UX](../../docs/launch-to-game-ux.md)** — The reference C/C++/QML launch, menu, connection, loading, join, and ready flow, plus the current Rust-client differences.
-- **[Menu and UI Surface Inventory](../../docs/menu-ui-inventory.md)** — Complete base-client menu inventory, current Rust coverage, Bomb option semantics, and the staged porting plan.
-- **[Bomb and Defuse Match UX](../../docs/bomb-match-ux.md)** — Warmup, loadouts, ready-up, round states, carrier/plant/arm/defuse flow, outcomes, postmatch, and current Rust-client differences.
+- **[Base Client Launch-to-Game UX](./launch-to-game-ux.md)** — The reference C/C++/QML launch, menu, connection, loading, join, and ready flow, plus the current Rust-client differences.
+- **[Menu and UI Surface Inventory](./menu-ui-inventory.md)** — Complete base-client menu inventory, current Rust coverage, Bomb option semantics, and the staged porting plan.
+- **[Bomb and Defuse Match UX](./bomb-match-ux.md)** — Warmup, loadouts, ready-up, round states, carrier/plant/arm/defuse flow, outcomes, postmatch, and current Rust-client differences.
 - **[Simulation, ECS, and Gameplay](./simulation-and-gameplay.md)** — The fixed 125 Hz `bevy_ecs` schedule, map triggers and movers, weapons, pickups, sandboxed Rhai scripting, Bomb and Defuse rules, and the remaining ECS unification plan.
 - **[Movement and Collision](./movement-and-collision.md)** — The `pmove` physics port, brush/patch/submodel collision, `.qfrec` movement recording, and C++ parity verification (`pmove_trace`, `pmove_replay`, `qf-movecmp`).
 - **[Content Pipeline and Map IR](./content-and-map-ir.md)** — Virtual filesystem (`Vfs`), `FBSP`/`IBSP` parsing, Quake shaders, images/KTX1, lightmaps, lightgrids, MD3 models, content auditing, and the planned format-agnostic `MapIr`.
 - **[Client, Rendering, and UI](./client-rendering-and-ui.md)** — `winit` event loop and input routing, `wgpu` world/model/HUD passes, menus, loadout/team screens, HUD layout editor, and TOML configuration.
 - **[Audio](./audio.md)** — Device-free engine `SoundEvent`s, WAV/Ogg decoding, caching, OpenAL-equivalent spatialization, the lock-free 128-voice real-time mixer, and `cpal` output.
-- **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone `networking-poc` protocol spike.
+- **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone etworking-poc` protocol spike.
 - **[Performance Profiling and Tracing](./profiling.md)** — Opt-in `profiling` + `tracing-chrome` capture, `wgpu` GPU timestamps, `RUST_LOG` filtering, and real-time audio/determinism constraints.
 
 ---
@@ -36,7 +36,7 @@ The root `Cargo.toml` defines a seven-crate Rust 2024 workspace under `rust/`:
 
 Outside the main Cargo workspace:
 
-- `networking-poc/` (`qfusion-networking-poc`, binary `net-poc`) is an isolated single-client UDP protocol proof of concept exercising datagram framing, sequence handling, and decoupled tick/snapshot rates.
+- etworking-poc/` (`qfusion-networking-poc`, binary et-poc`) is an isolated single-client UDP protocol proof of concept exercising datagram framing, sequence handling, and decoupled tick/snapshot rates.
 - `source/common/tools/` contains two minimal C++ reference executables (`pmove_trace` and `pmove_replay`) built via CMake to verify movement and collision parity against `source/common/facilities/gs_pmove.cpp`.
 
 ---
@@ -63,7 +63,7 @@ From the repository root, launch Bomb and Defuse (the default mode) on `wbomb1`:
 cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3"
 ```
 
-Run in freeplay mode (spawns with all 10 weapons at full ammo on `LocalSim` without match rules):
+Run in freeplay mode (spawns with all 10 weapons at full ammo on `LocalGameSession` without match rules):
 
 ```sh
 cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3" --freeplay
@@ -116,7 +116,8 @@ match rules.
 | `<map.bsp \| pack.pk3>` | Map file or `.pk3` archive to load. |
 | `--entry <path>` | Override automatic BSP selection inside a `.pk3` archive. Required when the archive has multiple `maps/*.bsp` entries. |
 | `--game-dir <dir>` | Repeatable `basewsw` directory to mount for textures, shaders, models, and sounds. |
-| `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |`n| `--hud <name>` | Override `hud.toml` and load a Warsow `.hud` preset (for example `adem`, `default`, `classic`, `spec`, or `default_touch`). With `--screenshot`, renders the scripted HUD into the PNG. |
+| `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |
+| `--hud <name>` | Override `hud.toml` and load a Warsow `.hud` preset (for example `adem`, `default`, `classic`, `spec`, or `default_touch`). With `--screenshot`, renders the scripted HUD into the PNG. |
 | `--team <alpha\|beta>` | Initial team in Bomb and Defuse mode (default: `alpha`). |
 | `--enemy` | Add one stationary opposing player to Bomb and Defuse mode. |
 | `--fullscreen` | Start in borderless fullscreen on the active monitor. |
@@ -167,7 +168,7 @@ Client-only UI preferences are stored under `%APPDATA%\qfusion` (Windows) or `$X
 
 ## Engine CLI Utilities
 
-The headless utilities live in `rust/qf-content/src/bin/` and `rust/qf-sim/src/bin/` and run without GPU or window dependencies without GPU or window dependencies:
+The headless utilities live in `rust/qf-content/src/bin/` and `rust/qf-sim/src/bin/` and run without GPU or window dependencies:
 
 ```sh
 # Inspect BSP header, lump counts, collision stats, world bounds, diagnostics, and optional OBJ export

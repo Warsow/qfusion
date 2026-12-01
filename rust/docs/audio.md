@@ -3,7 +3,7 @@
 Audio is split across three crates so gameplay simulation stays completely device-free and deterministic while real-time mixing runs without locks or allocations on the audio thread:
 
 ```text
-qf-engine::sound (pure descriptors)
+qf-sim::sound (pure descriptors)
   SoundEvent / SpeakerSet / MoverSounds / pmove & trigger mappers
         │
         ▼
@@ -17,9 +17,9 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 
 ---
 
-## Engine Layer (`qf-engine::sound`)
+## Simulation Sound Layer (`qf-sim/src/sound/`)
 
-`rust/qf-engine/src/sound.rs` defines pure data types with no dependency on `qf-audio` or `cpal`:
+`rust/qf-sim/src/sound/` (`mod.rs`, `types.rs`, `events.rs`, `speakers.rs`, `movers.rs`, `weapons.rs`) defines pure data types with no dependency on `qf-audio` or `cpal`:
 
 - **`SoundEvent`**:
   - `Play { sound: SoundName, position: SoundPosition, volume: f32, channel: SoundChannel }`

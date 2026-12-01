@@ -5,13 +5,13 @@ of <a href="http://qfusion.github.io/qfusion/">qfusion</a>, the id Tech 2 derive
 
 ## Client UX documentation
 
-- [Launch-to-game UX flow](docs/launch-to-game-ux.md) documents the base C/C++ and QML client journey from startup through joining a match, including the Rust port's current differences.
-- [Menu and UI surface inventory](docs/menu-ui-inventory.md) catalogs the complete base-client menu stack, transient UI surfaces, Bomb-specific options, and the Rust porting plan.
-- [Bomb and Defuse match UX flow](docs/bomb-match-ux.md) documents warmup, ready-up, rounds, bomb interactions, outcomes, postmatch, and the Rust port's current differences.
+- [Launch-to-game UX flow](rust/docs/launch-to-game-ux.md) documents the base C/C++ and QML client journey from startup through joining a match, including the Rust port's current differences.
+- [Menu and UI surface inventory](rust/docs/menu-ui-inventory.md) catalogs the complete base-client menu stack, transient UI surfaces, Bomb-specific options, and the Rust porting plan.
+- [Bomb and Defuse match UX flow](rust/docs/bomb-match-ux.md) documents warmup, ready-up, rounds, bomb interactions, outcomes, postmatch, and the Rust port's current differences.
 
 ## Rust engine port
 
-Documentation for the Rust engine port—including how to run the client and headless CLI tools, the crate layout (`qf-math`, `qf-engine`, `qf-audio`, `qf-client`), high-level architectural seams, movement parity harnesses, and the phased roadmap—lives in [`rust/docs/README.md`](rust/docs/README.md).
+Documentation for the Rust engine port—including how to run the client and headless CLI tools, the crate layout (`qf-math`, `qf-content`, `qf-sim`, `qf-game`, `qf-render`, `qf-audio`, `qf-client`), high-level architectural seams, movement parity harnesses, and the phased roadmap—lives in [`rust/docs/README.md`](rust/docs/README.md).
 
 Quick start from the repository root (against a local Warsow 2.1 installation):
 

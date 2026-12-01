@@ -40,7 +40,7 @@ flowchart LR
 
 1. **Server authority**: Only the server executes `GameHost` Rhai hooks, weapon damage, objective timers, round transitions, and movement-limit validation.
 2. **Client-side prediction & reconciliation**:
-   - The client maintains a ring buffer of unacknowledged `(cmd_seq, WalkCommand)` inputs and predicts its own slot locally using the exact shared `pmove`, trigger-touch, and mover collision code in `qf-engine`.
+   - The client maintains a ring buffer of unacknowledged `(cmd_seq, WalkCommand)` inputs and predicts its own slot locally using the exact shared `pmove`, trigger-touch, and mover collision code in `qf-sim`.
    - On receiving a server snapshot acknowledging `cmd_seq`, the client restores its authoritative player/mover state from the snapshot and replays buffered commands `> cmd_seq`. Deterministic `pmove` ensures zero visual correction under loss-free, unmodified movement.
 3. **Remote player & projectile interpolation**: Other players, movers, and projectiles render from an interpolation buffer between recent authoritative server snapshots rather than extrapolating rules client-side.
 4. **Hitscan lag compensation**: The server records a bounded per-tick player bounding-box history and rewinds target hitboxes to the shooter's estimated view time during `Weapons::step`, clamped to a hard maximum rewind window of **75 ms**.
@@ -86,7 +86,7 @@ Decoders reject truncated, oversized, bad-magic, bad-version, unknown-type, mism
 
 ### Simulation Seam in the Spike
 
-`networking-poc/src/main.rs` interacts with state stepping solely through `networking_poc::simulation::{InputFrame, AuthoritativeState, step}` (currently a placeholder integer accumulator). Replacing this placeholder with `qf-engine`'s `GameHost` / `Sim`—feeding `WalkCommand` + `PlayerInput` at 125 Hz and encoding `SimView` + ECS components into snapshots—is the planned bridge into production multiplayer.
+`networking-poc/src/main.rs` interacts with state stepping solely through `networking_poc::simulation::{InputFrame, AuthoritativeState, step}` (currently a placeholder integer accumulator). Replacing this placeholder with `qf-game`'s `GameHost` / `qf-sim`'s `Sim`—feeding `WalkCommand` + `PlayerInput` at 125 Hz and encoding `SimView` + ECS components into snapshots—is the planned bridge into production multiplayer.
 
 ### Running and Testing `networking-poc`
 

@@ -7,15 +7,15 @@ complements the [launch-to-game UX flow](./launch-to-game-ux.md) and the
 
 The base client is the behavioral reference:
 
-- [`MenuRootItem.qml`](../source/client/ui/MenuRootItem.qml) selects the
+- [`MenuRootItem.qml`](../../source/client/ui/MenuRootItem.qml) selects the
   top-level menu surface.
-- [`PrimaryMenu.qml`](../source/client/ui/PrimaryMenu.qml) owns the main-menu
+- [`PrimaryMenu.qml`](../../source/client/ui/PrimaryMenu.qml) owns the main-menu
   and in-game navigation stacks.
-- [`uisystem.cpp`](../source/client/ui/uisystem.cpp) supplies replicated data,
+- [`uisystem.cpp`](../../source/client/ui/uisystem.cpp) supplies replicated data,
   owns top-level visibility, handles input, and translates UI intent into
   client commands.
 - Individual pages under
-  [`source/client/ui/`](../source/client/ui/) define the controls and nested
+  [`source/client/ui/`](../../source/client/ui/) define the controls and nested
   flows.
 
 "Menu" in this inventory includes modal or input-capturing overlays such as
@@ -72,14 +72,14 @@ stack depth.
 
 | Surface | Entry and visibility | Contents and exit paths |
 |---|---|---|
-| Update | Shown first when update checking reports a newer version. | Skip continues to intro; Download opens the project URL and quits. See [`UpdateScreen.qml`](../source/client/ui/UpdateScreen.qml). |
-| Intro / conduct | Shown after the update gate on a normal disconnected launch. | Agree continues; Disagree quits. Explicit `connect`/`map` commands bypass both startup gates. See [`IntroScreen.qml`](../source/client/ui/IntroScreen.qml). |
+| Update | Shown first when update checking reports a newer version. | Skip continues to intro; Download opens the project URL and quits. See [`UpdateScreen.qml`](../../source/client/ui/UpdateScreen.qml). |
+| Intro / conduct | Shown after the update gate on a normal disconnected launch. | Agree continues; Disagree quits. Explicit `connect`/`map` commands bypass both startup gates. See [`IntroScreen.qml`](../../source/client/ui/IntroScreen.qml). |
 | Disconnected primary menu | Default after the startup gates. | Play Online, Local Game, Demos, Settings, and Quit. The background map and menu music remain active. |
 | Connection / loading | Selected for client states from connection through loading. | Loading logo by default. A dropped-connection state replaces it with an error dialog. |
-| Connection error dialog | Driven by the native reconnect policy. | No-reconnect: OK. User choice: Go Back or Retry. Password retry: password field plus Retry. Escape clears the reaction and disconnects. See [`ConnectionScreen.qml`](../source/client/ui/ConnectionScreen.qml). |
+| Connection error dialog | Driven by the native reconnect policy. | No-reconnect: OK. User choice: Go Back or Retry. Password retry: password field plus Retry. Escape clears the reaction and disconnects. See [`ConnectionScreen.qml`](../../source/client/ui/ConnectionScreen.qml). |
 | Connected primary menu | Selected when an ordinary session becomes active. | Main-menu tabs plus an in-game action stack. A connected session remains underneath the overlay. |
-| Scoreboard | Requested independently of the primary-menu mask; automatic during postmatch. | Player list, team tables, challengers, spectators, and statistics. Layout changes among mixed, side-by-side, and column views. See [`ScoreboardScreen.qml`](../source/client/ui/ScoreboardScreen.qml). |
-| Demo playback overlay | Active while a demo is playing. | Draggable metadata/control panel with seek, pause, and stop. Unlike the other modal surfaces, the demo overlay does not capture all gameplay input. See [`DemoPlaybackMenu.qml`](../source/client/ui/DemoPlaybackMenu.qml). |
+| Scoreboard | Requested independently of the primary-menu mask; automatic during postmatch. | Player list, team tables, challengers, spectators, and statistics. Layout changes among mixed, side-by-side, and column views. See [`ScoreboardScreen.qml`](../../source/client/ui/ScoreboardScreen.qml). |
+| Demo playback overlay | Active while a demo is playing. | Draggable metadata/control panel with seek, pause, and stop. Unlike the other modal surfaces, the demo overlay does not capture all gameplay input. See [`DemoPlaybackMenu.qml`](../../source/client/ui/DemoPlaybackMenu.qml). |
 
 The connection screen intentionally has little progress detail: handshake,
 downloads, map loading, and CGame initialization share one loading
@@ -90,7 +90,7 @@ short-circuit the transition to an authoritative, renderable game view.
 
 ### 3.1 Play Online
 
-[`PlayOnlinePage.qml`](../source/client/ui/PlayOnlinePage.qml) owns:
+[`PlayOnlinePage.qml`](../../source/client/ui/PlayOnlinePage.qml) owns:
 
 - asynchronous server discovery with a "Discovering servers" state;
 - Show Full and Show Empty filters;
@@ -104,7 +104,7 @@ There is no general-purpose, editable address dialog in the current QML page.
 
 ### 3.2 Local Game
 
-[`LocalGamePage.qml`](../source/client/ui/LocalGamePage.qml) is a three-step
+[`LocalGamePage.qml`](../../source/client/ui/LocalGamePage.qml) is a three-step
 wizard:
 
 1. Select a gametype from `.gtd` definitions that have installed maps.
@@ -116,7 +116,7 @@ and remote play then converge on the same connection and asset-loading path.
 
 ### 3.3 Demos
 
-[`DemosPage.qml`](../source/client/ui/DemosPage.qml) owns:
+[`DemosPage.qml`](../../source/client/ui/DemosPage.qml) owns:
 
 - a query field over the demo catalog;
 - list columns for name, server, map, gametype, and timestamp;
@@ -127,7 +127,7 @@ The selected page can be cleared with Escape without leaving Demos.
 
 ### 3.4 Settings
 
-[`SettingsPage.qml`](../source/client/ui/SettingsPage.qml) has seven tabs. A
+[`SettingsPage.qml`](../../source/client/ui/SettingsPage.qml) has seven tabs. A
 shared pending-cvar bar offers Revert and Accept, while page navigation is
 locked until pending changes are resolved.
 
@@ -150,14 +150,14 @@ The HUD tab's editor is a second four-step stack:
 
 The editor is not just a menu theme: it modifies HUD model geometry and
 persists a layout file. See
-[`HudSettings.qml`](../source/client/ui/HudSettings.qml) and
-[`HudEditorWizard.qml`](../source/client/ui/HudEditorWizard.qml).
+[`HudSettings.qml`](../../source/client/ui/HudSettings.qml) and
+[`HudEditorWizard.qml`](../../source/client/ui/HudEditorWizard.qml).
 
 ### 3.5 Quit and disconnect
 
 The upper-right tab is Quit while disconnected and Disconnect while connected.
 
-- Disconnected Quit opens [`QuitPage.qml`](../source/client/ui/QuitPage.qml),
+- Disconnected Quit opens [`QuitPage.qml`](../../source/client/ui/QuitPage.qml),
   a modal confirmation that quits or returns to the previous page.
 - Connected spectators and warmup players disconnect immediately.
 - Active players receive the in-game Disconnect confirmation.
@@ -170,9 +170,9 @@ actions are not merely disabled decorations, they are removed from the flow.
 
 | Route | Nested flow and behavior |
 |---|---|
-| Callvotes | Select group, select vote, then provide no argument, boolean, number, minutes, player, option-list, or map-list argument. The final screen emits a regular vote or operator call and closes the menu. See [`InGameCallvotesPage.qml`](../source/client/ui/InGameCallvotesPage.qml). |
-| Chat | Switch between common and team history when team chat exists. The text entry supports a 200-character message and sends on Enter. See [`InGameChatPage.qml`](../source/client/ui/InGameChatPage.qml). |
-| Gametype options | Rendered from server-provided option config strings rather than QML-specific entries. Bomb uses it for carrier preference and loadout. See [`InGameGametypeOptionsPage.qml`](../source/client/ui/InGameGametypeOptionsPage.qml). |
+| Callvotes | Select group, select vote, then provide no argument, boolean, number, minutes, player, option-list, or map-list argument. The final screen emits a regular vote or operator call and closes the menu. See [`InGameCallvotesPage.qml`](../../source/client/ui/InGameCallvotesPage.qml). |
+| Chat | Switch between common and team history when team chat exists. The text entry supports a 200-character message and sends on Enter. See [`InGameChatPage.qml`](../../source/client/ui/InGameChatPage.qml). |
+| Gametype options | Rendered from server-provided option config strings rather than QML-specific entries. Bomb uses it for carrier preference and loadout. See [`InGameGametypeOptionsPage.qml`](../../source/client/ui/InGameGametypeOptionsPage.qml). |
 | Ready | Toggles ready/not ready and closes the menu. Availability comes from match/roster state. |
 | Join | Joins directly for a single roster, or opens Alpha / Any Team / Beta selection when both teams are available. |
 | Switch team | Chooses the only available team immediately in warmup; otherwise shows a confirmation before an asynchronous switch. |
@@ -196,8 +196,8 @@ input ownership for them.
 
 | Surface | Behavior |
 |---|---|
-| Compact chat popup | Toggled during gameplay; common or team mode; text entry and recent messages. See [`HudChat.qml`](../source/client/ui/HudChat.qml). |
-| Action requests | Timed title/description cards with one of several numeric actions. Input is accepted before normal CGame commands when no QML window owns focus. See [`ActionRequestArea.qml`](../source/client/ui/ActionRequestArea.qml). |
+| Compact chat popup | Toggled during gameplay; common or team mode; text entry and recent messages. See [`HudChat.qml`](../../source/client/ui/HudChat.qml). |
+| Action requests | Timed title/description cards with one of several numeric actions. Input is accepted before normal CGame commands when no QML window owns focus. See [`ActionRequestArea.qml`](../../source/client/ui/ActionRequestArea.qml). |
 | Console | Native engine UI, not QML. Console keyboard focus is checked before gameplay bindings. |
 | Settings popups | Color picker and option popups are temporary controls inside a page, but they must preserve the parent page's focus and Escape behavior. |
 
@@ -211,11 +211,11 @@ The AngelScript gametypes can describe a quick menu as label/command pairs:
 
 | Gametype | Quick-menu intent |
 |---|---|
-| Generic postmatch | Good game, Thanks, Yeehaa, Oops, and Sorry voice commands. Defined in [`quickmenu.as`](../source/server/game/progs/gametypes/generic/quickmenu.as). |
-| Team Deathmatch | Team voice shortcuts for quad/powerup, backup, weapon, health, armor, offense, and defense state. Defined in [`tdm.as`](../source/server/game/progs/gametypes/tdm.as). |
-| CTF | Attack, defend, secured, quad/powerup, offense, and defense voice commands. Defined in [`ctf_main.as`](../source/server/game/progs/gametypes/ctf/ctf_main.as). |
-| Race | State-dependent Restart, practice-mode, noclip, save/load/clear-position entries. Defined across [`race_main.as`](../source/server/game/progs/gametypes/race/race_main.as) and [`race_player.as`](../source/server/game/progs/gametypes/race/race_player.as). |
-| Bomb and Defuse | No Bomb-specific active quick menu is defined. [`main.as`](../source/server/game/progs/gametypes/bomb/main.as) clears the slot when the client ghosts; the generic postmatch menu is still selected by the [common match-state code](../source/server/game/progs/gametypes/generic/matchstates.as). |
+| Generic postmatch | Good game, Thanks, Yeehaa, Oops, and Sorry voice commands. Defined in [`quickmenu.as`](../../source/server/game/progs/gametypes/generic/quickmenu.as). |
+| Team Deathmatch | Team voice shortcuts for quad/powerup, backup, weapon, health, armor, offense, and defense state. Defined in [`tdm.as`](../../source/server/game/progs/gametypes/tdm.as). |
+| CTF | Attack, defend, secured, quad/powerup, offense, and defense voice commands. Defined in [`ctf_main.as`](../../source/server/game/progs/gametypes/ctf/ctf_main.as). |
+| Race | State-dependent Restart, practice-mode, noclip, save/load/clear-position entries. Defined across [`race_main.as`](../../source/server/game/progs/gametypes/race/race_main.as) and [`race_player.as`](../../source/server/game/progs/gametypes/race/race_player.as). |
+| Bomb and Defuse | No Bomb-specific active quick menu is defined. [`main.as`](../../source/server/game/progs/gametypes/bomb/main.as) clears the slot when the client ghosts; the generic postmatch menu is still selected by the [common match-state code](../../source/server/game/progs/gametypes/generic/matchstates.as). |
 
 This path is only partially wired in the current tree. The server setter writes
 `Client::quickMenuItems`, but no later reader or serialization step appears in
@@ -229,8 +229,8 @@ parity until the data path is specified end to end.
 
 ## 7. Bomb menu contract
 
-Bomb's [`main.as`](../source/server/game/progs/gametypes/bomb/main.as) defines
-the gametype-options schema and the [`player.as`](../source/server/game/progs/gametypes/bomb/player.as)
+Bomb's [`main.as`](../../source/server/game/progs/gametypes/bomb/main.as) defines
+the gametype-options schema and the [`player.as`](../../source/server/game/progs/gametypes/bomb/player.as)
 server-side validation:
 
 | Option | Protocol value | Selection command |
@@ -249,7 +249,7 @@ The client UI is expected to:
 5. queue the associated command only for a valid selection;
 6. update the visible selection when the server confirms it.
 
-[`GametypeOptionsModel`](../source/client/ui/gametypeoptionsmodel.cpp) is the
+[`GametypeOptionsModel`](../../source/client/ui/gametypeoptionsmodel.cpp) is the
 base-client parser, availability filter, current-value store, and command
 emitter. A Rust port should preserve that split between server schema and
 client rendering even if it does not reproduce the Qt model API.
@@ -258,7 +258,7 @@ In the base Bomb script, the primary and secondary options are omitted under
 Instagib. Selection persists for later rounds; inventory is reissued immediately
 only in the pre-round path.
 
-The current Rust [`loadout.rs`](../rust/qf-client/src/ui/loadout.rs) hard-codes
+The current Rust [`loadout.rs`](../qf-client/src/ui/loadout.rs) hard-codes
 the primary pair and secondary weapon menus and does not expose carrier
 preference. That is adequate for the local standalone slice, but a network
 port must use the generic option schema instead of permanently embedding the
@@ -268,11 +268,11 @@ Bomb weapons into the menu shell.
 
 The Rust client currently uses immediate-mode menu drawing:
 
-- [`UiManager`](../rust/qf-client/src/ui/mod.rs) owns one `Menu` and at most
+- [`UiManager`](../qf-client/src/ui/mod.rs) owns one `Menu` and at most
   one `HudEditor`.
-- [`Menu`](../rust/qf-client/src/ui/menu.rs) owns a label/action list,
+- [`Menu`](../qf-client/src/ui/menu.rs) owns a label/action list,
   selection, keyboard/click hit testing, and `Canvas` drawing.
-- [`ClientCommand`](../rust/qf-client/src/command.rs) is the boundary from
+- [`ClientCommand`](../qf-client/src/command.rs) is the boundary from
   menu/editor input back to `App`.
 - `App::process_commands` applies menu commands at frame boundaries.
 

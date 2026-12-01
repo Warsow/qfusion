@@ -4,9 +4,9 @@ Warsow's movement feel—strafe-jumping, forward bunnyhopping, air control, grou
 
 ---
 
-## Movement Implementation (`simulation::pmove` & `WalkPlayer`)
+## Movement Implementation (`qf-sim::pmove` & `WalkPlayer`)
 
-`rust/qf-engine/src/simulation/pmove.rs` ports `Pmove` and `PM_Move` as a pure function:
+`rust/qf-sim/src/movement/pmove/mod.rs` ports `Pmove` and `PM_Move` as a pure function:
 
 ```rust
 pub fn pmove<W: PmoveWorld>(
@@ -21,7 +21,7 @@ pub fn pmove<W: PmoveWorld>(
 
 ### Physics Constants & Mechanics
 
-- **Timestep & inputs**: Simulation runs at a fixed **125 Hz** (`msec = 8`). `WalkPlayer` (`simulation/walk.rs`) clamps normalized `[-1, 1]` movement axes to `i8` (`±127`), converts client `ViewAngles` to legacy entity `Angles` quantized to `i16` shorts (`angle_to_short`), and packs `BUTTON_SPECIAL` (`4`), `BUTTON_WALK` (`2`), and `BUTTON_ZOOM` (`16`).
+- **Timestep & inputs**: Simulation runs at a fixed **125 Hz** (`msec = 8`). `WalkPlayer` (`qf-sim/src/movement/walk.rs`) clamps normalized `[-1, 1]` movement axes to `i8` (`±127`), converts client `ViewAngles` to legacy entity `Angles` quantized to `i16` shorts (`angle_to_short`), and packs `BUTTON_SPECIAL` (`4`), `BUTTON_WALK` (`2`), and `BUTTON_ZOOM` (`16`).
 - **Hulls & gravity**:
   - Standing bounds: `(-16, -16, -24)` to `(16, 16, 40)`, view height `30`.
   - Crouched bounds: `(-16, -16, -24)` to `(16, 16, 16)`, view height `12` (100 ms crouch transition; standing up is deferred while overhead solid geometry obstructs the standing hull).
@@ -42,7 +42,7 @@ Arithmetic intentionally mirrors the C++ `float` operations—including specific
 
 ## World, Patch, and Submodel Collision
 
-Rather than adopting a generic rigid-body library whose contact margins would alter Warsow movement, `qf-engine` ports Qfusion's collision math directly in `rust/qf-engine/src/content/bsp/collision.rs` and `patch.rs`:
+Rather than adopting a generic rigid-body library whose contact margins would alter Warsow movement, `qf-sim` and `qf-content` implement Qfusion's collision math directly in `rust/qf-content/src/bsp/collision.rs` and `rust/qf-content/src/bsp/patch.rs`:
 
 1. **Brush clipping & BSP traversal (`Bsp::trace`)**:
    - Walks the BSP node/leaf tree against world model `0` using legacy `ClipBoxToBrush` / `RecursiveHullCheck` equations with `DIST_EPSILON = 1.0 / 32.0`.
@@ -76,14 +76,14 @@ cmake --build build-pmove --target pmove_trace --config Release
 - On Windows, CMake writes `source\build\Release\pmove_trace_x64.exe`.
 - On Linux, CMake writes `source/build/pmove_trace.<arch>` (for example `pmove_trace.x86_64`).
 
-`rust/qf-engine/tests/pmove_traces.rs` replays the checked-in fixtures (`tests/fixtures/pmove_traces.csv` and `pmove_125hz.csv`) against `qf_engine::simulation::pmove::pmove` and enforces:
+`rust/qf-sim/tests/pmove_traces.rs` replays the checked-in fixtures (`tests/fixtures/pmove_traces.csv` and `pmove_125hz.csv`) against `qf_sim::qf-sim::pmove::pmove` and enforces:
 
 - **Exact invariants**: step count, command `msec`, grounded state, water level, ladder flag, all `PMF_*` movement flags, emitted `(PmEvent, parameter)` sequences, touched entity lists, and zero vs. non-zero step height.
 - **Trajectory tolerance**: `0.05` units / units-per-second per component on origin, velocity, view height, and non-zero step height (observed max error across all 96 scenario-rate pairs: `0.0068` position units, `0.0326` u/s velocity).
 
 ### Layer 2: Real-BSP Recording & Comparison (`qf-movecmp` & `pmove_replay`)
 
-In `qf-client --freeplay`, pressing **`F9`** (or passing `--record run.qfrec`) records every 125 Hz walking tick into a lossless round-trip text file (`qfusion-movement-recording 1`, implemented in `simulation/recording.rs`).
+In `qf-client --freeplay`, pressing **`F9`** (or passing `--record run.qfrec`) records every 125 Hz walking tick into a lossless round-trip text file (`qfusion-movement-recording 1`, implemented in `qf-sim/src/recording/mod.rs`).
 
 ```text
 qfusion-movement-recording 1
@@ -105,15 +105,15 @@ cmake -S source -B build-pmove -DGAME_MODULES_ONLY=ON -DSERVER_ONLY=ON -DQFUSION
 cmake --build build-pmove --target pmove_replay --config Release
 ```
 
-Then run `qf-movecmp` (`rust/qf-engine/src/bin/qf-movecmp.rs`):
+Then run `qf-movecmp` (`rust/qf-sim/src/bin/qf-movecmp.rs`):
 
 ```sh
 # Determinism self-check in Rust only
-cargo run -p qf-engine --release --bin qf-movecmp -- compare \
+cargo run -p qf-sim --release --bin qf-movecmp -- compare \
   --recording my-run.qfrec --rust-only
 
 # Full comparison against the C++ collision + pmove binary
-cargo run -p qf-engine --release --bin qf-movecmp -- compare \
+cargo run -p qf-sim --release --bin qf-movecmp -- compare \
   --recording my-run.qfrec \
   --legacy-exe source/build/Release/pmove_replay_x64.exe \
   --out-dir cmp-report \
@@ -121,7 +121,7 @@ cargo run -p qf-engine --release --bin qf-movecmp -- compare \
 ```
 
 - **Exit codes**: `0` match within tolerance, `1` divergence detected, `2` usage or I/O error (including map hash mismatch).
-- **Diagnostics (`simulation/compare.rs`)**: On divergence, `qf-movecmp` logs every collision trace on both sides at the divergent tick (`rust-trace.txt`, `legacy-trace.txt`) and classifies the root cause into:
+- **Diagnostics (`qf-sim/src/compare/mod.rs`)**: On divergence, `qf-movecmp` logs every collision trace on both sides at the divergent tick (`rust-trace.txt`, `legacy-trace.txt`) and classifies the root cause into:
   - **Collision mismatch**: identical trace queries returned different fractions/planes/contents.
   - **Control-flow mismatch**: trace query sequences diverged.
   - **Movement-integration mismatch**: identical trace queries and results produced different post-tick player states.

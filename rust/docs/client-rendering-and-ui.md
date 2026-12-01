@@ -2,8 +2,8 @@
 
 ## Crate boundaries
 
-- `rust/qf-render/` owns GPU and presentation: `renderer.rs`, `scene.rs`, `camera.rs`, `map.rs`, `world/`, `model/`, `fx/`, `canvas/`, `overlay/`, and `headless.rs`.
-- `rust/qf-client/` owns platform/application state: `app.rs`, `main.rs`, `cli.rs`, `content.rs`, `command.rs`, `config/`, `input/`, `session/`, `hud/`, `ui/`, `audio.rs`, and `screenshot.rs`.
+- `rust/qf-render/` owns GPU and presentation, with `world/`, `model/`, `fx/`, `canvas/`, `overlay/`, plus `renderer.rs`, `scene.rs`, `camera.rs`, `map.rs`, and `headless.rs`.
+- `rust/qf-client/` owns platform/application state. Its layout includes `session/local.rs`, `session/hud_sync.rs`, `hud/runtime/exec/`, `hud/runtime/env/`, `frame.rs`, `app_commands.rs`, plus `app.rs`, `main.rs`, `cli.rs`, `content.rs`, `command.rs`, `config/`, `input/`, `hud/`, `ui/`, `audio.rs`, and `screenshot.rs`.
 - `qf-render` has no `winit`, `qf-client`, or desktop UI dependency. `qf-client` remains the `winit`, filesystem, configuration, and audio integration shell.
 
 ## Five future-ready architectural seams

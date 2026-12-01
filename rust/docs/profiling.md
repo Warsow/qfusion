@@ -30,7 +30,7 @@ cargo run -p qf-client --release --features profile -- \
 Open the generated JSON at [ui.perfetto.dev](https://ui.perfetto.dev/) and inspect:
 
 - client frame, presentation, simulation catch-up, audio update (`client::audio_update`), explosion audio (`client::audio_explosions`), and HUD work;
-- fixed-tick simulation and individual ECS phases (`Movement`, `Weapons`, `Touch`, `Movers`);
+- fixed-tick simulation and five always-on `MapTick` phase scopes (`qf-sim::schedule::movement`, `qf-sim::schedule::weapons`, `qf-sim::schedule::touch`, `qf-sim::schedule::movers`, `qf-sim::schedule::finish`), plus conditional `.run_if` sub-scopes for noclip/walking, weapon knockback/projectiles, pickups/thinks/timers, mover pose sync, and Bomb objective model sync;
 - Rhai hook calls;
 - BSP/content loading and renderer resource preparation;
 - renderer effects through `FxRenderer` (`render::fx_*`) and `wgpu-core` / `wgpu-hal` CPU work;
@@ -96,6 +96,16 @@ RUST_LOG=info,qf_client::audio=debug cargo run -p qf-client -- <map>
 ## GPU Timing
 
 With `profile`, the adapter's features are checked before requesting `TIMESTAMP_QUERY`. If unsupported, GPU timing is disabled with one informational diagnostic. Supported adapters use a three-slot query/readback ring; completed samples are polled without blocking normal redraws and reported as rolling average and peak milliseconds for the world and HUD passes.
+
+## Repeatable MapTick Benchmark and Fingerprint Harness
+
+The release-only performance/fingerprint test is repeatable and is intentionally ignored by normal test runs:
+
+```sh
+cargo test -p qf-game --release --test perf_and_fingerprint -- --ignored --nocapture --test-threads=1
+```
+
+Run it without additional parallel test workers. It exercises repeatable fixed-tick workloads and prints the canonical state/fingerprint data for comparison with the checked-in performance and determinism expectations.
 
 ## Real-Time Audio Rule
 

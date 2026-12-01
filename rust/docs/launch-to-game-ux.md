@@ -9,10 +9,10 @@ Once the active gametype is Bomb and Defuse, continue with the
 [Bomb and Defuse match UX flow](./bomb-match-ux.md).
 
 The exact visual composition is owned by the QML files in
-[`source/client/ui/`](../source/client/ui/). The native client bridges user
+[`source/client/ui/`](../../source/client/ui/). The native client bridges user
 intent into console commands and connection/session state in
-[`cl_main.cpp`](../source/client/cl_main.cpp) and
-[`uisystem.cpp`](../source/client/ui/uisystem.cpp).
+[`cl_main.cpp`](../../source/client/cl_main.cpp) and
+[`uisystem.cpp`](../../source/client/ui/uisystem.cpp).
 
 ## Flow at a glance
 
@@ -83,17 +83,17 @@ that process.
 
 Relevant code:
 
-- [`sdl_client.cpp`](../source/client/platform/sdl/sdl_client.cpp)
-- [`lifecycle.cpp`](../source/common/lifecycle.cpp)
-- [`CL_Init`](../source/client/cl_main.cpp)
-- [`UpdateScreen.qml`](../source/client/ui/UpdateScreen.qml)
-- [`IntroScreen.qml`](../source/client/ui/IntroScreen.qml)
+- [`sdl_client.cpp`](../../source/client/platform/sdl/sdl_client.cpp)
+- [`lifecycle.cpp`](../../source/common/lifecycle.cpp)
+- [`CL_Init`](../../source/client/cl_main.cpp)
+- [`UpdateScreen.qml`](../../source/client/ui/UpdateScreen.qml)
+- [`IntroScreen.qml`](../../source/client/ui/IntroScreen.qml)
 - UI state selection in
-  [`QtUISystem::refreshProperties`](../source/client/ui/uisystem.cpp)
+  [`QtUISystem::refreshProperties`](../../source/client/ui/uisystem.cpp)
 
 ## 2. Disconnected primary menu
 
-[`PrimaryMenu.qml`](../source/client/ui/PrimaryMenu.qml) exposes four top-level
+[`PrimaryMenu.qml`](../../source/client/ui/PrimaryMenu.qml) exposes four top-level
 areas:
 
 - **Play online**: server discovery and direct connection.
@@ -111,7 +111,7 @@ in-game action menu while connected.
 
 ## 3. Online path
 
-[`PlayOnlinePage.qml`](../source/client/ui/PlayOnlinePage.qml) starts server
+[`PlayOnlinePage.qml`](../../source/client/ui/PlayOnlinePage.qml) starts server
 discovery and optionally filters out full or empty servers. The user sees
 server cards with address, map, gametype, population, match time, scores, and
 team/player lists.
@@ -119,7 +119,7 @@ team/player lists.
 The connection action is the server-address link on a card. It invokes:
 
 1. `UI.ui.connectToAddress(address)` in
-   [`ServerBrowserCard.qml`](../source/client/ui/ServerBrowserCard.qml).
+   [`ServerBrowserCard.qml`](../../source/client/ui/ServerBrowserCard.qml).
 2. `QtUISystem::connectToAddress()`, which appends `connect <address>` to the
    client command buffer.
 3. `CL_Connect_f()`, which parses the address, disconnects any old session,
@@ -131,7 +131,7 @@ the local-game wizard.
 
 ## 4. Local-game path
 
-[`LocalGamePage.qml`](../source/client/ui/LocalGamePage.qml) is a three-step
+[`LocalGamePage.qml`](../../source/client/ui/LocalGamePage.qml) is a three-step
 wizard:
 
 1. **Select the gametype** from `.gtd` definitions. Only gametypes with at
@@ -160,11 +160,11 @@ and snapshot path.
 
 Relevant code:
 
-- [`LocalGamePage.qml`](../source/client/ui/LocalGamePage.qml)
-- [`QtUISystem::launchLocalServer`](../source/client/ui/uisystem.cpp)
-- [`SV_Map_f`](../source/server/sv_main.cpp)
-- [`SV_SpawnServer`](../source/server/sv_main.cpp)
-- [`CL_CheckForResend`](../source/client/cl_main.cpp)
+- [`LocalGamePage.qml`](../../source/client/ui/LocalGamePage.qml)
+- [`QtUISystem::launchLocalServer`](../../source/client/ui/uisystem.cpp)
+- [`SV_Map_f`](../../source/server/sv_main.cpp)
+- [`SV_SpawnServer`](../../source/server/sv_main.cpp)
+- [`CL_CheckForResend`](../../source/client/cl_main.cpp)
 
 ## 5. Connection and loading
 
@@ -250,12 +250,12 @@ keeps the player out of the active roster.
 Relevant code:
 
 - in-game branches in
-  [`PrimaryMenu.qml`](../source/client/ui/PrimaryMenu.qml)
+  [`PrimaryMenu.qml`](../../source/client/ui/PrimaryMenu.qml)
 - `UI.ui.join()`, `joinAlpha()`, `joinBeta()`, `setReady()`, and `spectate()`
-  in [`uisystem.cpp`](../source/client/ui/uisystem.cpp)
-- [`G_ClientBegin`](../source/server/game/client.cpp)
+  in [`uisystem.cpp`](../../source/client/ui/uisystem.cpp)
+- [`G_ClientBegin`](../../source/server/game/client.cpp)
 - snapshot-to-active transition in
-  [`CL_AdjustServerTime`](../source/client/cl_main.cpp)
+  [`CL_AdjustServerTime`](../../source/client/cl_main.cpp)
 
 ## 7. Input ownership
 
