@@ -21,7 +21,7 @@ pub(crate) struct AssetRegistry {
     pub references: Arc<[AssetReference]>,
 }
 
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, PartialEq)]
 pub(crate) struct EntityAssets {
     pub models: Vec<EntityModelReference>,
     pub has_origin: bool,
@@ -238,21 +238,6 @@ pub(super) struct SimRng {
 impl SimRng {
     pub fn stream(&self, tick: u64, purpose: u32) -> Rng {
         Rng::substream(self.seed, tick, purpose)
-    }
-}
-
-/// Statefully advancing RNG used by Rhai gametype rules. It lives in the ECS
-/// world, has no wall-clock dependency, and is hashed for replay checkpoints.
-#[derive(Resource)]
-pub(super) struct ScriptRng {
-    pub rng: Rng,
-}
-
-impl ScriptRng {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            rng: Rng::new(seed),
-        }
     }
 }
 

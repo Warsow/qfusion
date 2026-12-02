@@ -85,6 +85,34 @@ impl AssetManager {
         Self::default()
     }
 
+    /// Returns the underlying virtual filesystem.
+    pub fn vfs(&self) -> &Vfs {
+        &self.vfs
+    }
+
+    /// Invalidates loaded assets and shaders, then returns the VFS for mutation.
+    ///
+    /// Call [AssetManager::load_shaders] again after changing mounts or pure
+    /// settings through this reference.
+    pub fn vfs_mut(&mut self) -> &mut Vfs {
+        self.invalidate_loaded_content();
+        &mut self.vfs
+    }
+
+    /// Returns metadata for mounted PK3 archives in mount order.
+    pub fn mounted_paks(&self) -> &[crate::vfs::MountedPak] {
+        self.vfs.mounted_paks()
+    }
+
+    /// Sets the allowed pure-mode PK3 digests, or disables pure mode with None.
+    ///
+    /// Cache and shader invalidation ensures cached successful and failed
+    /// lookups cannot outlive a change in content eligibility.
+    pub fn set_pure_paks(&mut self, allowed_sha256: Option<&[[u8; 32]]>) {
+        self.vfs.set_pure_paks(allowed_sha256);
+        self.invalidate_loaded_content();
+    }
+
     /// Mounts one PK3 archive and invalidates loaded CPU content on success.
     ///
     /// The archive uses the underlying [`crate::vfs::Vfs`] mount order and
@@ -472,4 +500,67 @@ fn normalize_key(name: &str) -> String {
 
 fn image_error(error: crate::image::ImageError) -> AssetError {
     AssetError::Image(error.to_string())
+}
+
+#[cfg(test)]
+mod pure_mode_tests {
+    use super::*;
+
+    fn populate_caches(manager: &mut AssetManager) {
+        manager.images.get_mut().unwrap().insert(
+            "image".to_owned(),
+            Err(AssetError::Image("cached".to_owned())),
+        );
+        manager.mip_chains.get_mut().unwrap().insert(
+            "mip".to_owned(),
+            Err(AssetError::Image("cached".to_owned())),
+        );
+        manager.models.get_mut().unwrap().insert(
+            "model".to_owned(),
+            Err(AssetError::Model("cached".to_owned())),
+        );
+        manager.iqms.get_mut().unwrap().insert(
+            "iqm".to_owned(),
+            Err(AssetError::Model("cached".to_owned())),
+        );
+        manager.skins.get_mut().unwrap().insert(
+            "skin".to_owned(),
+            Err(AssetError::Model("cached".to_owned())),
+        );
+        manager.static_models.get_mut().unwrap().insert(
+            "static".to_owned(),
+            Err(AssetError::Model("cached".to_owned())),
+        );
+        manager
+            .shaders
+            .warnings
+            .push("cached shader state".to_owned());
+    }
+
+    fn assert_caches_empty(manager: &AssetManager) {
+        assert!(manager.images.lock().unwrap().is_empty());
+        assert!(manager.mip_chains.lock().unwrap().is_empty());
+        assert!(manager.models.lock().unwrap().is_empty());
+        assert!(manager.iqms.lock().unwrap().is_empty());
+        assert!(manager.skins.lock().unwrap().is_empty());
+        assert!(manager.static_models.lock().unwrap().is_empty());
+        assert!(manager.shader_warnings().is_empty());
+    }
+
+    #[test]
+    fn pure_changes_and_mutable_vfs_access_invalidate_cached_content() {
+        let mut manager = AssetManager::new();
+        assert!(manager.vfs().mounted_paks().is_empty());
+        assert!(manager.mounted_paks().is_empty());
+
+        populate_caches(&mut manager);
+        manager.set_pure_paks(Some(&[]));
+        assert!(manager.vfs().is_pure());
+        assert_caches_empty(&manager);
+
+        populate_caches(&mut manager);
+        manager.vfs_mut().set_pure_paks(None);
+        assert!(!manager.vfs().is_pure());
+        assert_caches_empty(&manager);
+    }
 }

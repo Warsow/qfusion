@@ -10,8 +10,8 @@ use super::hash;
 use super::logic;
 use super::schedule;
 use super::{
-    BrushModels, Gametype, MoverPose, Occupant, PushedPlayer, SpawnWarning, TriggerEvent, Victim,
-    movers, players, spawn,
+    BrushModels, Gametype, MapSpawnFilter, MoverPose, Occupant, PushedPlayer, SpawnWarning,
+    TriggerEvent, Victim, movers, players, spawn,
 };
 use crate::combat::{DamageCause, DamageRequest};
 use crate::movement::pmove::PmoveWorld;
@@ -19,16 +19,27 @@ use crate::movement::pmove::PmoveWorld;
 mod assets_audio;
 mod objectives_api;
 mod players_api;
+mod replication_api;
+mod timers_api;
 
-/// Device-free simulation world for map entities, movers, objectives and players.
+/// Device-free, mode-blind simulation world for map entities, movers, players and generic timers.
 ///
 /// Construction parses and instantiates supported lump entities into a private
 /// `bevy_ecs` world. The public API exposes only simulation values and events;
 /// it does not expose ECS entities or require a rendering or windowing system.
-/// Use [`Self::spawn`] for the default free-for-all gametype or
-/// [`Self::spawn_for_gametype`] to apply gametype entity filters.
+/// Use [`Self::spawn`] for the default policy or [`Self::spawn_with_filter`] to apply a transient [`MapSpawnFilter`].
 pub struct MapEntities {
     pub(super) world: World,
+    #[doc(hidden)]
+    pub(super) bomb_objective: Option<super::BombObjectiveState>,
+    #[doc(hidden)]
+    pub(super) bomb_sites: BTreeMap<u8, super::BombSiteSpec>,
+    #[doc(hidden)]
+    pub(super) script_rng: crate::rng::Rng,
+    #[doc(hidden)]
+    pub(super) hud_state: BTreeMap<usize, BTreeMap<String, crate::value::Value>>,
+    #[doc(hidden)]
+    pub(super) legacy_timer_id: u32,
     pub(super) warnings: Vec<SpawnWarning>,
     pub(super) unsupported: BTreeMap<String, usize>,
     pub(super) speaker_warnings: Vec<crate::sound::SpeakerWarning>,
@@ -45,31 +56,49 @@ impl fmt::Debug for MapEntities {
 }
 
 impl MapEntities {
-    /// Spawns supported map entities using the default free-for-all gametype.
+    /// Spawns supported map entities using the default free-for-all spawn policy.
     ///
     /// `models` supplies inline-BSP model bounds, touch volumes and traces. Lump
     /// positions become stable IDs in the returned simulation. Unsupported
     /// classnames are counted in [`Self::unsupported_classnames`].
     pub fn spawn<M: BrushModels + ?Sized>(entities: &[Entity], models: &M) -> Self {
-        Self::spawn_for_gametype(entities, models, &Gametype::free_for_all())
+        let filter = MapSpawnFilter::free_for_all();
+        Self::from_spawned(spawn::spawn_all(entities, models, &filter))
     }
 
-    /// Like [`Self::spawn`] with `G_CanSpawnEntity` filtering for `gametype`.
+    /// Constructs the mode-blind ECS from a transient map-spawn policy.
+    pub fn spawn_with_filter(
+        entities: &[Entity],
+        models: &dyn BrushModels,
+        filter: &MapSpawnFilter,
+    ) -> Self {
+        Self::from_spawned(spawn::spawn_all(entities, models, filter))
+    }
+
+    /// Temporary game compatibility bridge; it retains no mode state in ECS.
+    #[doc(hidden)]
     pub fn spawn_for_gametype<M: BrushModels + ?Sized>(
         entities: &[Entity],
         models: &M,
         gametype: &Gametype,
     ) -> Self {
-        profiling::scope!("qf-sim::MapEntities::spawn_for_gametype");
-        let spawned = spawn::spawn_all(entities, models, gametype);
+        let filter = MapSpawnFilter::from(gametype);
+        Self::from_spawned(spawn::spawn_all(entities, models, &filter))
+    }
+
+    fn from_spawned(spawned: spawn::Spawned) -> Self {
         Self {
             world: spawned.world,
             warnings: spawned.warnings,
             unsupported: spawned.unsupported,
             speaker_warnings: spawned.speaker_warnings,
+            bomb_objective: None,
+            bomb_sites: BTreeMap::new(),
+            script_rng: crate::rng::Rng::new(0),
+            hud_state: BTreeMap::new(),
+            legacy_timer_id: 0,
         }
     }
-
     /// Returns the current level gravity in legacy world units per second squared.
     ///
     /// This value is initialized from the lump's `worldspawn` entity or
@@ -86,13 +115,13 @@ impl MapEntities {
         self.world.resource::<Level>().tick
     }
 
-    /// Sets the match seed used by tick/purpose streams and resets scripted RNG.
+    /// Sets the match seed used by tick/purpose streams and the hidden script compatibility bridge.
     ///
     /// [`Self::rng_stream`] derives a substream from this seed; changing the seed
-    /// therefore affects subsequent draws from both the stream API and script RNG.
+    /// therefore affects subsequent draws from the stream API and legacy script bridge.
     pub fn set_seed(&mut self, seed: u64) {
         self.world.resource_mut::<components::SimRng>().seed = seed;
-        self.world.insert_resource(components::ScriptRng::new(seed));
+        self.script_rng = crate::rng::Rng::new(seed);
     }
 
     /// Advances the scripted gametype RNG and returns an integer in `0..count`.
@@ -100,11 +129,9 @@ impl MapEntities {
     /// # Panics
     ///
     /// Panics if `count` is zero.
+    #[doc(hidden)]
     pub fn script_rng_below(&mut self, count: usize) -> usize {
-        self.world
-            .resource_mut::<components::ScriptRng>()
-            .rng
-            .below(count)
+        self.script_rng.below(count)
     }
 
     /// Deterministic generator for `(current tick, purpose)`; independent of any
@@ -346,8 +373,11 @@ impl MapEntities {
     /// tick without a moving player.
     pub fn think(&mut self, time_ms: i64) {
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<components::Player>().0 = None;
         self.world.resource_mut::<schedule::Run>().thinks = true;
+        self.world.resource_mut::<schedule::Run>().timers = true;
+        self.world.resource_mut::<schedule::Run>().replication = true;
         schedule::run(&mut self.world, None, None);
     }
 
@@ -367,6 +397,7 @@ impl MapEntities {
             return false;
         }
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<components::Player>().0 = None;
         logic::use_entity(&mut self.world, target);
         true
@@ -385,6 +416,7 @@ impl MapEntities {
             return false;
         };
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<components::Player>().0 = None;
         logic::use_targets(&mut self.world, source);
         true
@@ -416,7 +448,9 @@ impl MapEntities {
     ) {
         self.world.resource_mut::<components::Player>().0 = None;
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<schedule::Run>().movers = true;
+        self.world.resource_mut::<schedule::Run>().replication = true;
         let input = player.as_ref().map(|p| (*p.state, p.ground_entity));
         self.world.resource_mut::<schedule::MoverFrame>().player = input;
         schedule::run(&mut self.world, Some(models), Some(world));

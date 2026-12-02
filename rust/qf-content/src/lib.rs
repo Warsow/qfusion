@@ -13,6 +13,8 @@
 //! name. `mount_pk3_dir` adds `*.pk3` files alphabetically, in the legacy last-pak-wins
 //! order. Loose directories are searched in reverse mount order, so a loose directory
 //! mounted after PK3 sources overrides those archives.
+//! Pure VFS lookup can restrict map/gameplay content to PK3 archives selected by
+//! their SHA-256 digest while leaving client HUD assets available from any source.
 //!
 //! # Asset lookup
 //! [`assets::AssetManager`] combines the VFS with parsed shader, image, skin, and
@@ -60,6 +62,8 @@ pub mod items;
 pub mod map;
 /// Legacy MD3 model parsing.
 pub mod md3;
+/// Pure-Rust SHA-256 hashing and hexadecimal digest helpers.
+pub mod sha256;
 /// Shader source parsing and shader-library resolution.
 pub mod shader;
 /// Legacy `.skin` mesh/material parsing.

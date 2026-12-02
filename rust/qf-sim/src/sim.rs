@@ -27,7 +27,8 @@ use qf_math::Vec3;
 use qf_math::ViewAngles;
 
 use super::entities::{
-    BrushModels, MapEntities, MoverPose, MoverWorld, ProjectileView, TriggerEvent,
+    BrushModels, FiredSimTimer, MapEntities, MapSpawnFilter, MoverPose, MoverWorld, ProjectileView,
+    ReplicationDelta, SimTimerSpec, TimerId, TriggerEvent,
 };
 use super::movement::player::{StepError, TICK_DURATION};
 use super::movement::pmove::{PmoveWorld, PredictedEvent};
@@ -262,7 +263,7 @@ impl Sim {
     /// Creates a fixed-tick simulation over `map`.
     ///
     /// `seed` is written into the entity world's deterministic random resources. It also
-    /// seeds the script RNG; gameplay and scripted systems derive streams from the match seed
+    /// retains no script RNG in the ECS; legacy script state is non-ECS scratch
     /// and the simulation tick without sharing consumption state.
     pub fn new(mut map: MapEntities, seed: u64) -> Self {
         map.set_seed(seed);
@@ -273,6 +274,29 @@ impl Sim {
         }
     }
 
+    /// Constructs a simulation from entities and a transient, mode-blind spawn filter.
+    pub fn new_with_filter(
+        entities: &[qf_content::bsp::entities::Entity],
+        models: &dyn BrushModels,
+        filter: &MapSpawnFilter,
+        seed: u64,
+    ) -> Self {
+        Self::new(
+            MapEntities::spawn_with_filter(entities, models, filter),
+            seed,
+        )
+    }
+
+    /// Parses BSP entities and constructs a simulation using a transient spawn filter.
+    pub fn from_bsp_with_filter(
+        bsp: &qf_content::bsp::Bsp,
+        models: &dyn BrushModels,
+        filter: &MapSpawnFilter,
+        seed: u64,
+    ) -> Result<Self, qf_content::bsp::entities::EntityParseError> {
+        let entities = qf_content::bsp::entities::parse_entities(&bsp.entities)?;
+        Ok(Self::new_with_filter(&entities, models, filter, seed))
+    }
     /// Adds or replaces the player at `slot` and records the operation if logging.
     ///
     /// `player` supplies the initial movement state and view angles. The slot is the public
@@ -384,6 +408,8 @@ impl Sim {
     ///
     /// The result is the bomb-site lump index understood by the objective system. Returns
     /// `None` when no sites exist or none satisfy the trigger and line-of-sight rules.
+    #[doc(hidden)]
+    #[doc(hidden)]
     pub fn find_plant_site(
         &self,
         collision: &dyn PmoveWorld,
@@ -400,6 +426,8 @@ impl Sim {
     /// matches `team` and are within `radius` of the bomb center are included. The result
     /// is ordered by ascending slot. An empty vector is returned if the bomb or slot resources
     /// do not exist.
+    #[doc(hidden)]
+    #[doc(hidden)]
     pub fn players_near_bomb(
         &self,
         collision: &dyn PmoveWorld,
@@ -634,6 +662,73 @@ impl Sim {
         self.map.set_dynamic_model(id, spec);
     }
 
+    /// Schedules a generic simulation timer.
+    pub fn schedule_sim_timer(&mut self, spec: SimTimerSpec) -> TimerId {
+        self.map.schedule_sim_timer(spec)
+    }
+    pub fn cancel_sim_timer(&mut self, id: TimerId) -> bool {
+        self.map.cancel_sim_timer(id)
+    }
+    pub fn clear_sim_timers(&mut self) {
+        self.map.clear_sim_timers();
+    }
+    pub fn drain_due_timers(&mut self) -> Vec<FiredSimTimer> {
+        self.map.drain_due_timers()
+    }
+    /// Returns the complete committed replication state at the latest published tick boundary.
+    ///
+    /// Pending live mutations remain hidden until the level tick advances and the projection
+    /// commits atomically. `server_tick` is that boundary. `lump_visibility=false` removes mover
+    /// appearance; a later `true` restores it. After `u32::MAX`, deltas are permanently unavailable
+    /// and this baseline alone uses a live snapshot with a wrapped wire tick to establish a new epoch.
+    pub fn collect_replication_baseline(&self) -> ReplicationDelta {
+        self.map.collect_replication_baseline()
+    }
+    /// Returns changes from the coherent committed projection, or `None` for an invalid ACK.
+    ///
+    /// The accepted ACK window is inclusive: `ack_tick <= published_tick` and at most 256 ticks
+    /// behind it. Future, stale, and permanently exhausted epochs return `None`; an equal ACK
+    /// returns an empty delta. Pending live mutations and same-tick schedule reruns cannot alter
+    /// this result. Current upserts suppress stale tombstones for keys that were removed and
+    /// re-added, and `lump_visibility=false` removes a mover appearance until a later `true`.
+    pub fn collect_replication_delta(&self, ack_tick: u32) -> Option<ReplicationDelta> {
+        self.map.collect_replication_delta(ack_tick)
+    }
+    pub fn bump_player_teleport_seq(&mut self, slot: u8) {
+        self.map.bump_player_teleport_seq(slot);
+    }
+    pub fn player_teleport_seq(&self, slot: u8) -> Option<u8> {
+        self.map.player_teleport_seq(slot)
+    }
+    pub fn player_last_fired_weapon(&self, slot: u8) -> Option<WeaponId> {
+        self.map.player_last_fired_weapon(slot)
+    }
+    pub fn players_in_los_radius(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        origin: Vec3,
+        radius: f32,
+        team: Option<crate::combat::player::Team>,
+    ) -> Vec<u8> {
+        self.map
+            .players_in_los_radius(collision, models, origin, radius, team)
+    }
+    /// Sets one dynamic model with explicit model and optional skin paths.
+    pub fn set_dynamic_model_with_skin(
+        &mut self,
+        id: u32,
+        model: &str,
+        skin: Option<&str>,
+        origin: Vec3,
+        yaw_degrees: f32,
+    ) {
+        self.map
+            .set_dynamic_model_with_skin(id, model, skin, origin, yaw_degrees);
+    }
+    pub fn clear_dynamic_model(&mut self, id: u32) {
+        self.map.clear_dynamic_model(id);
+    }
     /// Returns the currently visible dynamic model views.
     ///
     /// Views contain stable script-facing IDs, origins, yaw angles, and resolved model assets.

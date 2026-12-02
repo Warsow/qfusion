@@ -1,155 +1,83 @@
 use qf_math::{Bounds, Vec3};
 
+use super::MapEntities;
+use crate::entities::{BombObjectiveState, BombSiteSpec, DueTimer, ScheduledTimerSpec};
+use crate::entities::{BrushModels, MoverWorld, movers};
 use crate::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
 
-use super::super::objectives::{
-    ActiveTimerCount, BombObjective, BombObjectiveState, BombSiteComp, BombSiteSpec, DueTimer,
-    DueTimers, ScheduledTimerComp, ScheduledTimerSpec, SiteIndex, TimerId, TimerIds,
-};
-use super::MapEntities;
-use crate::entities::{BrushModels, MoverWorld, movers};
-
 impl MapEntities {
-    /// Returns the current bomb objective state, or `None` if no objective exists.
+    #[doc(hidden)]
     pub fn bomb_objective(&self) -> Option<&BombObjectiveState> {
-        self.world.resource::<BombObjective>().0.as_ref()
+        self.bomb_objective.as_ref()
     }
-
-    /// Resets the bomb objective to a default bomb state.
-    ///
-    /// The public bomb presentation model is synchronized immediately.
+    #[doc(hidden)]
     pub fn reset_bomb(&mut self) {
-        self.world.resource_mut::<BombObjective>().0 = Some(BombObjectiveState::default());
-        super::super::objectives::sync_bomb_world_model_immediate(&mut self.world);
+        self.bomb_objective = Some(BombObjectiveState::default());
     }
-
-    /// Removes the bomb objective and any public dynamic bomb model.
+    #[doc(hidden)]
     pub fn clear_bomb_objective(&mut self) {
-        self.world.resource_mut::<BombObjective>().0 = None;
-        super::super::objectives::sync_bomb_world_model_immediate(&mut self.world);
+        self.bomb_objective = None;
     }
-
-    /// Replaces the complete bomb objective state and synchronizes its model.
+    #[doc(hidden)]
     pub fn set_bomb_objective(&mut self, bomb: BombObjectiveState) {
-        self.world.resource_mut::<BombObjective>().0 = Some(bomb);
-        super::super::objectives::sync_bomb_world_model_immediate(&mut self.world);
+        self.bomb_objective = Some(bomb);
     }
-
-    /// Mutates the bomb state in place and returns the closure's result.
-    ///
-    /// If no objective exists, the closure receives a default state and creates
-    /// the objective resource. The dynamic presentation model is synchronized
-    /// after the closure, even if it makes no change.
+    #[doc(hidden)]
     pub fn update_bomb_objective<R>(&mut self, f: impl FnOnce(&mut BombObjectiveState) -> R) -> R {
-        let result = {
-            let mut resource = self.world.resource_mut::<BombObjective>();
-            let state = resource.0.get_or_insert_with(BombObjectiveState::default);
-            f(state)
-        };
-        super::super::objectives::sync_bomb_world_model_immediate(&mut self.world);
-        result
+        f(self
+            .bomb_objective
+            .get_or_insert_with(BombObjectiveState::default))
     }
 
-    /// Removes every registered bomb-plant site.
+    #[doc(hidden)]
     pub fn clear_bomb_sites(&mut self) {
-        let sites: Vec<_> = self
-            .world
-            .query::<(bevy_ecs::prelude::Entity, &SiteIndex)>()
-            .iter(&self.world)
-            .map(|(entity, _)| entity)
-            .collect();
-        for entity in sites {
-            self.world.despawn(entity);
-        }
+        self.bomb_sites.clear();
     }
-
-    /// Registers a bomb site and returns its lowest available `u8` index.
-    ///
-    /// Existing indices are not reused until the entity is removed. `None` is
-    /// returned if all 256 index values are already occupied.
+    #[doc(hidden)]
     pub fn add_bomb_site(&mut self, spec: BombSiteSpec) -> Option<u8> {
-        let existing: Vec<_> = self
-            .world
-            .query::<&SiteIndex>()
-            .iter(&self.world)
-            .map(|index| index.0)
-            .collect();
-        let index = (0..=u8::MAX).find(|candidate| !existing.contains(candidate))?;
-        self.world.spawn((SiteIndex(index), BombSiteComp(spec)));
+        let index = (0..=u8::MAX).find(|index| !self.bomb_sites.contains_key(index))?;
+        self.bomb_sites.insert(index, spec);
         Some(index)
     }
-
-    /// Returns all registered bomb-site specifications in ascending index order.
+    #[doc(hidden)]
     pub fn bomb_sites(&self) -> Vec<BombSiteSpec> {
-        let Some(mut query) = self.world.try_query::<(&SiteIndex, &BombSiteComp)>() else {
-            return Vec::new();
-        };
-        let mut sites: Vec<_> = query
-            .iter(&self.world)
-            .map(|(index, site)| (index.0, site.0.clone()))
-            .collect();
-        sites.sort_unstable_by_key(|(index, _)| *index);
-        sites.into_iter().map(|(_, site)| site).collect()
+        self.bomb_sites.values().cloned().collect()
     }
-
-    /// Returns the specification for a registered bomb-site index.
+    #[doc(hidden)]
     pub fn bomb_site(&self, index: u8) -> Option<BombSiteSpec> {
-        let mut query = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
-        query
-            .iter(&self.world)
-            .find(|(site_index, _)| site_index.0 == index)
-            .map(|(_, site)| site.0.clone())
+        self.bomb_sites.get(&index).cloned()
     }
-
-    /// Returns the number of registered bomb sites.
+    #[doc(hidden)]
     pub fn bomb_site_count(&self) -> usize {
-        self.world
-            .try_query::<&SiteIndex>()
-            .map_or(0, |mut query| query.iter(&self.world).count())
+        self.bomb_sites.len()
     }
-
-    /// Returns the display letter for a registered bomb-site index.
+    #[doc(hidden)]
     pub fn bomb_site_letter(&self, index: u8) -> Option<&str> {
-        let mut query = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
-        query
-            .iter(&self.world)
-            .find(|(site_index, _)| site_index.0 == index)
-            .map(|(_, site)| site.0.letter.as_str())
+        self.bomb_sites.get(&index).map(|site| site.letter.as_str())
     }
-
-    /// Finds the lowest-index plant site overlapping `player_origin`.
-    ///
-    /// A site with trigger bounds uses player-AABB overlap. A site without
-    /// explicit bounds uses a 400-unit indicator radius and a trace from above
-    /// the indicator to the player; movers are included in the collision world.
-    /// The result is an index suitable for [`Self::bomb_site`].
+    #[doc(hidden)]
     pub fn find_plant_site(
         &self,
         collision: &dyn PmoveWorld,
         models: &dyn BrushModels,
         player_origin: Vec3,
     ) -> Option<usize> {
-        let mut sites = self.world.try_query::<(&SiteIndex, &BombSiteComp)>()?;
-        let poses = &self.world.resource::<movers::MoverPoseCache>().poses;
-        let world = MoverWorld::new(collision, models, poses);
+        let world = MoverWorld::new(
+            collision,
+            models,
+            &self.world.resource::<movers::MoverPoseCache>().poses,
+        );
         let player_bounds = Bounds::at(
             player_origin,
             Vec3::new(-16.0, -16.0, -24.0),
             Vec3::new(16.0, 16.0, 40.0),
         );
-        let mut previous = None;
-        loop {
-            let (index, site) = sites
-                .iter(&self.world)
-                .filter(|(site_index, _)| previous.is_none_or(|previous| site_index.0 > previous))
-                .min_by_key(|(site_index, _)| site_index.0)?;
-            previous = Some(index.0);
-            let spec = &site.0;
-            let overlaps = if spec.triggers.is_empty() {
-                spec.indicator.distance(player_origin) <= 400.0
+        self.bomb_sites.iter().find_map(|(&index, site)| {
+            let overlaps = if site.triggers.is_empty() {
+                site.indicator.distance(player_origin) <= 400.0
                     && world
                         .trace(
-                            spec.indicator + Vec3::new(0.0, 0.0, 96.0),
+                            site.indicator + Vec3::new(0.0, 0.0, 96.0),
                             Vec3::ZERO,
                             Vec3::ZERO,
                             player_origin,
@@ -158,77 +86,46 @@ impl MapEntities {
                         .fraction
                         >= 1.0
             } else {
-                spec.triggers
+                site.triggers
                     .iter()
                     .any(|trigger| trigger.intersects(&player_bounds))
             };
-            if overlaps {
-                return Some(usize::from(index.0));
-            }
-        }
+            overlaps.then_some(usize::from(index))
+        })
     }
-
-    /// Removes all scheduled objective timers and resets their ID and due queues.
-    pub fn clear_timers(&mut self) {
-        let timers: Vec<_> = self
-            .world
-            .query::<(bevy_ecs::prelude::Entity, &TimerId)>()
-            .iter(&self.world)
-            .map(|(entity, _)| entity)
-            .collect();
-        for entity in timers {
-            self.world.despawn(entity);
-        }
-        self.world.resource_mut::<TimerIds>().0 = 0;
-        self.world.resource_mut::<DueTimers>().0.clear();
-        self.world.resource_mut::<ActiveTimerCount>().0 = 0;
-    }
-
-    /// Schedules an objective timer and returns its stable monotonically
-    /// increasing ID.
-    ///
-    /// The supplied timer's `id` field is overwritten. IDs overflow as a
-    /// panic rather than wrapping; timers with due times become due in
-    /// ascending due-time and ID order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if assigning the next timer ID would exceed `u32::MAX`.
+    /// Legacy-only compatibility no-op; generic timers and simulation state are untouched.
+    #[doc(hidden)]
+    pub fn clear_timers(&mut self) {}
+    /// Legacy-only compile stub; objective timers are no longer ECS state.
+    #[doc(hidden)]
     pub fn schedule_timer(&mut self, mut spec: ScheduledTimerSpec) -> u32 {
-        let id = self.world.resource::<TimerIds>().0;
-        self.world.resource_mut::<TimerIds>().0 = id.checked_add(1).expect("timer id overflow");
+        let id = self.legacy_timer_id;
+        self.legacy_timer_id = self
+            .legacy_timer_id
+            .checked_add(1)
+            .expect("legacy timer id overflow");
         spec.id = id;
-        self.world.spawn((TimerId(id), ScheduledTimerComp(spec)));
-        self.world.resource_mut::<ActiveTimerCount>().0 += 1;
         id
     }
-
-    /// Removes and returns timers whose due processing has already completed.
+    /// Legacy-only compile stub. Generic timer events are drained separately.
+    #[doc(hidden)]
     pub fn take_due_timers(&mut self) -> Vec<DueTimer> {
-        std::mem::take(&mut self.world.resource_mut::<DueTimers>().0)
+        Vec::new()
     }
-
-    /// Schedules a synthetic `"explosion"` timer and returns its timer ID.
-    ///
-    /// The origin, radius and damage are copied into the timer. When due,
-    /// callers can drain it with [`Self::take_due_timers`] and apply the
-    /// optional mover-lump destruction themselves.
+    #[doc(hidden)]
     pub fn schedule_explosion_timer(
         &mut self,
-        due_ms: i64,
-        origin: Vec3,
-        radius: f64,
-        damage: f64,
-        mover_lump: Option<usize>,
+        _due_ms: i64,
+        _origin: Vec3,
+        _radius: f64,
+        _damage: f64,
+        _mover_lump: Option<usize>,
     ) -> u32 {
-        self.schedule_timer(ScheduledTimerSpec {
-            id: 0,
-            due_ms,
-            kind: "explosion".into(),
-            origin,
-            radius,
-            damage,
-            mover_lump,
-        })
+        let id = self.legacy_timer_id;
+        self.legacy_timer_id = self
+            .legacy_timer_id
+            .checked_add(1)
+            .expect("legacy timer id overflow");
+        id
     }
 }

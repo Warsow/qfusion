@@ -148,3 +148,10 @@ pub(super) fn speaker(hash: &mut Fnv, value: &SpeakerComp) {
     hash.u32(value.spawnflags);
     hash.bool(value.looping_on);
 }
+
+pub(super) fn occupant(hash: &mut Fnv, value: &crate::entities::Occupant) {
+    hash.u32(value.id);
+    hash.vec3(value.origin);
+    hash.vec3(value.mins);
+    hash.vec3(value.maxs);
+}

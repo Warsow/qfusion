@@ -4,7 +4,7 @@ use qf_math::{Angles, Vec3};
 
 use qf_content::bsp::entities::Entity;
 
-use super::Gametype;
+use super::MapSpawnFilter;
 use super::components::{Links, Placement};
 
 pub(super) fn class_is(entity: &Entity, classname: &str) -> bool {
@@ -20,18 +20,18 @@ pub(super) fn freed_at_spawn(entity: &Entity) -> bool {
 
 /// `G_CanSpawnEntity`: `notfree`/`notduel`/`notteam` and the `gametype` /
 /// `not_gametype` lists. Worldspawn always spawns.
-pub(super) fn passes_gametype_filter(entity: &Entity, gametype: &Gametype) -> bool {
+pub(super) fn passes_spawn_filter(entity: &Entity, filter: &MapSpawnFilter) -> bool {
     if class_is(entity, "worldspawn") {
         return true;
     }
     let flag = |key| entity.get(key).is_some_and(|value| atoi(value) != 0);
     let matches = |list: &str| {
         list.split([',', ' '])
-            .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&gametype.name))
+            .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&filter.mode_tag))
     };
-    let duel = gametype.team_based && gametype.max_players_in_team == 1;
-    let team = gametype.team_based && gametype.max_players_in_team != 1;
-    if (!gametype.team_based && flag("notfree"))
+    let duel = filter.team_based && filter.max_players_in_team == 1;
+    let team = filter.team_based && filter.max_players_in_team != 1;
+    if (!filter.team_based && flag("notfree"))
         || (duel && (flag("notduel") || flag("notfree")))
         || (team && flag("notteam"))
     {
