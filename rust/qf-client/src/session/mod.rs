@@ -38,6 +38,8 @@ pub mod loadout;
 pub mod local;
 /// Adapter that implements [`crate::session::types::ClientSession`] for [`crate::session::LocalGameSession`].
 pub mod local_client;
+/// Managed local qf-server process lifecycle and startup handshake.
+pub mod local_server;
 /// Fixed-tick advancement and per-tick event collection for local sessions.
 pub mod local_tick;
 /// `.qfrec` movement recording lifecycle.
@@ -47,6 +49,9 @@ pub mod types;
 
 pub use active::ActiveSession;
 pub use local::{BombFrameEvents, LocalGameSession};
+pub use local_server::{
+    LocalServerConfig, LocalServerError, LocalServerProcess, ServerReadyInfo, resolve_server_binary,
+};
 /// A bomb-oriented name for the shared local session implementation.
 pub type BombSession = LocalGameSession;
 /// A Freeplay-oriented name for the shared local session implementation.
