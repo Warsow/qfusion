@@ -1,0 +1,8 @@
+[package]
+name = "qf-protocol"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+qf-math = { path = "../qf-math" }
+qf-sim = { path = "../qf-sim" }
