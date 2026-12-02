@@ -8,9 +8,10 @@ use crate::combat::firing::{
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
 
-use super::super::components::{Knockback, Outbox, Slot};
+use super::super::components::{Knockback, Level, Outbox, Slot};
 use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
+use super::super::replication::{NetDespawnLog, NetDirty, NetEntity, NetKey, NetScope};
 use super::super::schedule::Borrowed;
 use super::fire::{collision_world, fill_target_bounds, target_active, target_of};
 use super::{
@@ -169,6 +170,8 @@ pub(in crate::entities) fn step_projectiles(
     mut target_order: Local<Vec<(u8, Entity)>>,
     mut active: Local<Vec<TargetBounds>>,
     mut commands: Commands,
+    mut despawns: ResMut<NetDespawnLog>,
+    level: Res<Level>,
     mut shots: ShotQuery,
     mut targets: TargetQuery,
 ) {
@@ -224,6 +227,9 @@ pub(in crate::entities) fn step_projectiles(
                 &mut pending_knockback,
                 &mut outbox.weapons,
             );
+            despawns
+                .0
+                .push((level.tick as u32, NetKey::Projectile(shot.0.id)));
             commands.entity(entity).despawn();
             despawned += 1;
         }
@@ -238,7 +244,16 @@ pub(in crate::entities) fn step_projectiles(
             ProjectileStepOutcome::Alive => {
                 let assets = ShotAssets::for_weapon(projectile.weapon)
                     .expect("projectile weapon has no asset metadata");
-                commands.spawn((Shot(projectile), assets));
+                let id = projectile.id;
+                commands.spawn((
+                    Shot(projectile),
+                    assets,
+                    NetEntity {
+                        key: NetKey::Projectile(id),
+                        scope: NetScope::Global,
+                    },
+                    NetDirty::default(),
+                ));
                 spawned += 1;
             }
             ProjectileStepOutcome::Detonate {

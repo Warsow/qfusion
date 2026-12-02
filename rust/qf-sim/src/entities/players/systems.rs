@@ -46,7 +46,9 @@ pub(crate) fn step_noclip_players(
     mut scratch: Local<Vec<(u8, Entity)>>,
     mut players: Query<(Entity, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
 ) {
-    let _ = locked.0;
+    if locked.0 {
+        return;
+    }
     scratch.clear();
     for (slot, entity) in slot_index.0.iter().copied().enumerate() {
         let Some(entity) = entity else {
@@ -77,12 +79,21 @@ pub(crate) fn step_noclip_players(
         });
         match step {
             Ok(()) => {
-                walker.0.state.origin = flier.position;
-                walker.0.state.velocity = Vec3::ZERO;
-                walker.0.view_angles = flier.view_angles;
-                walker.0.ground_entity = None;
-                walker.0.touched.clear();
-                last_tick.0 = None;
+                let changed = walker.0.state.origin != flier.position
+                    || walker.0.state.velocity != Vec3::ZERO
+                    || walker.0.view_angles != flier.view_angles
+                    || walker.0.ground_entity.is_some()
+                    || !walker.0.touched.is_empty();
+                if changed {
+                    walker.0.state.origin = flier.position;
+                    walker.0.state.velocity = Vec3::ZERO;
+                    walker.0.view_angles = flier.view_angles;
+                    walker.0.ground_entity = None;
+                    walker.0.touched.clear();
+                }
+                if last_tick.0.is_some() {
+                    last_tick.0 = None;
+                }
             }
             Err(error) => {
                 fault.0.get_or_insert(error);
@@ -144,7 +155,14 @@ pub(crate) fn step_walking_players(world: &mut World) {
                             }
                         }
                         if let Some(mut w) = world.get_mut::<Walker>(entity) {
-                            w.0 = walker;
+                            let changed = w.0.state != walker.state
+                                || w.0.view_angles != walker.view_angles
+                                || w.0.events != walker.events
+                                || w.0.touched != walker.touched
+                                || w.0.ground_entity != walker.ground_entity;
+                            if changed {
+                                w.0 = walker;
+                            }
                         }
                         if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
                             lt.0 = Some(outcome);
@@ -153,7 +171,14 @@ pub(crate) fn step_walking_players(world: &mut World) {
                 }
                 Err(error) => {
                     if let Some(mut w) = world.get_mut::<Walker>(entity) {
-                        w.0 = walker;
+                        let changed = w.0.state != walker.state
+                            || w.0.view_angles != walker.view_angles
+                            || w.0.events != walker.events
+                            || w.0.touched != walker.touched
+                            || w.0.ground_entity != walker.ground_entity;
+                        if changed {
+                            w.0 = walker;
+                        }
                     }
                     let fault = &mut world.resource_mut::<Fault>().0;
                     fault.get_or_insert(error);
@@ -185,9 +210,18 @@ pub(crate) fn sync_player_hitboxes(
     >,
 ) {
     for (walker, alive, noclip, team, mut hitbox, mut damageable) in &mut players {
-        hitbox.origin = walker.0.state.origin;
-        hitbox.mins = walker.0.state.mins;
-        hitbox.maxs = walker.0.state.maxs;
-        damageable.0 = alive.0 && !noclip.0 && !team.0.is_spectator();
+        if hitbox.origin != walker.0.state.origin {
+            hitbox.origin = walker.0.state.origin;
+        }
+        if hitbox.mins != walker.0.state.mins {
+            hitbox.mins = walker.0.state.mins;
+        }
+        if hitbox.maxs != walker.0.state.maxs {
+            hitbox.maxs = walker.0.state.maxs;
+        }
+        let next = alive.0 && !noclip.0 && !team.0.is_spectator();
+        if damageable.0 != next {
+            damageable.0 = next;
+        }
     }
 }

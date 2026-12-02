@@ -102,6 +102,7 @@ fn walker() -> WalkPlayer {
 fn ecs_movement_is_bit_identical_to_the_direct_path() {
     let (mut direct, mut direct_map) = (walker(), map());
     let mut ecs = map();
+    ecs.set_movement_locked(false);
     ecs.set_player(0, walker());
     let mut touched_a_trigger = false;
 
@@ -431,4 +432,238 @@ fn surviving_projectiles_keep_their_ecs_entity_and_assets() {
     assert_eq!(survivor, entity);
     assert_eq!(age, 16);
     assert_eq!(survivor_assets, assets);
+}
+
+#[test]
+fn generic_los_filters_and_sorts_players_in_three_dimensions() {
+    struct Clear;
+    impl PmoveWorld for Clear {
+        fn trace(&self, _: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
+            PmTrace::miss(end)
+        }
+        fn point_contents(&self, _: Vec3) -> u32 {
+            0
+        }
+    }
+
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.set_movement_locked(false);
+    for slot in [5, 1, 3] {
+        map.set_player(slot, walker());
+    }
+    map.set_player_motion(5, Vec3::new(6.0, 8.0, 0.0), Vec3::ZERO, 0.0, 0.0);
+    map.set_player_motion(1, Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
+    map.set_player_motion(3, Vec3::new(0.0, 0.0, 10.1), Vec3::ZERO, 0.0, 0.0);
+    map.with_player_mut(usize::from(5_u8), |player| {
+        player.team = crate::combat::player::Team::Beta
+    });
+    map.with_player_mut(usize::from(1_u8), |player| {
+        player.team = crate::combat::player::Team::Alpha
+    });
+    map.set_alive(1, false);
+    map.set_noclip(3, true);
+
+    let clear = Clear;
+    let all = map.players_in_los_radius(&clear, &Models, Vec3::ZERO, 10.0, None);
+    assert_eq!(all, vec![5]);
+    let beta = map.players_in_los_radius(
+        &clear,
+        &Models,
+        Vec3::ZERO,
+        10.0,
+        Some(crate::combat::player::Team::Beta),
+    );
+    assert_eq!(beta, vec![5]);
+    assert!(
+        map.players_in_los_radius(&clear, &Models, Vec3::ZERO, -1.0, None)
+            .is_empty()
+    );
+    assert!(
+        map.players_in_los_radius(&clear, &Models, Vec3::ZERO, f32::NAN, None)
+            .is_empty()
+    );
+}
+
+#[test]
+fn replication_baseline_delta_tombstones_and_queries_are_stable() {
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.set_movement_locked(false);
+    map.set_player(2, walker());
+    map.set_dynamic_model_with_skin(
+        7,
+        "models/test.md3",
+        Some("skins/red.skin"),
+        Vec3::ZERO,
+        45.0,
+    );
+    map.think(8);
+    let baseline = map.collect_replication_baseline();
+    assert_eq!(baseline.base_tick, None);
+    assert_eq!(
+        baseline
+            .players
+            .iter()
+            .map(|player| player.slot)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(
+        baseline.dynamic_models[0].skin.as_deref(),
+        Some("skins/red.skin")
+    );
+    let hash = map.state_hash();
+    assert_eq!(map.collect_replication_delta(1).unwrap().players.len(), 0);
+    assert_eq!(map.state_hash(), hash);
+    assert!(map.collect_replication_delta(2).is_none());
+
+    map.set_dynamic_model_with_skin(
+        7,
+        "models/test.md3",
+        Some("skins/red.skin"),
+        Vec3::ZERO,
+        45.0,
+    );
+    map.think(16);
+    assert!(
+        map.collect_replication_delta(1)
+            .unwrap()
+            .dynamic_models
+            .is_empty()
+    );
+    map.set_dynamic_model_with_skin(
+        7,
+        "models/test.md3",
+        Some("skins/blue.skin"),
+        Vec3::ZERO,
+        45.0,
+    );
+    map.set_player_motion(2, Vec3::new(10.0, 0.0, 24.0), Vec3::ZERO, 90.0, 0.0);
+    map.think(24);
+    let delta = map.collect_replication_delta(2).unwrap();
+    assert_eq!(delta.players[0].teleport_seq, 1);
+    assert_eq!(
+        delta.dynamic_models[0].skin.as_deref(),
+        Some("skins/blue.skin")
+    );
+
+    map.clear_dynamic_model(7);
+    assert!(map.remove_player(2));
+    map.think(32);
+    let removed = map.collect_replication_delta(3).unwrap();
+    assert_eq!(removed.removed_players, vec![2]);
+    assert_eq!(removed.removed_dynamic_models, vec![7]);
+    assert_eq!(map.state_hash(), map.state_hash());
+}
+
+#[test]
+fn replication_acknowledgement_window_is_exactly_256_ticks() {
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.think(8 * 256);
+    assert!(map.collect_replication_delta(0).is_some());
+    map.think(8 * 257);
+    assert!(map.collect_replication_delta(0).is_none());
+    assert!(map.collect_replication_delta(258).is_none());
+    assert_eq!(
+        map.collect_replication_delta(257).unwrap().base_tick,
+        Some(257)
+    );
+}
+
+#[test]
+fn movement_lock_restores_each_player_stats_and_handles_new_players() {
+    let mut map = map();
+    map.set_movement_locked(false);
+    let mut first = walker();
+    first.state.stats.max_speed = 411;
+    first.state.stats.jump_speed = 301;
+    first.state.stats.features = 0x1234;
+    let first_stats = first.state.stats;
+    map.set_player(0, first);
+
+    map.set_movement_locked(true);
+    let locked = map.player(0).unwrap().state.stats;
+    assert_eq!(locked.features, 0);
+    assert_eq!(locked.no_user_control, 1);
+    assert_eq!(locked.max_speed, 0);
+    map.set_movement_locked(true);
+    assert_eq!(map.player(0).unwrap().state.stats, locked);
+
+    let mut second = walker();
+    second.state.stats.max_speed = 275;
+    second.state.stats.features = 0x4321;
+    let second_stats = second.state.stats;
+    map.set_player(1, second);
+    assert_eq!(map.player(1).unwrap().state.stats.features, 0);
+
+    map.set_movement_locked(false);
+    assert_eq!(map.player(0).unwrap().state.stats, first_stats);
+    assert_eq!(map.player(1).unwrap().state.stats, second_stats);
+}
+
+#[test]
+fn replication_defers_between_tick_despawns_until_next_publication() {
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.set_movement_locked(false);
+    map.set_player(4, walker());
+    map.think(8);
+    assert!(map.remove_player(4));
+    assert!(
+        map.collect_replication_delta(0)
+            .unwrap()
+            .removed_players
+            .is_empty()
+    );
+    map.think(16);
+    assert_eq!(
+        map.collect_replication_delta(1).unwrap().removed_players,
+        vec![4]
+    );
+}
+
+#[test]
+fn replication_tracks_player_facets_without_dirtying_noops() {
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.set_movement_locked(false);
+    map.set_player(0, walker());
+    map.think(8);
+    map.with_player_mut(0, |_| {});
+    map.think(16);
+    assert!(map.collect_replication_delta(1).unwrap().players.is_empty());
+
+    map.with_player_mut(0, |player| {
+        player.health = 73.0;
+        player.armor = 12.0;
+    });
+    map.inventory_mut(0)
+        .unwrap()
+        .give_weapon(crate::combat::WeaponId::Riotgun, 7);
+    map.think(24);
+    let changed = map.collect_replication_delta(2).unwrap();
+    assert_eq!(changed.players.len(), 1);
+    assert_eq!(changed.players[0].health, 73.0);
+    assert_eq!(changed.players[0].armor, 12.0);
+    assert_eq!(
+        changed.players[0]
+            .inventory
+            .ammo(crate::combat::WeaponId::Riotgun),
+        7
+    );
+}
+
+#[test]
+fn replication_reconciles_reused_dynamic_model_keys() {
+    let mut map = MapEntities::spawn(&[], &Models);
+    map.set_dynamic_model_with_skin(9, "models/old.md3", None, Vec3::ZERO, 0.0);
+    map.think(8);
+    map.clear_dynamic_model(9);
+    map.set_dynamic_model_with_skin(9, "models/new.md3", Some("skins/new.skin"), Vec3::X, 90.0);
+    map.think(16);
+    let delta = map.collect_replication_delta(1).unwrap();
+    assert!(delta.removed_dynamic_models.is_empty());
+    assert_eq!(delta.dynamic_models.len(), 1);
+    assert_eq!(delta.dynamic_models[0].models[0].model, "models/new.md3");
+    assert_eq!(
+        delta.dynamic_models[0].skin.as_deref(),
+        Some("skins/new.skin")
+    );
 }

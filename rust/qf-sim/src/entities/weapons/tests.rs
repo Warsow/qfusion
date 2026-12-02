@@ -223,3 +223,33 @@ fn immediate_rocket_wall_impact_applies_self_damage_and_knockback() {
     assert!(map.player(0).unwrap().state.velocity.x < 0.0);
     assert!(map.projectiles().is_empty());
 }
+
+#[test]
+fn laser_replication_tracks_actual_fire_and_release() {
+    let mut map = armed(WeaponId::Lasergun);
+    map.push_weapon_input(
+        0,
+        PlayerInput {
+            fire: true,
+            ..Default::default()
+        },
+    );
+    map.tick_players(&Floor, &Models, 408).unwrap();
+    let player = &map.collect_replication_baseline().players[0];
+    assert!(player.firing_laser);
+    assert_eq!(player.last_fired_weapon, Some(WeaponId::Lasergun));
+
+    map.push_weapon_input(0, PlayerInput::default());
+    assert!(map.collect_replication_baseline().players[0].firing_laser);
+    map.tick_players(&Floor, &Models, 416).unwrap();
+    assert!(!map.collect_replication_baseline().players[0].firing_laser);
+    map.push_weapon_input(
+        0,
+        PlayerInput {
+            fire: true,
+            ..Default::default()
+        },
+    );
+    map.set_alive(0, false);
+    assert!(!map.collect_replication_baseline().players[0].firing_laser);
+}

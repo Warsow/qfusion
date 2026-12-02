@@ -1,20 +1,53 @@
-/// Gametype facts `G_CanSpawnEntity` filters entities by.
+/// Pure map-spawn policy consumed during construction and not retained in the ECS.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gametype {
-    /// Matched case-insensitively against `gametype` / `not_gametype` lists.
-    pub name: String,
-    /// Whether entities and objective systems use team-based rules.
+pub struct MapSpawnFilter {
+    /// Mode tag matched case-insensitively against entity `gametype` / `not_gametype` keys.
+    pub mode_tag: String,
+    /// Whether team-only entity filtering applies.
     pub team_based: bool,
-    /// Maximum players per team; zero means no fixed team limit.
+    /// Maximum players per team (`0` means unlimited).
     pub max_players_in_team: i32,
-    /// Whether normal pickup spawning is enabled for this gametype.
+    /// Whether map item pickups are instantiated.
     pub spawn_pickups: bool,
 }
 
+impl MapSpawnFilter {
+    pub fn new(mode_tag: impl Into<String>, team_based: bool, spawn_pickups: bool) -> Self {
+        Self {
+            mode_tag: mode_tag.into(),
+            team_based,
+            max_players_in_team: 0,
+            spawn_pickups,
+        }
+    }
+
+    pub fn free_for_all() -> Self {
+        Self::new("dm", false, true)
+    }
+}
+
+/// Legacy game facts kept only as a temporary compatibility bridge.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gametype {
+    pub name: String,
+    pub team_based: bool,
+    pub max_players_in_team: i32,
+    pub spawn_pickups: bool,
+}
+
+impl From<&Gametype> for MapSpawnFilter {
+    fn from(gametype: &Gametype) -> Self {
+        Self {
+            mode_tag: gametype.name.clone(),
+            team_based: gametype.team_based,
+            max_players_in_team: gametype.max_players_in_team,
+            spawn_pickups: gametype.spawn_pickups,
+        }
+    }
+}
+
 impl Gametype {
-    /// Creates a team-based freeplay configuration with unlimited team size.
-    ///
-    /// It enables normal pickup spawning and selects the `"freeplay"` gametype name.
     pub fn freeplay() -> Self {
         Self {
             name: "freeplay".into(),
@@ -23,8 +56,6 @@ impl Gametype {
             spawn_pickups: true,
         }
     }
-
-    /// Creates a non-team free-for-all configuration that spawns pickups.
     pub fn free_for_all() -> Self {
         Self {
             name: "dm".into(),
@@ -33,8 +64,6 @@ impl Gametype {
             spawn_pickups: true,
         }
     }
-
-    /// Bomb and Defuse: team based, several players per team.
     pub fn bomb() -> Self {
         Self {
             name: "bomb".into(),
@@ -50,11 +79,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn freeplay_uses_team_based_unlimited_players_and_pickups() {
-        let gametype = Gametype::freeplay();
-        assert_eq!(gametype.name, "freeplay");
-        assert!(gametype.team_based);
-        assert_eq!(gametype.max_players_in_team, 0);
-        assert!(gametype.spawn_pickups);
+    fn filter_defaults_to_generic_free_for_all() {
+        let filter = MapSpawnFilter::free_for_all();
+        assert_eq!(filter.mode_tag, "dm");
+        assert!(!filter.team_based);
+        assert_eq!(filter.max_players_in_team, 0);
+        assert!(filter.spawn_pickups);
+    }
+
+    #[test]
+    fn legacy_mode_converts_to_transient_filter() {
+        let filter = MapSpawnFilter::from(&Gametype::bomb());
+        assert_eq!(filter.mode_tag, "bomb");
+        assert!(filter.team_based);
+        assert_eq!(filter.max_players_in_team, 5);
+        assert!(!filter.spawn_pickups);
     }
 }

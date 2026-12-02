@@ -41,7 +41,7 @@ fn pmove_state(hash: &mut Fnv, value: &PmoveState) {
     hash.vec3(value.maxs);
 }
 
-fn pmove_stats(hash: &mut Fnv, value: &PmoveStats) {
+pub(super) fn pmove_stats(hash: &mut Fnv, value: &PmoveStats) {
     hash.u32(value.features);
     hash.i32(value.no_user_control);
     hash.i32(value.knockback);
@@ -150,4 +150,10 @@ pub(super) fn projectile(hash: &mut Fnv, value: &Projectile) {
     hash.vec3(value.origin);
     hash.vec3(value.velocity);
     hash.u32(value.age_ms);
+}
+
+pub(super) fn view_angles(hash: &mut Fnv, value: ViewAngles) {
+    hash.f32_bits(value.pitch);
+    hash.f32_bits(value.yaw);
+    hash.f32_bits(value.roll);
 }

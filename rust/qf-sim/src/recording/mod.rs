@@ -35,7 +35,9 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Map identity used to verify that replay geometry is the geometry used for a recording.
 ///
 /// The name and entry identify the map for diagnostics and map lookup. The byte count and
-/// `fnv1a64` hash are the replay verification fields.
+/// `fnv1a64` hash are the replay verification fields; `sha256` provides a cryptographic content
+/// identity when the BSP bytes are available. The version 1 text format does not serialize
+/// `sha256`, so identities parsed from text have the default zero digest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MapIdentity {
     /// Short map name used for human-readable identification and default pack lookup.
@@ -46,19 +48,26 @@ pub struct MapIdentity {
     pub size: u64,
     /// FNV-1a 64-bit hash of the BSP bytes, see [`crate::recording::fnv1a64`].
     pub fnv1a64: u64,
+    /// SHA-256 digest of the BSP bytes, computed by [`qf_content::sha256::sha256_bytes`].
+    ///
+    /// This field is not represented in the version 1 text format and is zero for identities
+    /// parsed from text.
+    pub sha256: [u8; 32],
 }
 
 impl MapIdentity {
     /// Builds an identity from a map name, BSP entry, and the complete BSP byte slice.
     ///
-    /// `size` is `bytes.len()` as `u64`, and `fnv1a64` is computed by
-    /// [`crate::recording::fnv1a64`].
+    /// `size` is `bytes.len()` as `u64`; `fnv1a64` is computed by
+    /// [`crate::recording::fnv1a64`], and `sha256` by
+    /// [`qf_content::sha256::sha256_bytes`].
     pub fn of_bsp(name: &str, entry: &str, bytes: &[u8]) -> Self {
         Self {
             name: name.to_string(),
             entry: entry.to_string(),
             size: bytes.len() as u64,
             fnv1a64: fnv1a64(bytes),
+            sha256: qf_content::sha256::sha256_bytes(bytes),
         }
     }
 

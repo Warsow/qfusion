@@ -80,7 +80,11 @@
 //! };
 //! let text = recording.to_text();
 //! let parsed = Recording::from_text(&text).expect("the text just written is valid");
-//! assert_eq!(parsed, recording);
+//! assert_eq!(parsed.map.sha256, [0; 32]);
+//! let mut legacy_expected = recording;
+//! legacy_expected.map.sha256 = [0; 32];
+//! assert_eq!(parsed, legacy_expected);
+//! assert_eq!(parsed.to_text().as_bytes(), text.as_bytes());
 //! ```
 
 /// Combat inventory, player damage, weapons, projectiles, items, and pickups.

@@ -2,19 +2,15 @@ use bevy_ecs::prelude::*;
 
 use crate::combat::Inventory;
 use crate::combat::player::{Player as PlayerView, START_HEALTH, Team};
-use crate::value::Value;
 
 use super::super::components::{Alive, Damageable, Hitbox, Slot};
 use super::{
-    Armor, Health, HudState, MaxHealth, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY,
-    SlotIndex, TeamC, Walker, default_walker, entity_of, refresh_noclip_players, spawn,
+    Armor, Health, MaxHealth, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY, SlotIndex, TeamC,
+    Walker, default_walker, entity_of, refresh_noclip_players, spawn,
 };
 pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
     if !world.contains_resource::<MovementLock>() {
         world.insert_resource(MovementLock(true));
-    }
-    if !world.contains_resource::<HudState>() {
-        world.insert_resource(HudState::default());
     }
     if !world.contains_resource::<SlotIndex>() {
         world.insert_resource(SlotIndex::default());
@@ -91,6 +87,7 @@ pub(crate) fn get_player(world: &World, slot: usize) -> Option<PlayerView> {
     })
 }
 
+#[allow(clippy::collapsible_if)]
 pub(crate) fn with_player_mut<R>(
     world: &mut World,
     slot: usize,
@@ -99,6 +96,7 @@ pub(crate) fn with_player_mut<R>(
     let entity = roster_entity(world, slot)?;
     let mut player = get_player(world, slot)?;
     let previous_team = player.team;
+    let previous_origin = player.origin;
     let result = f(&mut player);
     if player.team.is_spectator() {
         player.alive = false;
@@ -112,63 +110,106 @@ pub(crate) fn with_player_mut<R>(
         current_noclip
     };
     let damageable = player.alive && !desired_noclip && !player.team.is_spectator();
-    let mut entity_mut = world.entity_mut(entity);
-    entity_mut.insert(Noclip(desired_noclip));
-    entity_mut.insert((
-        TeamC(player.team),
-        Alive(player.alive),
-        Damageable(damageable),
-        Health(player.health),
-        MaxHealth(START_HEALTH),
-        Armor(player.armor),
-        player.inventory,
-        PlayerStats(player.stats),
-    ));
-    if let Some(mut walker) = entity_mut.get_mut::<Walker>() {
-        walker.0.state.origin = player.origin;
-        walker.0.state.velocity = player.velocity;
-        walker.0.view_angles = qf_math::ViewAngles::new(player.pitch, player.yaw, 0.0);
+    {
+        let mut entity_mut = world.entity_mut(entity);
+        if entity_mut
+            .get::<Noclip>()
+            .is_none_or(|value| value.0 != desired_noclip)
+        {
+            entity_mut.insert(Noclip(desired_noclip));
+        }
+        if entity_mut
+            .get::<TeamC>()
+            .is_none_or(|value| value.0 != player.team)
+        {
+            entity_mut.insert(TeamC(player.team));
+        }
+        if entity_mut
+            .get::<Alive>()
+            .is_none_or(|value| value.0 != player.alive)
+        {
+            entity_mut.insert(Alive(player.alive));
+        }
+        if entity_mut
+            .get::<Damageable>()
+            .is_none_or(|value| value.0 != damageable)
+        {
+            entity_mut.insert(Damageable(damageable));
+        }
+        if entity_mut
+            .get::<Health>()
+            .is_none_or(|value| value.0 != player.health)
+        {
+            entity_mut.insert(Health(player.health));
+        }
+        if entity_mut
+            .get::<MaxHealth>()
+            .is_none_or(|value| value.0 != START_HEALTH)
+        {
+            entity_mut.insert(MaxHealth(START_HEALTH));
+        }
+        if entity_mut
+            .get::<Armor>()
+            .is_none_or(|value| value.0 != player.armor)
+        {
+            entity_mut.insert(Armor(player.armor));
+        }
+        if entity_mut
+            .get::<Inventory>()
+            .is_none_or(|value| value != &player.inventory)
+        {
+            entity_mut.insert(player.inventory);
+        }
+        if entity_mut
+            .get::<PlayerStats>()
+            .is_none_or(|value| value.0 != player.stats)
+        {
+            entity_mut.insert(PlayerStats(player.stats));
+        }
+        let pose_changed = entity_mut.get::<Walker>().is_some_and(|walker| {
+            walker.0.state.origin != player.origin
+                || walker.0.state.velocity != player.velocity
+                || walker.0.view_angles.yaw != player.yaw
+                || walker.0.view_angles.pitch != player.pitch
+        });
+        if pose_changed {
+            if let Some(mut walker) = entity_mut.get_mut::<Walker>() {
+                walker.0.state.origin = player.origin;
+                walker.0.state.velocity = player.velocity;
+                walker.0.view_angles = qf_math::ViewAngles::new(player.pitch, player.yaw, 0.0);
+            }
+        }
+        let next_hitbox = entity_mut.get::<Walker>().map(|walker| Hitbox {
+            origin: walker.0.state.origin,
+            mins: walker.0.state.mins,
+            maxs: walker.0.state.maxs,
+        });
+        if let Some(next) = next_hitbox {
+            let changed = entity_mut.get::<Hitbox>().is_none_or(|current| {
+                current.origin != next.origin
+                    || current.mins != next.mins
+                    || current.maxs != next.maxs
+            });
+            if changed {
+                entity_mut.insert(next);
+            }
+        }
     }
-    let hitbox = entity_mut.get::<Walker>().map(|walker| Hitbox {
-        origin: walker.0.state.origin,
-        mins: walker.0.state.mins,
-        maxs: walker.0.state.maxs,
-    });
-    if let Some(hitbox) = hitbox {
-        if let Some(mut existing_hitbox) = entity_mut.get_mut::<Hitbox>() {
-            *existing_hitbox = hitbox;
-        } else {
-            entity_mut.insert(hitbox);
+    if !player.alive {
+        if let Some(mut laser) = world.get_mut::<super::super::replication::FiringLaser>(entity) {
+            if laser.0 {
+                laser.0 = false;
+            }
+        }
+    }
+    if previous_origin != player.origin {
+        if let Some(mut seq) = world.get_mut::<super::super::replication::TeleportSeq>(entity) {
+            seq.0 = seq.0.wrapping_add(1);
         }
     }
     refresh_noclip_players(world);
     Some(result)
 }
-
 pub(crate) fn movement_locked(world: &World) -> Option<bool> {
     world.get_resource::<MovementLock>().map(|lock| lock.0)
-}
-
-pub(crate) fn publish_hud(
-    world: &mut World,
-    slot: usize,
-    values: std::collections::BTreeMap<String, Value>,
-) {
-    if !world.contains_resource::<HudState>() {
-        world.insert_resource(HudState::default());
-    }
-    world.resource_mut::<HudState>().0.insert(slot, values);
-}
-
-pub(crate) fn clear_hud(world: &mut World) {
-    if let Some(mut hud) = world.get_resource_mut::<HudState>() {
-        hud.0.clear();
-    }
-}
-
-pub(crate) fn hud(
-    world: &World,
-    slot: usize,
-) -> Option<&std::collections::BTreeMap<String, Value>> {
-    world.get_resource::<HudState>()?.0.get(&slot)
 }

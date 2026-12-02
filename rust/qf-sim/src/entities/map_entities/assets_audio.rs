@@ -136,69 +136,148 @@ impl MapEntities {
     }
 
     /// Creates or replaces a caller-managed dynamic model by `id`.
-    ///
-    /// A `None` specification or an empty model list removes the existing
-    /// dynamic entity for that ID. A nonempty list updates origin, yaw and
-    /// model references; `yaw` is stored in degrees.
     pub fn set_dynamic_model(
         &mut self,
         id: u32,
         spec: Option<(Vec3, f32, Vec<EntityModelReference>)>,
     ) {
+        let Some((origin, yaw, models)) = spec.filter(|(_, _, models)| !models.is_empty()) else {
+            self.clear_dynamic_model(id);
+            return;
+        };
+        self.set_dynamic_model_parts(id, origin, yaw, models, None);
+    }
+
+    /// Creates or replaces a dynamic model using an explicit model path and optional skin.
+    pub fn set_dynamic_model_with_skin(
+        &mut self,
+        id: u32,
+        model: &str,
+        skin: Option<&str>,
+        origin: Vec3,
+        yaw_degrees: f32,
+    ) {
+        if model.is_empty() {
+            self.clear_dynamic_model(id);
+            return;
+        }
+        self.set_dynamic_model_parts(
+            id,
+            origin,
+            yaw_degrees,
+            vec![EntityModelReference {
+                model: model.to_owned(),
+                attach_to_tag: None,
+                animated: false,
+            }],
+            skin.map(str::to_owned),
+        );
+    }
+
+    fn set_dynamic_model_parts(
+        &mut self,
+        id: u32,
+        origin: Vec3,
+        yaw: f32,
+        models: Vec<EntityModelReference>,
+        skin: Option<String>,
+    ) {
         let existing = self
             .world
             .query::<(bevy_ecs::entity::Entity, &DynamicModelId)>()
             .iter(&self.world)
-            .find_map(|(entity, dynamic)| (dynamic.0 == id).then_some(entity));
-        let Some((origin, yaw, models)) = spec.filter(|(_, _, models)| !models.is_empty()) else {
-            if let Some(entity) = existing {
-                self.world.despawn(entity);
-            }
-            return;
+            .find_map(|(entity, value)| (value.0 == id).then_some(entity));
+        let placement = Placement {
+            origin,
+            angles: Vec3::new(0.0, yaw, 0.0),
         };
-        let bundle = (
-            DynamicModelId(id),
-            Placement {
-                origin,
-                angles: Vec3::new(0.0, yaw, 0.0),
-            },
-            EntityAssets {
-                models,
-                has_origin: true,
-            },
-            EntityVisible(true),
-            EntitySkin(None),
-        );
-        match existing {
-            Some(entity) => {
-                self.world.entity_mut(entity).insert(bundle);
+        let assets = EntityAssets {
+            models,
+            has_origin: true,
+        };
+        let entity_skin = EntitySkin(skin);
+        if let Some(entity) = existing {
+            let unchanged = self.world.get::<Placement>(entity) == Some(&placement)
+                && self.world.get::<EntityAssets>(entity) == Some(&assets)
+                && self.world.get::<EntitySkin>(entity) == Some(&entity_skin)
+                && self
+                    .world
+                    .get::<EntityVisible>(entity)
+                    .is_some_and(|visible| visible.0);
+            if unchanged {
+                return;
             }
-            None => {
-                self.world.spawn(bundle);
+            self.world.entity_mut(entity).insert((
+                placement,
+                assets,
+                EntityVisible(true),
+                entity_skin,
+            ));
+            if !self
+                .world
+                .entity(entity)
+                .contains::<super::super::replication::NetEntity>()
+            {
+                self.world.entity_mut(entity).insert((
+                    super::super::replication::NetEntity {
+                        key: super::super::replication::NetKey::DynamicModel(id),
+                        scope: super::super::replication::NetScope::Global,
+                    },
+                    super::super::replication::NetDirty::default(),
+                ));
             }
+        } else {
+            self.world.spawn((
+                DynamicModelId(id),
+                placement,
+                assets,
+                EntityVisible(true),
+                entity_skin,
+                super::super::replication::NetEntity {
+                    key: super::super::replication::NetKey::DynamicModel(id),
+                    scope: super::super::replication::NetScope::Global,
+                },
+                super::super::replication::NetDirty::default(),
+            ));
         }
     }
 
+    /// Removes a caller-managed dynamic model, recording a replication tombstone.
+    pub fn clear_dynamic_model(&mut self, id: u32) {
+        let entity = self
+            .world
+            .query::<(bevy_ecs::entity::Entity, &DynamicModelId)>()
+            .iter(&self.world)
+            .find_map(|(entity, value)| (value.0 == id).then_some(entity));
+        if let Some(entity) = entity {
+            super::super::replication::record_despawn(
+                &mut self.world,
+                super::super::replication::NetKey::DynamicModel(id),
+            );
+            self.world.despawn(entity);
+        }
+    }
     /// Returns visible caller-managed dynamic models in ascending ID order.
-    ///
-    /// The bomb objective's internal dynamic model is also included when
-    /// `DynamicModelId(0)` is active and visible.
     pub fn dynamic_models(&self) -> Vec<crate::entities::DynamicModelView> {
-        let Some(mut query) =
-            self.world
-                .try_query::<(&DynamicModelId, &Placement, &EntityAssets, &EntityVisible)>()
-        else {
+        let Some(mut query) = self.world.try_query::<(
+            &DynamicModelId,
+            &Placement,
+            &EntityAssets,
+            &EntityVisible,
+            Option<&EntitySkin>,
+        )>() else {
             return Vec::new();
         };
         let mut models: Vec<_> = query
             .iter(&self.world)
-            .filter(|(_, _, _, visible)| visible.0)
+            .filter(|(_, _, _, visible, _)| visible.0)
             .map(
-                |(id, placement, assets, _)| crate::entities::DynamicModelView {
+                |(id, placement, assets, _, skin)| crate::entities::DynamicModelView {
                     id: id.0,
                     origin: placement.origin,
                     yaw_degrees: placement.angles[1],
                     models: assets.models.clone(),
+                    skin: skin.and_then(|skin| skin.0.clone()),
                 },
             )
             .collect();

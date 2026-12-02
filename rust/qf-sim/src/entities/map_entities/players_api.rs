@@ -7,9 +7,11 @@ use crate::combat::{
     Inventory, PlayerInput, Projectile, WeaponEvent, player::Player as PlayerView,
 };
 use crate::entities::components::{
-    Alive, Damageable, Health, Hitbox, Level, Player as TickPlayer, PlayerPresence, Slot,
+    Alive, Damageable, Health, Hitbox, Level, Player as TickPlayer, PlayerPresence,
 };
-use crate::entities::{BrushModels, PlayerTouch, logic, movers, players, schedule, weapons};
+use crate::entities::{
+    BrushModels, MoverWorld, PlayerTouch, logic, movers, players, schedule, weapons,
+};
 use crate::movement::player::StepError;
 use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent, TouchContext};
 use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
@@ -59,11 +61,25 @@ impl MapEntities {
 
     /// Queues the weapon buttons the player of `slot` applies on the next tick. The
     /// attack button is level-triggered; select and cycle are consumed once.
+    #[allow(clippy::collapsible_if)]
     pub fn push_weapon_input(&mut self, slot: u8, input: PlayerInput) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
+            let released = !input.fire
+                || input
+                    .select
+                    .is_some_and(|weapon| weapon != crate::combat::WeaponId::Lasergun)
+                || input.cycle != 0;
             self.world
                 .entity_mut(entity)
                 .insert(weapons::WeaponCmd(input));
+            if released {
+                if let Some(mut laser) = self
+                    .world
+                    .get_mut::<super::super::replication::FiringLaser>(entity)
+                {
+                    laser.0 = false;
+                }
+            }
         }
     }
 
@@ -94,8 +110,20 @@ impl MapEntities {
     }
 
     /// Dead players neither fire nor can be hit.
+    #[allow(clippy::collapsible_if)]
     pub fn set_alive(&mut self, slot: u8, alive: bool) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
+            if self.world.get::<Alive>(entity).is_some_and(|value| value.0) == alive {
+                if !alive {
+                    if let Some(mut laser) = self
+                        .world
+                        .get_mut::<super::super::replication::FiringLaser>(entity)
+                    {
+                        laser.0 = false;
+                    }
+                }
+                return;
+            }
             let noclip = self
                 .world
                 .get::<players::Noclip>(entity)
@@ -107,12 +135,34 @@ impl MapEntities {
             self.world
                 .entity_mut(entity)
                 .insert((Alive(alive), Damageable(alive && !noclip && !spectator)));
+            if !alive {
+                if let Some(mut laser) = self
+                    .world
+                    .get_mut::<super::super::replication::FiringLaser>(entity)
+                {
+                    laser.0 = false;
+                }
+            }
         }
     }
-
     /// Switches the player of `slot` between `pmove` walking and collision-free flight.
     pub fn set_noclip(&mut self, slot: u8, noclip: bool) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
+            if self
+                .world
+                .get::<players::Noclip>(entity)
+                .is_some_and(|value| value.0)
+                == noclip
+            {
+                if noclip
+                    && let Some(mut laser) = self
+                        .world
+                        .get_mut::<super::super::replication::FiringLaser>(entity)
+                {
+                    laser.0 = false;
+                }
+                return;
+            }
             let alive = self.world.get::<Alive>(entity).is_some_and(|value| value.0);
             let spectator = self
                 .world
@@ -123,9 +173,15 @@ impl MapEntities {
                 Damageable(alive && !noclip && !spectator),
             ));
             players::refresh_noclip_players(&mut self.world);
+            if noclip
+                && let Some(mut laser) = self
+                    .world
+                    .get_mut::<super::super::replication::FiringLaser>(entity)
+            {
+                laser.0 = false;
+            }
         }
     }
-
     /// Replaces the authoritative player pose and view angles for `slot`.
     ///
     /// Origin and velocity are written only for alive players. View angles are
@@ -139,6 +195,7 @@ impl MapEntities {
         yaw: f32,
         pitch: f32,
     ) {
+        self.bump_player_teleport_seq(slot);
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
             let alive = self.world.get::<Alive>(entity).is_some_and(|alive| alive.0);
             if let Some(mut walker) = self.world.get_mut::<players::Walker>(entity) {
@@ -224,6 +281,7 @@ impl MapEntities {
         time_ms: i64,
     ) -> Result<(), StepError> {
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<TickPlayer>().0 = None;
         self.world.resource_mut::<players::Fault>().0 = None;
         {
@@ -231,6 +289,8 @@ impl MapEntities {
             run.players = true;
             run.thinks = true;
             run.movers = true;
+            run.timers = true;
+            run.replication = true;
         }
         schedule::run(&mut self.world, Some(models), Some(collision));
         match self.world.resource_mut::<players::Fault>().0.take() {
@@ -258,7 +318,17 @@ impl MapEntities {
     /// when it leaves the player alive or does no damage, and `None` when the
     /// slot is absent.
     pub fn apply_player_damage(&mut self, slot: usize, amount: f32) -> Option<bool> {
-        players::with_player_mut(&mut self.world, slot, |player| player.take_damage(amount))
+        let result =
+            players::with_player_mut(&mut self.world, slot, |player| player.take_damage(amount));
+        if result == Some(true)
+            && let Some(entity) = players::roster_entity(&self.world, slot)
+            && let Some(mut laser) = self
+                .world
+                .get_mut::<super::super::replication::FiringLaser>(entity)
+        {
+            laser.0 = false;
+        }
+        result
     }
 
     /// Applies caller-provided damage to a shootable mover with a `health` key.
@@ -297,6 +367,7 @@ impl MapEntities {
         predicted: &mut Vec<PredictedEvent>,
     ) {
         self.world.resource_mut::<Level>().set_time(time_ms);
+        super::super::replication::latch_epoch(&mut self.world);
         self.world.resource_mut::<TickPlayer>().0 = Some(PlayerPresence {
             state: *state,
             context: *context,
@@ -305,6 +376,7 @@ impl MapEntities {
         self.world.resource_mut::<schedule::TouchFrame>().swept =
             logic::swept_bounds(state, context.previous_origin);
         self.world.resource_mut::<schedule::Run>().touch = true;
+        self.world.resource_mut::<schedule::Run>().replication = true;
         schedule::run(&mut self.world, Some(models), None);
         if let Some(player) = schedule::take_player(&mut self.world) {
             *state = player.state;
@@ -320,55 +392,51 @@ impl MapEntities {
         players::init_resources(&mut self.world);
     }
 
-    /// Returns alive players on `team` whose origins are within a bomb-centered
-    /// radius and have line of sight through static and mover geometry.
-    ///
-    /// Team values use [`crate::combat::player::Team::index`] ordering: 0 for
-    /// Alpha, 1 for Beta and 2 for Spectator. A line trace at the returned
-    /// radius must not be blocked by solid collision.
-    pub fn players_near_bomb(
+    /// Returns living, non-noclip players in range with unobstructed solid line of sight.
+    pub fn players_in_los_radius(
         &self,
         collision: &dyn PmoveWorld,
         models: &dyn BrushModels,
-        team: i64,
+        origin: Vec3,
         radius: f32,
+        team: Option<crate::combat::player::Team>,
     ) -> Vec<u8> {
-        let Some(bomb) = self.bomb_objective() else {
+        if !radius.is_finite() || radius < 0.0 {
             return Vec::new();
-        };
-        let Some(slots) = self.world.get_resource::<players::SlotIndex>() else {
-            return Vec::new();
-        };
-        let poses = &self.world.resource::<movers::MoverPoseCache>().poses;
-        let world = movers::MoverWorld::new(collision, models, poses);
-        let center = bomb.origin + Vec3::new(0.0, 0.0, 8.0);
-        slots
-            .0
-            .iter()
-            .copied()
+        }
+        let spatial = MoverWorld::new(
+            collision,
+            models,
+            &self.world.resource::<movers::MoverPoseCache>().poses,
+        );
+        players::slot_order(&self.world)
+            .into_iter()
             .enumerate()
             .filter_map(|(slot, entity)| {
                 let entity = entity?;
-                if !self
-                    .world
-                    .get::<Slot>(entity)
-                    .is_some_and(|indexed| usize::from(indexed.0) == slot)
-                    || !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
-                    || !self
+                if !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
+                    || self
                         .world
-                        .get::<players::TeamC>(entity)
-                        .is_some_and(|player_team| player_team.0.index() as i64 == team)
+                        .get::<players::Noclip>(entity)
+                        .is_some_and(|noclip| noclip.0)
                 {
                     return None;
                 }
-                let origin = self.world.get::<players::Walker>(entity)?.0.state.origin;
-                (center.distance(origin) <= radius
-                    && world
+                if team.is_some_and(|team| {
+                    self.world
+                        .get::<players::TeamC>(entity)
+                        .is_none_or(|value| value.0 != team)
+                }) {
+                    return None;
+                }
+                let target = self.world.get::<players::Walker>(entity)?.0.state.origin;
+                (origin.distance(target) <= radius
+                    && spatial
                         .trace(
-                            center,
-                            Vec3::ZERO,
-                            Vec3::ZERO,
                             origin,
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            target,
                             crate::movement::pmove::CONTENTS_SOLID,
                         )
                         .fraction
@@ -378,6 +446,32 @@ impl MapEntities {
             .collect()
     }
 
+    /// Temporary bomb compatibility wrapper over the generic spatial LOS query.
+    #[doc(hidden)]
+    pub fn players_near_bomb(
+        &self,
+        collision: &dyn PmoveWorld,
+        models: &dyn BrushModels,
+        team: i64,
+        radius: f32,
+    ) -> Vec<u8> {
+        let Some(bomb) = self.bomb_objective.as_ref() else {
+            return Vec::new();
+        };
+        let team = match team {
+            0 => Some(crate::combat::player::Team::Alpha),
+            1 => Some(crate::combat::player::Team::Beta),
+            2 => Some(crate::combat::player::Team::Spectator),
+            _ => return Vec::new(),
+        };
+        self.players_in_los_radius(
+            collision,
+            models,
+            bomb.origin + Vec3::new(0.0, 0.0, 8.0),
+            radius,
+            team,
+        )
+    }
     /// Counts registered roster slots; sparse gaps are not counted.
     pub fn player_count(&self) -> usize {
         players::player_count(&self.world)
@@ -416,7 +510,41 @@ impl MapEntities {
         slot: usize,
         f: impl FnOnce(&mut PlayerView) -> R,
     ) -> Option<R> {
-        players::with_player_mut(&mut self.world, slot, f)
+        let entity = players::roster_entity(&self.world, slot);
+        let result = players::with_player_mut(&mut self.world, slot, f);
+        if let Some(entity) = entity {
+            let alive = self.world.get::<Alive>(entity).is_some_and(|value| value.0);
+            let noclip = self
+                .world
+                .get::<players::Noclip>(entity)
+                .is_some_and(|value| value.0);
+            let laser = crate::combat::WeaponId::Lasergun;
+            let eligible = self
+                .world
+                .get::<weapons::WeaponCmd>(entity)
+                .is_some_and(|command| command.0.fire)
+                && self
+                    .world
+                    .get::<Inventory>(entity)
+                    .is_some_and(|inventory| {
+                        inventory.selected() == Some(laser)
+                            && inventory.pending().is_none()
+                            && matches!(
+                                inventory.state(),
+                                crate::combat::inventory::WeaponState::Ready
+                                    | crate::combat::inventory::WeaponState::Firing
+                            )
+                            && inventory.has_ammo(laser)
+                    });
+            if (!alive || noclip || !eligible)
+                && let Some(mut firing_laser) = self
+                    .world
+                    .get_mut::<super::super::replication::FiringLaser>(entity)
+            {
+                firing_laser.0 = false;
+            }
+        }
+        result
     }
 
     /// Reports whether movement input is locked by the gametype.
@@ -434,23 +562,25 @@ impl MapEntities {
         if !self.world.contains_resource::<players::MovementLock>() {
             self.init_roster();
         }
-        self.world.resource_mut::<players::MovementLock>().0 = locked;
+        players::set_movement_lock(&mut self.world, locked);
     }
-
     /// Publishes a complete set of free-form HUD values for `slot`.
     ///
     /// Values replace the slot's previous map; gametype code owns the key names.
+    #[doc(hidden)]
     pub fn publish_hud(&mut self, slot: usize, values: BTreeMap<String, Value>) {
-        players::publish_hud(&mut self.world, slot, values);
+        self.hud_state.insert(slot, values);
     }
 
     /// Removes HUD values for every player slot.
+    #[doc(hidden)]
     pub fn clear_hud(&mut self) {
-        players::clear_hud(&mut self.world);
+        self.hud_state.clear();
     }
 
     /// Returns the HUD value map for `slot`, or `None` if it has no published values.
+    #[doc(hidden)]
     pub fn hud(&self, slot: usize) -> Option<&BTreeMap<String, Value>> {
-        players::hud(&self.world, slot)
+        self.hud_state.get(&slot)
     }
 }

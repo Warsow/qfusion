@@ -298,9 +298,16 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
     let Some(mut player) = world.resource::<Player>().0 else {
         return;
     };
+    let player_slot = player.slot;
     let velocity = teleport_player(&mut player.state, &player.context, &destination);
     let bounds = absolute_box(&player.state);
     world.resource_mut::<Player>().0 = Some(player);
+    if let Some(slot) = player_slot
+        && let Some(entity) = super::players::entity_of(world, slot)
+        && let Some(mut seq) = world.get_mut::<super::replication::TeleportSeq>(entity)
+    {
+        seq.0 = seq.0.wrapping_add(1);
+    }
     emit(
         world,
         TriggerEvent::Teleport {
@@ -311,7 +318,6 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
     );
     kill_box(world, lump, bounds.mins, bounds.maxs, false);
 }
-
 /// `G_TeleportPlayer` for the movement state; returns the new velocity.
 fn teleport_player(
     state: &mut PmoveState,
@@ -496,7 +502,6 @@ fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
             if !trigger_wait(world, entity, time_ms) {
                 return;
             }
-            // Spectators do not use jump pads (the wait is still consumed).
             if player.state.pm_type == PmType::Normal {
                 player.state.velocity = velocity;
                 player.state.flags &= !(PMF_WALLJUMPCOUNT | PMF_ON_GROUND);

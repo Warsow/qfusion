@@ -535,6 +535,7 @@ pub(in crate::entities) fn touched_by_player(world: &mut World, lump: usize, tim
         .is_some_and(|mover| mover.touchable)
     {
         world.resource_mut::<Level>().set_time(time_ms);
+        super::super::replication::latch_epoch(world);
         button_fire(world, lump);
         refresh_mover_poses(world);
     }
@@ -570,6 +571,7 @@ pub(in crate::entities) fn shoot(
     let is_explosive = m.kind == MoverKind::Explosive;
     m.health = m.max_health;
     world.resource_mut::<Level>().set_time(time_ms);
+    super::super::replication::latch_epoch(world);
     if is_explosive {
         explode_mover(world, lump);
     } else {
@@ -590,6 +592,7 @@ pub(in crate::entities) fn step(
     players: &mut [Option<PushedPlayer<'_>>],
 ) {
     world.resource_mut::<Level>().set_time(time_ms);
+    super::super::replication::latch_epoch(world);
     let mut ctx = Ctx {
         models,
         world: static_world,

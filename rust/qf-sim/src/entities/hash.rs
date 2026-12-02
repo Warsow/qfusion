@@ -1,13 +1,11 @@
 //! Canonical, allocation-free binary state hash of the entity world.
 
 use bevy_ecs::prelude::*;
-use qf_math::{Bounds, Vec3};
+use qf_math::Vec3;
 
 use super::components::*;
 use super::movers::MoverIndex;
-use super::objectives::{
-    BombObjective, BombSiteComp, DueTimers, ScheduledTimerComp, SiteIndex, TimerId, TimerIds,
-};
+use super::timers::{DueTimers, ScheduledTimerComp, TimerClock, TimerId, TimerSequence};
 
 #[path = "hash_types.rs"]
 mod hash_types;
@@ -73,6 +71,8 @@ impl Fnv {
         self.u32(if value == 0.0 { 0 } else { value.to_bits() });
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
     pub(in crate::entities) fn f64_bits(&mut self, value: f64) {
         self.u64(if value == 0.0 { 0 } else { value.to_bits() });
     }
@@ -95,11 +95,6 @@ impl Fnv {
 
     pub(in crate::entities) fn angles(&mut self, value: Vec3) {
         self.vec3(value);
-    }
-
-    pub(in crate::entities) fn bounds(&mut self, value: Bounds) {
-        self.vec3(value.mins);
-        self.vec3(value.maxs);
     }
 
     pub(in crate::entities) fn opt<T: ?Sized>(
@@ -147,7 +142,6 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash.u64(level.tick);
     hash.f32_bits(level.gravity);
     hash.u64(world.resource::<SimRng>().seed);
-    hash.u64(world.resource::<ScriptRng>().rng.state());
 
     let mover_lumps = world
         .get_resource::<MoverIndex>()
@@ -233,6 +227,32 @@ pub(super) fn state_hash(world: &World) -> u64 {
             hash.component(world, entity, hash_types::inventory);
             hash.component(world, entity, hash_types::weapon_cmd);
             hash.component(world, entity, |hash, value: &Alive| hash.bool(value.0));
+            hash.component(
+                world,
+                entity,
+                |hash, value: &super::replication::TeleportSeq| hash.u8(value.0),
+            );
+            hash.component(
+                world,
+                entity,
+                |hash, value: &super::replication::FiringLaser| hash.bool(value.0),
+            );
+            hash.component(
+                world,
+                entity,
+                |hash, value: &super::replication::LastFiredWeapon| {
+                    hash.opt(value.0.as_ref(), |hash, weapon| {
+                        hash.u64(weapon.index() as u64)
+                    });
+                },
+            );
+            hash.component(
+                world,
+                entity,
+                |hash, value: &super::players::UnlockedStats| {
+                    hash.opt(value.0.as_ref(), hash_types::pmove_stats);
+                },
+            );
         }
     } else {
         hash.u64(0);
@@ -247,24 +267,33 @@ pub(super) fn state_hash(world: &World) -> u64 {
         world.get_resource::<super::weapons::PendingShots>(),
         |hash, value| hash.slice(&value.0, hash_types::projectile),
     );
-    hash.opt(world.get_resource::<BombObjective>(), |hash, value| {
-        hash.opt(value.0.as_ref(), hash_types::bomb_state)
-    });
-    hash_bomb_sites(world, &mut hash);
-    hash.opt(world.get_resource::<TimerIds>(), |hash, value| {
-        hash.u32(value.0)
+    hash.opt(world.get_resource::<TimerSequence>(), |hash, value| {
+        hash.u64(value.0)
     });
     hash_timers(world, &mut hash);
     hash.opt(world.get_resource::<DueTimers>(), |hash, value| {
-        hash.slice(&value.0, hash_types::scheduled_timer)
+        hash.u64(value.0.len() as u64);
+        for timer in &value.0 {
+            hash.u32(timer.id.0);
+            hash.str(&timer.tag);
+            hash.i64(timer.payload);
+            hash.i64(timer.due_ms);
+        }
+    });
+    hash.opt(world.get_resource::<TimerClock>(), |hash, value| {
+        hash.opt(value.0.as_ref(), Fnv::i64_ref);
     });
     hash.0
 }
 
 fn hash_dynamic_models(world: &World, hash: &mut Fnv) {
-    let Some(mut query) =
-        world.try_query::<(&DynamicModelId, &Placement, &EntityAssets, &EntityVisible)>()
-    else {
+    let Some(mut query) = world.try_query::<(
+        &DynamicModelId,
+        &Placement,
+        &EntityAssets,
+        &EntityVisible,
+        Option<&EntitySkin>,
+    )>() else {
         hash.u64(0);
         return;
     };
@@ -273,15 +302,16 @@ fn hash_dynamic_models(world: &World, hash: &mut Fnv) {
     let mut previous = None;
     while let Some(id) = query
         .iter(world)
-        .filter_map(|(id, _, _, _)| (previous.is_none_or(|old| id.0 > old)).then_some(id.0))
+        .filter_map(|(id, _, _, _, _)| (previous.is_none_or(|old| id.0 > old)).then_some(id.0))
         .min()
     {
-        for (current, placement, assets, visible) in query.iter(world) {
+        for (current, placement, assets, visible, skin) in query.iter(world) {
             if current.0 == id {
                 hash.u32(id);
                 hash_types::placement(hash, placement);
                 hash_types::assets(hash, assets);
                 hash.bool(visible.0);
+                hash.opt(skin.and_then(|skin| skin.0.as_deref()), Fnv::str);
                 break;
             }
         }
@@ -311,52 +341,23 @@ fn hash_shots(world: &World, hash: &mut Fnv) {
     }
 }
 
-fn hash_bomb_sites(world: &World, hash: &mut Fnv) {
-    let Some(mut query) = world.try_query::<(&SiteIndex, &BombSiteComp)>() else {
-        hash.u64(0);
-        return;
-    };
-    hash.u64(query.iter(world).count() as u64);
-    let mut previous = None;
-    while let Some(id) = query
-        .iter(world)
-        .filter_map(|(index, _)| (previous.is_none_or(|old| index.0 > old)).then_some(index.0))
-        .min()
-    {
-        for (index, site) in query.iter(world) {
-            if index.0 == id {
-                hash.u8(id);
-                hash_types::bomb_site(hash, &site.0);
-                break;
-            }
-        }
-        previous = Some(id);
-    }
-}
-
 fn hash_timers(world: &World, hash: &mut Fnv) {
     let Some(mut query) = world.try_query::<(&TimerId, &ScheduledTimerComp)>() else {
         hash.u64(0);
         return;
     };
-    hash.u64(query.iter(world).count() as u64);
-    let mut previous = None;
-    while let Some(id) = query
-        .iter(world)
-        .filter_map(|(index, _)| (previous.is_none_or(|old| index.0 > old)).then_some(index.0))
-        .min()
-    {
-        for (index, timer) in query.iter(world) {
-            if index.0 == id {
-                hash.u32(id);
-                hash_types::scheduled_timer(hash, &timer.0);
-                break;
-            }
-        }
-        previous = Some(id);
+    let mut timers: Vec<_> = query.iter(world).collect();
+    timers.sort_unstable_by_key(|(id, _)| id.0);
+    hash.u64(timers.len() as u64);
+    for (id, timer) in timers {
+        hash.u32(id.0);
+        hash.i64(timer.spec.delay_ms);
+        hash.opt(timer.spec.repeat_ms.as_ref(), Fnv::i64_ref);
+        hash.str(&timer.spec.tag);
+        hash.i64(timer.spec.payload);
+        hash.i64(timer.due_ms);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::Fnv;

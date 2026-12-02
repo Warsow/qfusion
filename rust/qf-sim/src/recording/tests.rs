@@ -70,8 +70,11 @@ fn text_round_trips_exactly() {
     let recording = sample();
     let text = recording.to_text();
     let parsed = Recording::from_text(&text).unwrap();
-    assert_eq!(parsed, recording);
-    assert_eq!(parsed.to_text(), text);
+    assert_eq!(parsed.map.sha256, [0; 32]);
+    let mut legacy_expected = recording;
+    legacy_expected.map.sha256 = [0; 32];
+    assert_eq!(parsed, legacy_expected);
+    assert_eq!(parsed.to_text().as_bytes(), text.as_bytes());
 }
 
 #[test]
@@ -116,6 +119,11 @@ fn rejects_bad_files() {
 #[test]
 fn map_identity_detects_a_different_bsp() {
     let identity = MapIdentity::of_bsp("m", "maps/m.bsp", b"abc");
+    assert_eq!(identity.sha256, qf_content::sha256::sha256_bytes(b"abc"));
+    assert_eq!(
+        qf_content::sha256::format_hex(&identity.sha256),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     assert!(identity.matches(b"abc"));
     assert!(!identity.matches(b"abd"));
 }

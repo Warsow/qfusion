@@ -1,14 +1,7 @@
-//! The fixed-tick schedule of the entity world.
+//! Fixed-tick schedule for the mode-blind entity world.
 //!
-//! One [`Schedule`] with chained sets `Touch -> Movers -> Finish`, run by the
-//! [`MapEntities`](super::MapEntities) entry points on a single thread. Which sets do
-//! work in a given run is selected by [`Run`], so callers that still drive the player
-//! movement themselves (it runs between the thinks and the touches) keep their order
-//! until movement becomes a system of this schedule.
-//!
-//! Systems are exclusive (`&mut World`). Caller-owned data that cannot live in the
-//! world (brush models, static collision) is lent through [`Borrowed`].
-
+//! Full ticks run `Movement -> Weapons -> Touch -> Movers -> Timers -> Replication -> Finish`.
+//! Caller-owned collision and brush-model data is lent through [`Borrowed`].
 use std::ptr::NonNull;
 
 use bevy_ecs::prelude::*;
@@ -30,7 +23,8 @@ enum Phase {
     Weapons,
     Touch,
     Movers,
-    Objectives,
+    Timers,
+    Replication,
     Finish,
 }
 
@@ -41,6 +35,8 @@ pub(super) struct Run {
     pub thinks: bool,
     pub touch: bool,
     pub movers: bool,
+    pub timers: bool,
+    pub replication: bool,
 }
 
 /// Inputs and outputs of the touch pass.
@@ -133,6 +129,7 @@ pub(super) fn run(
 
 pub(super) fn install(world: &mut World) {
     world.init_resource::<Run>();
+    world.init_resource::<super::replication::PublishedReplication>();
     world.init_resource::<TouchFrame>();
     world.init_resource::<MoverFrame>();
     world.init_resource::<Borrowed>();
@@ -140,8 +137,6 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<players::SlotIndex>();
     world.init_resource::<players::HasNoclipPlayers>();
     world.init_resource::<pickups::HasActivePickups>();
-    world.init_resource::<super::objectives::ActiveTimerCount>();
-    world.insert_resource(players::MovementLock(true));
     super::logic::install(world);
     super::weapons::install(world);
 
@@ -153,7 +148,8 @@ pub(super) fn install(world: &mut World) {
             Phase::Weapons,
             Phase::Touch,
             Phase::Movers,
-            Phase::Objectives,
+            Phase::Timers,
+            Phase::Replication,
             Phase::Finish,
         )
             .chain(),
@@ -192,9 +188,6 @@ pub(super) fn install(world: &mut World) {
                 |run: Res<Run>, active: Res<pickups::HasActivePickups>| run.players && active.0,
             ),
             touch_pass.run_if(|run: Res<Run>| run.touch),
-            (super::objectives::step_scheduled_timers, ApplyDeferred)
-                .chain()
-                .run_if(|timers: Res<super::objectives::ActiveTimerCount>| timers.0 > 0),
         )
             .chain()
             .in_set(Phase::Touch),
@@ -204,11 +197,20 @@ pub(super) fn install(world: &mut World) {
         )
             .chain()
             .in_set(Phase::Movers),
-        (super::objectives::sync_bomb_world_model, ApplyDeferred)
+        super::timers::run_timers
+            .run_if(|run: Res<Run>| run.timers)
+            .in_set(Phase::Timers),
+        (
+            ApplyDeferred,
+            (
+                super::replication::stamp_projections,
+                super::replication::commit_published_replication,
+            )
+                .chain()
+                .run_if(|run: Res<Run>| run.replication),
+        )
             .chain()
-            .run_if(|run: Res<Run>| run.players || run.thinks || run.movers)
-            .run_if(|bomb: Res<super::objectives::BombObjective>| bomb.is_changed())
-            .in_set(Phase::Objectives),
+            .in_set(Phase::Replication),
         finish.in_set(Phase::Finish),
     ));
     world.add_schedule(schedule);

@@ -1043,3 +1043,46 @@ fn event_stream_is_deterministic() {
     assert!(!first.is_empty());
     assert_eq!(first, run());
 }
+
+#[test]
+fn generic_spawn_filter_handles_worldspawn_mode_lists_and_pickup_switch() {
+    let entities = [
+        ent(&[("classname", "worldspawn"), ("notteam", "1")]),
+        ent(&[("classname", "target_relay"), ("notteam", "1")]),
+        ent(&[("classname", "target_relay"), ("notfree", "1")]),
+        ent(&[("classname", "target_relay"), ("gametype", "BOMb, ctf")]),
+        ent(&[("classname", "target_relay"), ("not_gametype", "bomb")]),
+        ent(&[("classname", "item_health_small"), ("origin", "0 0 0")]),
+    ];
+    let boxes = room();
+    let mut filter = MapSpawnFilter::new("bOmB", true, false);
+    filter.max_players_in_team = 5;
+    let map = MapEntities::spawn_with_filter(&entities, &boxes, &filter);
+    assert!(map.triggers_of("worldspawn").contains(&0));
+    assert_eq!(map.triggers_of("target_relay"), vec![2, 3]);
+    assert_eq!(map.entity_visibility(), vec![(5, false)]);
+    assert_eq!(
+        map.collect_replication_baseline().lump_visibility,
+        vec![(5, false)]
+    );
+}
+
+#[test]
+fn legacy_bomb_hud_and_script_scratch_never_enter_ecs_hash() {
+    let mut map = MapEntities::spawn(&[], &room());
+    let initial = map.state_hash();
+    map.set_bomb_objective(BombObjectiveState::default());
+    map.add_bomb_site(BombSiteSpec {
+        letter: "A".into(),
+        indicator: Vec3::ZERO,
+        triggers: Vec::new(),
+        explosions: Vec::new(),
+    });
+    map.publish_hud(
+        0,
+        std::collections::BTreeMap::from([("round".into(), crate::value::Value::Int(1))]),
+    );
+    map.script_rng_below(7);
+    assert_eq!(map.state_hash(), initial);
+    assert!(map.dynamic_models().is_empty());
+}
