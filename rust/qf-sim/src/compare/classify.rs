@@ -8,16 +8,34 @@ use super::{POINT_CONTENTS_MASK, TickDiff, Tolerances, TraceCall, max_abs_diff};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cause {
     /// Both sides asked the same collision question and got different answers.
-    Collision { call: usize, detail: String },
+    Collision {
+        /// Zero-based index of the mismatching collision query in this tick.
+        call: usize,
+        /// Human-readable description of the differing collision answer or fields.
+        detail: String,
+    },
     /// The collision queries differ, so the movement code took a different path.
-    ControlFlow { call: usize, detail: String },
+    ControlFlow {
+        /// Zero-based index of the first differing or extra collision query.
+        call: usize,
+        /// Human-readable description of the query or control-flow difference.
+        detail: String,
+    },
     /// Every collision query matched yet the state differs: arithmetic or bookkeeping.
-    Integration { detail: String },
+    Integration {
+        /// Human-readable summary of the remaining tick-state divergence.
+        detail: String,
+    },
     /// No trace data available to decide.
     Unknown,
 }
 
 impl Cause {
+    /// Returns a stable, lowercase category name for reports and machine-readable output.
+    ///
+    /// The names are `collision`, `integration (control flow)`, `integration`,
+    /// and `unknown`. They describe the strongest evidence found, not a guarantee
+    /// that another implementation is at fault.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Collision { .. } => "collision",
@@ -56,6 +74,19 @@ fn near(a: Vec3, b: Vec3, tol: f32) -> bool {
 }
 
 /// Compares the collision calls of the divergence tick on both sides, in order.
+///
+/// Box traces are compared as queries and then as answers. A trace or point-query
+/// position that differs more than `tol.position` is interpreted as control-flow
+/// divergence. Point contents are compared only after the movement-relevant
+/// point-query `POINT_CONTENTS_MASK` bits are selected. Box fractions are checked against
+/// a distance-scaled tolerance, endpoints against `tol.position`, and plane normals
+/// against `tol.normal`; solid/contents metadata remains exact as appropriate.
+///
+/// The function is intended for parity diagnosis, not as a proof of engine
+/// correctness. It performs deterministic ordered analysis and has no I/O or
+/// nondeterministic fallback. If both logs have calls but are query-compatible,
+/// it falls back to integration; if logs contain no calls, it returns
+/// [`Cause::Unknown`].
 pub fn classify(
     rust: &[TraceCall],
     legacy: &[TraceCall],

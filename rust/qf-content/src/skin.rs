@@ -1,4 +1,19 @@
 //! Bounded parser for legacy Warsow `.skin` mesh/material mappings.
+//!
+//! A skin file contains comma-separated `mesh, material` entries. Blank lines
+//! and `//`-prefixed comment lines are ignored. Mesh and material names are
+//! normalized to forward slashes and mesh lookup is ASCII-case-insensitive.
+//! Leading `/` characters are removed from material values.
+//!
+//! # Example
+//! ```rust
+//! use qf_content::skin::parse;
+//! let skin = parse(b"head, models/players/viciious/head.tga\n").unwrap();
+//! assert_eq!(
+//!     skin.material("HEAD"),
+//!     Some("models/players/viciious/head.tga")
+//! );
+//! ```
 
 use std::collections::HashMap;
 use std::fmt;
@@ -6,11 +21,18 @@ use std::fmt;
 const MAX_SKIN_BYTES: usize = 1024 * 1024;
 const MAX_SKIN_ENTRIES: usize = 4096;
 
+/// Validation error returned while parsing a legacy skin map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkinError {
+    /// The complete input exceeds 1 MiB.
     TooLarge,
+    /// The input is not valid UTF-8.
     InvalidUtf8,
+    /// A non-comment entry is missing one field, has extra fields, or contains
+    /// empty mesh/material text. The payload is the 1-based source line.
     MalformedEntry(usize),
+    /// Two entries normalize to the same mesh name. The payload preserves the
+    /// duplicate mesh text as encountered.
     DuplicateMesh(String),
 }
 
@@ -27,17 +49,33 @@ impl fmt::Display for SkinError {
 
 impl std::error::Error for SkinError {}
 
+/// Immutable parsed mapping from normalized mesh names to material paths.
+///
+/// The parser stores entries in a `HashMap`; iteration order is not stable,
+/// but mesh lookup is normalized and duplicate normalized meshes are rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkinMap {
     entries: HashMap<String, String>,
 }
 
 impl SkinMap {
+    /// Returns the material path associated with a mesh name.
+    ///
+    /// The lookup name is trimmed, backslashes are replaced with `/`, and
+    /// ASCII case is ignored. The parsed material value has already had leading
+    /// `/` characters removed and backslashes normalized.
+    ///
+    /// Returns `None` if no matching entry exists.
     pub fn material(&self, mesh: &str) -> Option<&str> {
         let mesh = mesh.trim().replace('\\', "/").to_ascii_lowercase();
         self.entries.get(&mesh).map(String::as_str)
     }
 
+    /// Iterates over normalized mesh and material-name pairs.
+    ///
+    /// The returned iterator is backed by the parsed `HashMap`, so its iteration
+    /// order is unspecified. The yielded names are the normalized storage keys
+    /// and values.
     pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries
             .iter()
@@ -45,6 +83,19 @@ impl SkinMap {
     }
 }
 
+/// Parses a bounded legacy `.skin` file into a mesh-to-material map.
+///
+/// Inputs larger than 1 MiB and more than 4096 accepted entries are rejected.
+/// Lines are UTF-8 text; exactly two comma-separated fields are required for
+/// each non-empty, non-`//` line. Mesh names and material paths normalize
+/// backslashes to `/` and mesh names use ASCII-lowercase keys. Duplicate
+/// normalized mesh names and malformed entries return [`SkinError`].
+///
+/// # Errors
+/// - [`SkinError::TooLarge`] for input over 1 MiB.
+/// - [`SkinError::InvalidUtf8`] for non-UTF-8 bytes.
+/// - [`SkinError::MalformedEntry`] for malformed or excess-entry lines.
+/// - [`SkinError::DuplicateMesh`] for duplicate normalized mesh names.
 pub fn parse(data: &[u8]) -> Result<SkinMap, SkinError> {
     if data.len() > MAX_SKIN_BYTES {
         return Err(SkinError::TooLarge);

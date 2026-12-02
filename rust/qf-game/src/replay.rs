@@ -1,15 +1,15 @@
-//! Input-log recording and replay of a [`GameHost`] match.
+//! Input-log recording and replay of a [`crate::host::GameHost`] match.
 //!
-//! A [`GameLog`] stores only what enters the game from outside: the seed, the script
+//! [`crate::replay::GameLog`] stores only what enters the game from outside: the seed, the script
 //! hash, joins, team changes, commands, damage, player motion and tick boundaries,
-//! plus a [`GameHost::state_hash`] checkpoint every N ticks. No state is stored;
-//! [`GameLog::replay`] re-runs the host and fails at the first checkpoint whose hash
-//! differs, which pins a determinism bug to a tick.
+//! plus a [`crate::host::GameHost::state_hash`] checkpoint every N ticks. No state is stored;
+//! [`crate::replay::GameLog::replay`] re-runs the host and checks reached
+//! checkpoints, reporting the first differing hash.
 //!
-//! The text format is line based and versioned (`qfusion-game-recording 1`). Floats use
-//! Rust's shortest round-trip formatting and free text is hex encoded, so parsing
-//! reproduces the exact values. This is an internal test/debug tool, not a
-//! player-facing demo format.
+//! The text format is line based and versioned (`qfusion-game-recording 1`).
+//! Floats use Rust's debug formatting, which round-trips finite values; NaN
+//! payload bits are not preserved. Command text is hex encoded. This is an
+//! internal test/debug tool, not a player-facing demo format.
 
 use std::fmt::{self, Write as _};
 
@@ -18,10 +18,20 @@ use qf_math::Vec3;
 use super::host::{GameError, GameHost, TICK_MS};
 use qf_sim::combat::player::Team;
 
+/// Text-format identifier for replay recordings.
+///
+/// The serializer writes this exact name followed by [`crate::replay::FORMAT_VERSION`] in the first
+/// line.
 pub const FORMAT_NAME: &str = "qfusion-game-recording";
+
+/// Text-format schema version emitted and accepted by this module.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// FNV-1a 64, used for the script hash.
+/// Compute the FNV-1a 64-bit hash of `bytes`.
+///
+/// This module uses the offset basis `0xcbf29ce484222325` and prime
+/// `0x00000100000001b3`, both with wrapping 64-bit arithmetic. It is used to fingerprint
+/// the supplied Rhai source before replay; it is not a cryptographic hash.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -31,59 +41,95 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 /// One external input to the game.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
+    /// Add a player to the roster for `Team`.
     Join(Team),
+    /// Call the script's optional match-start lifecycle hook.
     StartMatch,
+    /// Move an existing player to another team through the host lifecycle hook.
     ChangeTeam {
+        /// Existing player slot.
         id: usize,
+        /// Requested team index value passed to [`qf_sim::combat::player::Team::index`]-backed script logic.
         team: Team,
     },
+    /// Dispatch a player command hook.
     Command {
+        /// Existing player slot.
         id: usize,
+        /// Command name.
         name: String,
+        /// Argument text after the command name.
         args: String,
     },
+    /// Apply a damage request to a player.
     Damage {
+        /// Player receiving damage.
         victim: usize,
+        /// Player source of damage, or `None` for world damage.
         attacker: Option<usize>,
+        /// Damage amount as an `f32`, passed unchanged to the host damage dispatch.
         amount: f32,
     },
+    /// Replace a player's external motion snapshot.
     Motion {
+        /// Existing player slot.
         id: usize,
+        /// Position in simulation engine coordinates.
         origin: Vec3,
+        /// Velocity vector passed unchanged to player motion state.
         velocity: Vec3,
+        /// Yaw passed unchanged to the simulation player motion state.
         yaw: f32,
+        /// Pitch passed unchanged to the simulation player motion state.
         pitch: f32,
     },
+    /// Advance the host by exactly one [`crate::host::TICK_MS`] millisecond simulation tick.
     Tick,
 }
 
 /// A recorded match.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameLog {
+    /// Deterministic simulation seed used to construct the replay host.
     pub seed: u64,
+    /// FNV-1a 64 script-source hash checked before replay.
     pub script_hash: u64,
-    /// A checkpoint is stored after every this-many ticks.
+    /// Recorder checkpoint interval in ticks.
+    ///
+    /// [`Recorder::new`] clamps this to at least one; parsed or manually
+    /// constructed logs are not subject to that clamp.
     pub checkpoint_every: u64,
+    /// External operations in replay order.
     pub ops: Vec<Op>,
-    /// `(tick, state_hash)` in tick order.
+    /// `(tick, state_hash)` checkpoints; the recorder emits them in tick order.
     pub checkpoints: Vec<(u64, u64)>,
 }
 
+/// Failure returned while parsing or replaying a game recording.
+///
+/// Script mismatch and state divergence identify separate compatibility problems; a
+/// `Game` variant wraps an input or hook failure from the live host.
 #[derive(Debug)]
 pub enum ReplayError {
-    /// The host runs a different script than the recording.
+    /// The supplied script source hashes differently than the recording.
     ScriptMismatch {
+        /// Script hash stored in the recording.
         recorded: u64,
+        /// Hash of the script supplied to [`crate::replay::GameLog::replay`].
         actual: u64,
     },
     /// The host failed to apply an input.
     Game(GameError),
     /// The state diverged at the first differing checkpoint.
     Diverged {
+        /// First replay tick with a checkpoint mismatch.
         tick: u64,
+        /// State hash stored in the recording.
         recorded: u64,
+        /// State hash produced by the replay host.
         actual: u64,
     },
+    /// Text record could not be parsed or contained an unsupported format field.
     Parse(String),
 }
 
@@ -141,9 +187,22 @@ fn apply(host: &mut GameHost, op: &Op) -> Result<(), GameError> {
 }
 
 impl GameLog {
-    /// Re-runs the log on a freshly built `host` (same script, map and seed) and checks
-    /// every checkpoint. Script faults while replaying are errors, as they were
-    /// recorded as successful inputs.
+    /// Re-runs the log on a freshly built `host` with the same script, map and
+    /// seed. Script faults while replaying are errors, as recorded inputs were
+    /// successful.
+    ///
+    /// The supplied script source hash is checked before any operation is
+    /// applied; callers must ensure it is also the script used by `host`.
+    /// Each [`crate::replay::Op::Tick`] increments the replay tick count and
+    /// compares the host's [`crate::host::GameHost::state_hash`] with checkpoints
+    /// at that tick. Checkpoints are expected in tick order; checkpoints not
+    /// reached by the operations are not checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::replay::ReplayError::ScriptMismatch`] if `script` hashes differently,
+    /// [`crate::replay::ReplayError::Game`] if an operation faults or is rejected,
+    /// or [`crate::replay::ReplayError::Diverged`] at the first differing checkpoint.
     pub fn replay(&self, host: &mut GameHost, script: &str) -> Result<(), ReplayError> {
         let actual = fnv1a64(script.as_bytes());
         if actual != self.script_hash {
@@ -177,6 +236,27 @@ impl GameLog {
         Ok(())
     }
 
+    /// Serialize this log into the line-oriented replay text format.
+    ///
+    /// The header includes [`crate::replay::FORMAT_NAME`], [`crate::replay::FORMAT_VERSION`], [`crate::host::TICK_MS`], seed,
+    /// script hash, and checkpoint interval. Command names and arguments are hex-encoded;
+    /// empty text is represented as `-`. Floats use Rust's debug/round-trip formatting,
+    /// and checkpoints are emitted as hexadecimal state hashes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use qf_game::replay::{GameLog, Op, fnv1a64};
+    ///
+    /// let log = GameLog {
+    ///     seed: 42,
+    ///     script_hash: fnv1a64(b"fn init(g) {} fn tick(g) {}"),
+    ///     checkpoint_every: 1,
+    ///     ops: vec![Op::Tick],
+    ///     checkpoints: vec![],
+    /// };
+    /// assert_eq!(GameLog::from_text(&log.to_text()).unwrap(), log);
+    /// ```
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "{FORMAT_NAME} {FORMAT_VERSION}");
@@ -235,6 +315,12 @@ impl GameLog {
         out
     }
 
+    /// Parse a replay text record produced by [`Self::to_text`] or compatible writers.
+    ///
+    /// The parser requires the exact format header and records an
+    /// [`crate::replay::ReplayError::Parse`] for an unsupported header, a different `tick_ms`, a
+    /// malformed or unknown line, invalid team/hash/index/float values, or invalid hex
+    /// command text.
     pub fn from_text(text: &str) -> Result<Self, ReplayError> {
         let bad = |line: &str| ReplayError::Parse(format!("line `{line}`"));
         let mut lines = text.lines();
@@ -340,15 +426,20 @@ fn unhex(text: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
-/// Drives a [`GameHost`] while logging every input.
+/// Drives a [`crate::host::GameHost`] while logging every input.
 pub struct Recorder {
+    /// The live host being advanced and mutated by [`Self::input`].
     pub host: GameHost,
     log: GameLog,
     ticks: u64,
 }
 
 impl Recorder {
-    /// `script` and `seed` must be the ones `host` was built with.
+    /// Construct a recorder for a host built with `script`, `seed`, and the same map.
+    ///
+    /// `checkpoint_every` is clamped to at least one tick. Checkpoints are inserted after
+    /// the corresponding successful `Op::Tick` operations in terms of recorder tick
+    /// count.
     pub fn new(host: GameHost, script: &str, seed: u64, checkpoint_every: u64) -> Self {
         Self {
             host,
@@ -363,7 +454,11 @@ impl Recorder {
         }
     }
 
-    /// Applies `op` to the host and logs it. Inputs the host rejects are not logged.
+    /// Apply `op` to the live host and append it only after the operation succeeds.
+    ///
+    /// Successful tick operations also advance the recorder tick count and may append a
+    /// canonical state checkpoint. Failed joins, team changes, commands, damage, motion
+    /// operations, or ticks are returned as [`crate::host::GameError`] and are not appended.
     pub fn input(&mut self, op: Op) -> Result<(), GameError> {
         apply(&mut self.host, &op)?;
         if matches!(op, Op::Tick) {
@@ -378,8 +473,12 @@ impl Recorder {
         Ok(())
     }
 
-    /// The log, or `None` if the script was hot reloaded while recording: the replay
-    /// could not reproduce the run.
+    /// Finish recording and return the [`crate::replay::GameLog`].
+    ///
+    /// Returns `None` if [`crate::host::GameHost::reload_script`] swapped the AST during this
+    /// recording, because the original script hash and live script no longer describe
+    /// the same replay input and the host cannot currently prove one script for the
+    /// entire run.
     pub fn finish(self) -> Option<GameLog> {
         (self.host.reloads() == 0).then_some(self.log)
     }

@@ -82,6 +82,20 @@ pub(crate) struct PreparedDraw {
     pub(crate) mesh: MeshRef,
 }
 
+/// GPU renderer and resource cache for transient weapon effects.
+///
+/// `FxRenderer` owns the stock projectile/hit MD3 surfaces, sprite/beam shader pipelines,
+/// view and per-draw uniforms, dynamic vertex/index buffers, texture bind groups, and
+/// weapon projection rigs.  It does not own simulation/effect state; that state lives in
+/// [`crate::fx::Fx`].
+///
+/// Call [`crate::fx::FxRenderer::new`] once with the target format and registered assets.
+/// Repeated calls to [`crate::fx::FxRenderer::prepare`] replace the frame's dynamic
+/// buffers and prepared draw lists.  [`crate::fx::FxRenderer::draw`] must only be called
+/// inside a compatible active
+/// `wgpu::RenderPass` after prepare; it does not upload resources.  Dynamic vertex/index
+/// and per-draw buffers grow to the next power of two, while their old allocations are
+/// replaced when capacity is exceeded.
 pub struct FxRenderer {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) draw_bgl: wgpu::BindGroupLayout,

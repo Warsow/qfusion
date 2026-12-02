@@ -1,4 +1,27 @@
-//! 3D weapon visual state: transient beams, impact models, and billboard sprites.
+//! Render-only weapon and transient effect state.
+//!
+//! This module sits between simulation events and the GPU effect pass.
+//! [`crate::fx::Fx::update`] consumes [`qf_sim::combat::WeaponEvent`]s and projectile
+//! state, ages the effects, and builds bounded lists of beams, impact models, and
+//! billboard sprites.  [`crate::fx::FxRenderer`] later converts
+//! those lists into per-frame GPU work:
+//!
+//! * beam and projectile geometry is appended to dynamic vertex/index buffers;
+//! * stock MD3 models are reused from GPU surface buffers;
+//! * animated shader stages and per-draw uniforms are uploaded with a staging belt;
+//! * opaque and blended draws are issued in [`crate::fx::FxRenderer::draw`] after
+//!   [`crate::fx::FxRenderer::prepare`].
+//!
+//! Coordinates remain in world units.  `origin`, `from`, `to`, and eye values describe
+//! world space; view angles are degrees.  The effect state itself owns no GPU
+//! resources and may be updated independently of a device.  Before drawing, the caller
+//! must provide a prepared [`crate::fx::FxRenderer`] and an active `wgpu::RenderPass` whose color
+//! format and depth attachment match those used by the renderer.
+//!
+//! The lists are render state rather than simulation state: lifetimes, animation clocks,
+//! and light flashes are advanced only by [`crate::fx::Fx::update`].  Call it with elapsed
+//! simulation/render seconds, then call [`crate::fx::FxRenderer::prepare`] once for the current
+//! frame and [`crate::fx::FxRenderer::draw`] during that frame.
 
 pub mod assets;
 mod effects;
@@ -23,10 +46,25 @@ const TRAIL_STEP_ROCKET: f32 = 22.0;
 const TRAIL_STEP_GRENADE: f32 = 26.0;
 const GOLDEN_ANGLE: f32 = 2.399_963_1;
 
+/// Render-only transient effects consumed by [`crate::fx::FxRenderer`].
+///
+/// `Fx` is a bounded, non-GPU state object.  Beams and hits are removed after their
+/// configured lifetimes, projectiles produce trails, and a laser beam is replaced rather
+/// than duplicated for the same local player.  The public lists may be inspected or
+/// replaced by callers, but the renderer's limits and lifetime rules apply only to effects
+/// inserted through this API.
+///
+/// GPU resources are owned by [`crate::fx::FxRenderer`], not by this value.  Updating this state
+/// has no wgpu side effects.
 #[derive(Default)]
 pub struct Fx {
+    /// Active beam and tracer segments.  At most 256 entries are retained; a new entry
+    /// replaces the oldest entry once this limit is reached.
     pub beams: Vec<BeamEffect>,
+    /// Active impact/explosion MD3 effects.  At most 256 entries are retained.
     pub hits: Vec<HitEffect>,
+    /// Active billboard effects, including smoke and explosion sprites.  At most 512
+    /// entries are retained.
     pub sprites: Vec<SpriteEffect>,
     trail_heads: HashMap<u32, Vec3>,
     last_fire_directions: HashMap<usize, Vec3>,
@@ -62,13 +100,26 @@ impl Fx {
         self.beams.push(beam);
     }
 
+    /// Returns whether an active lasergun beam belongs to `player`.
+    ///
+    /// The check is based only on the beam list.  A laser beam whose `age` is already
+    /// at or beyond `life` is still present until [`crate::fx::Fx::update`] prunes it.
     pub fn has_laser_beam(&self, player: usize) -> bool {
         self.beams
             .iter()
             .any(|beam| beam.kind == BeamKind::LaserBeam && beam.player == player)
     }
 
-    /// Updates the local LG pose. `keep_alive` refreshes its lifetime only while fire is held.
+    /// Updates or starts the local lasergun pose.
+    ///
+    /// `from` and `to` are world-space segment endpoints, and `view_angles` are pitch,
+    /// yaw, and roll in degrees.  If `keep_alive` is false, an existing beam is updated
+    /// but no new beam is created.  If a held-fire beam already exists for `player`,
+    /// its identity and animation age are preserved and `keep_alive` resets `age` and
+    /// `life` to keep it visible for another 65 ms.
+    ///
+    /// Returns true when the beam remains or was created, and false when it was not
+    /// present and `keep_alive` was false.
     pub fn track_laser_beam(
         &mut self,
         player: usize,
@@ -124,8 +175,16 @@ impl Fx {
         self.sprites.push(sprite);
     }
 
-    /// Ages active effects by `dt` seconds, spawns effects for `events`, and emits trail
-    /// sprites behind flying projectiles.
+    /// Advances render state and consumes one simulation/effect update.
+    ///
+    /// `dt` is elapsed time in seconds.  Beams advance both age and animation age,
+    /// impacts advance age, and sprites advance age and origin.  [`WeaponEvent`]s
+    /// generate tracers and impact effects, while projectiles generate smoke/fire trails.
+    /// Expired entries are pruned after spawning and the dynamic-light flash clock is
+    /// advanced.
+    ///
+    /// This method does not allocate GPU resources or upload data.  The caller should
+    /// follow it with [`crate::fx::FxRenderer::prepare`] before recording effect draws.
     pub fn update(&mut self, dt: f32, events: &[WeaponEvent], projectiles: &[Projectile]) {
         self.effect_lights.advance(dt);
         for b in &mut self.beams {
@@ -157,12 +216,6 @@ impl Fx {
                     origin,
                     normal,
                     ..
-                }
-                | WeaponEvent::EnemyImpact {
-                    weapon,
-                    origin,
-                    normal,
-                    ..
                 } => self.spawn_impact(weapon, origin, normal),
                 _ => {}
             }
@@ -175,7 +228,11 @@ impl Fx {
         self.update_trails(projectiles);
     }
 
-    /// Spawns large explosion fireballs and shockwave rings (e.g. Bomb site detonations).
+    /// Spawns explosion fireballs and shockwave rings at world-space `origins`.
+    ///
+    /// Each origin also creates a short-lived dynamic light and two sprites.  The list
+    /// is bounded by the implementation's 512-sprite limit, and an existing oldest sprite
+    /// is discarded when a new effect would exceed that limit.
     pub fn add_explosions(&mut self, origins: &[Vec3]) {
         for &origin in origins {
             self.effect_lights.explosion(origin, EXPLOSION_LIGHT_RADIUS);
@@ -209,6 +266,12 @@ impl Fx {
         }
     }
 
+    /// Returns the currently active flash lights for this effect state.
+    ///
+    /// Each entry includes a world-space origin and a radius and intensity suitable for
+    /// the caller's dynamic-light packing pass.  The returned vector is a snapshot: later
+    /// calls to [`crate::fx::Fx::update`] or [`crate::fx::Fx::add_explosions`] do not modify
+    /// its allocation.
     pub fn dynamic_lights(&self) -> Vec<DynamicLight> {
         self.effect_lights.lights()
     }

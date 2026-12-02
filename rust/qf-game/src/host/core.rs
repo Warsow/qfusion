@@ -26,7 +26,6 @@ pub(super) struct Core {
     pub(super) events: Vec<GameEvent>,
     pub(super) sim_events: Vec<SimEvent>,
     pub(super) pending_damage: Vec<DamageRequest>,
-    pub(super) pending_enemy_damage: Vec<(u32, i64, f32, f32)>,
     pub(super) active_damage: Option<DamageRequest>,
     pub(super) pending_blast_damage: Vec<(usize, f32)>,
 }

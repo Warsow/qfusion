@@ -1,50 +1,86 @@
-//! Immediate-mode menu toolkit drawn on the HUD [`Canvas`].
+//! Immediate-mode menu toolkit drawn on the HUD [`qf_render::canvas::Canvas`].
 //!
 //! Pure layout, hit-testing and input handling (no window or GPU types). A menu never touches
-//! gameplay state: it returns [`UiAction`]s that the client applies at a frame boundary.
+//! gameplay state: it returns [`crate::ui::menu::UiAction`] values that the client applies at a frame boundary.
 // Screens added by later PRs build on the full toolkit surface.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::ui::menu::{Menu, MenuKey, UiAction};
+//!
+//! let mut menu = Menu::pause();
+//! menu.open();
+//! assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::ResumeGame));
+//! assert_eq!(menu.key(MenuKey::Back), Some(UiAction::ResumeGame));
+//! ```
 #![allow(dead_code)]
 
 use crate::command::{InputContext, TeamChoice};
 use crate::session::GametypeKind;
 use qf_render::canvas::{Canvas, Rect, Screen, text_size};
 
+/// Menu action alias for a queued [`crate::command::ClientCommand`].
 pub type UiAction = crate::command::ClientCommand;
 
+/// Session snapshot fields used to construct the lobby/in-game menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyMenuContext {
+    /// Active gametype used for title and available menu actions.
     pub gametype: GametypeKind,
+    /// Match state text such as warmup, countdown, playing, or postmatch.
     pub match_state: String,
+    /// Current team choice used for team menus.
     pub team_choice: TeamChoice,
+    /// Whether the local player is currently spectating.
     pub is_spectating: bool,
+    /// Whether readiness controls should be shown.
     pub can_ready: bool,
+    /// Whether the current player is ready.
     pub is_ready: bool,
+    /// Whether loadout selection is available.
     pub has_loadout: bool,
 }
 
+/// Logical menu navigation operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuKey {
+    /// Move to the previous item, wrapping at the menu boundary.
     Up,
+    /// Move to the next item, wrapping at the menu boundary.
     Down,
+    /// Activate the selected item.
     Activate,
+    /// Use the menu's configured back action.
     Back,
 }
 
+/// A visible menu row and the command it produces.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItem {
+    /// Text rendered in the menu.
     pub label: String,
+    /// Command emitted on activation.
     pub action: UiAction,
 }
 
+/// Rectangle in screen pixels used for layout and hit testing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
+    /// Left edge in screen pixels.
     pub x: f32,
+    /// Top edge in screen pixels.
     pub y: f32,
+    /// Width in screen pixels.
     pub w: f32,
+    /// Height in screen pixels.
     pub h: f32,
 }
 
 impl Bounds {
+    /// Return whether `point` is inside this rectangle.
+    ///
+    /// The right and bottom edges are exclusive: a point on `x + w` or `y + h` is outside.
     pub fn contains(&self, point: [f32; 2]) -> bool {
         point[0] >= self.x
             && point[0] < self.x + self.w
@@ -67,15 +103,21 @@ const PIXEL: f32 = 3.0;
 const PAD: f32 = 4.0;
 const MIN_CHARS: usize = 16;
 
+/// Immediate-mode menu state and renderer.
+///
+/// A menu owns only title/items/open/selection state.  It translates pointer and keyboard input
+/// to cloned [`UiAction`] commands and has no access to the simulation or window.
 pub struct Menu {
     open: bool,
     title: String,
     items: Vec<MenuItem>,
     selected: usize,
+    /// Command produced by Escape/back navigation.
     pub back_action: UiAction,
 }
 
 impl Menu {
+    /// Create a closed menu with a title, items, and resume as the default back action.
     pub fn new(title: &str, items: Vec<MenuItem>) -> Self {
         Self {
             open: false,
@@ -86,11 +128,18 @@ impl Menu {
         }
     }
 
+    /// Set the action used by [`crate::ui::menu::MenuKey::Back`] and return the modified menu.
     pub fn set_back_action(mut self, action: UiAction) -> Self {
         self.back_action = action;
         self
     }
 
+    /// Build the lobby/in-game menu for a session snapshot.
+    ///
+    /// The title is freeplay or bomb plus the recognized match phase.  Spectators receive Join
+    /// and Spectate rows; regular players receive resume/readiness/loadout/team/spectate rows
+    /// according to snapshot capabilities.  HUD settings, the legacy layout editor, and Quit
+    /// are appended.
     pub fn in_game(ctx: &LobbyMenuContext) -> Self {
         let title = match ctx.gametype {
             GametypeKind::Bomb => {
@@ -160,7 +209,9 @@ impl Menu {
         Self::new(&title, items).set_back_action(UiAction::ResumeGame)
     }
 
-    /// The in-game pause menu.
+    /// Build the generic pause menu.
+    ///
+    /// It contains Resume, HUD Settings, Legacy Layout, and Quit.
     pub fn pause() -> Self {
         Self::new(
             "MENU",
@@ -185,6 +236,11 @@ impl Menu {
         )
     }
 
+    /// Build the HUD settings menu from layout toggles and available preset names.
+    ///
+    /// Speed modes `0`, `1`, `2`, and other values display OFF, BOTTOM, CENTER, and SWAP
+    /// CLOCK respectively.  An unavailable preset name is displayed as `adem`.  Back returns
+    /// to the in-game pause menu.
     pub fn hud_settings(layout: &crate::hud::layout::HudLayout, available_huds: &[String]) -> Self {
         let speed = match layout.show_speed {
             0 => "OFF",
@@ -267,7 +323,10 @@ impl Menu {
         )
         .set_back_action(UiAction::BackToPause)
     }
-    /// Team join screen; the current choice is marked with `>`.
+    /// Build the team join screen.
+    ///
+    /// The current choice is marked with a leading `>` label.  The menu returns
+    /// [`crate::command::ClientCommand::BackToPause`] for Escape/back.
     pub fn team(current: TeamChoice) -> Self {
         let item = |label: &str, choice: TeamChoice| MenuItem {
             label: if choice == current {
@@ -293,10 +352,12 @@ impl Menu {
         .set_back_action(UiAction::BackToPause)
     }
 
+    /// Return whether menu input and drawing are currently active.
     pub fn is_open(&self) -> bool {
         self.open
     }
 
+    /// Translate open/closed state to `Menu` or `Game` input context.
     pub fn context(&self) -> InputContext {
         if self.open {
             InputContext::Menu
@@ -305,15 +366,18 @@ impl Menu {
         }
     }
 
+    /// Open the menu and reset selection to the first item.
     pub fn open(&mut self) {
         self.open = true;
         self.selected = 0;
     }
 
+    /// Close the menu without changing its title/items/selection.
     pub fn close(&mut self) {
         self.open = false;
     }
 
+    /// Close an open menu or open a closed menu.
     pub fn toggle(&mut self) {
         if self.open {
             self.close();
@@ -322,21 +386,29 @@ impl Menu {
         }
     }
 
+    /// Set selection to a bounded item index.
+    ///
+    /// An empty menu keeps selection unchanged.
     pub fn set_selected(&mut self, index: usize) {
         if !self.items.is_empty() {
             self.selected = index.min(self.items.len() - 1);
         }
     }
 
+    /// Return the current item index.
     pub fn selected(&self) -> usize {
         self.selected
     }
 
+    /// Return all menu items in display order.
     pub fn items(&self) -> &[MenuItem] {
         &self.items
     }
 
-    /// Panel bounds and one bounds per item, in screen pixels.
+    /// Calculate panel and item bounds in the supplied screen-pixel coordinate system.
+    ///
+    /// Layout width/height scale with [`qf_render::canvas::Screen::scale`]; the panel is centered in the screen.
+    /// The returned item bounds exclude the outer panel padding.
     pub fn layout(&self, screen: &Screen) -> (Bounds, Vec<Bounds>) {
         let pixel = PIXEL * screen.scale;
         let pad = PAD * screen.scale;
@@ -390,6 +462,10 @@ impl Menu {
         Some(self.items[i].action.clone())
     }
 
+    /// Apply menu-key navigation and return an action only for activation/back.
+    ///
+    /// Up and Down wrap through the item list.  This method does nothing and returns `None`
+    /// when the menu is closed or has no items.
     pub fn key(&mut self, key: MenuKey) -> Option<UiAction> {
         if !self.open || self.items.is_empty() {
             return None;
@@ -404,6 +480,10 @@ impl Menu {
         None
     }
 
+    /// Draw a dimmed-screen panel, title, items, selection, and optional cursor.
+    ///
+    /// Closed menus append nothing to `canvas`.  Screen coordinates and text scale use
+    /// `screen.scale`; cursor, if supplied, is drawn as a small white square.
     pub fn draw(&self, screen: &Screen, cursor: Option<[f32; 2]>, canvas: &mut Canvas) {
         if !self.open {
             return;

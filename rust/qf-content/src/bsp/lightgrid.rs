@@ -2,8 +2,9 @@
 //!
 //! Follows `Mod_LoadLightgrid`, `Mod_LoadLightgrid_RBSP`, `Mod_LoadLightArray_RBSP`, and
 //! `R_LightForOrigin` of the legacy renderer:
-//! - `IBSP`: 8-byte `dgridlight_t` cells (ambient, diffuse, lat/long direction) with an
-//!   identity index array; legacy copies diffuse into both ambient and diffuse on style 0.
+//! - `IBSP`: 8-byte `dgridlight_t` cells (ambient/diffuse RGB in bytes 3..6,
+//!   lat/long direction in bytes 6..8) with an identity index array; the
+//!   implementation copies that RGB into both style-0 ambient and diffuse.
 //! - `FBSP`: 30-byte `rdgridlight_t` cells (4 styles of ambient + diffuse RGB, 4 style ids,
 //!   lat/long direction) indexed by 16-bit `lightarray` entries.
 
@@ -28,8 +29,16 @@ struct Cell {
 /// Light sampled at a point; colours are in 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridLight {
+    /// Trilinearly weighted diffuse direction, normalized.
+    ///
+    /// The direction is normalized to a unit vector; an empty grid uses the
+    /// legacy fixed fallback direction rather than a geometric result.
     pub direction: Vec3,
+    /// Ambient RGB in linear-looking normalized units, each component in
+    /// approximately `0.0..=1.0`.
     pub ambient: Vec3,
+    /// Diffuse RGB in normalized units, each component in
+    /// approximately `0.0..=1.0`.
     pub diffuse: Vec3,
 }
 
@@ -44,6 +53,12 @@ impl Default for GridLight {
     }
 }
 
+/// Decoded baked dynamic-model light grid.
+///
+/// `IBSP` grids store 8-byte cells and an identity-style index mapping.
+/// `FBSP` grids store 30-byte cells plus a `u16` light-array indirection.
+/// Sampling is trilinear in grid axes, with out-of-bounds coordinates clamped
+/// to the nearest decoded row/cell and RGB values normalized by `255`.
 #[derive(Clone, Debug, Default)]
 pub struct LightGrid {
     cells: Vec<Cell>,
@@ -76,7 +91,18 @@ fn grid_extents(
 }
 
 impl LightGrid {
-    /// Decodes an `IBSP` 8-byte `lightgrid` lump (`world_mins`/`world_maxs` are model 0 bounds).
+    /// Decodes an `IBSP` light-grid lump.
+    ///
+    /// Each complete 8-byte cell is interpreted as an RGB color in bytes 3..6
+    /// and a lat/long direction pair in bytes 6..8.  The implementation copies
+    /// that RGB into both style-0 ambient and diffuse and leaves styles 1..3
+    /// unused.  Bytes 0..3 are not used by this reader.  Trailing bytes that
+    /// do not form a complete 8-byte cell are ignored.
+    ///
+    /// `world_mins` and `world_maxs` must be model-0 bounds in BSP units.
+    /// `grid_size` overrides the default `[64, 64, 128]` spacing when all three
+    /// components are at least `1.0`; invalid or `None` spacing uses defaults.
+    /// The grid origin and bounds are computed from the snapped world bounds.
     pub fn parse(
         lump: &[u8],
         world_mins: [f32; 3],
@@ -107,7 +133,17 @@ impl LightGrid {
         }
     }
 
-    /// Decodes an `FBSP` 30-byte `lightgrid` lump with its `u16` `lightarray` lump.
+    /// Decodes an `FBSP` 30-byte light-grid lump and 16-bit light-array lump.
+    ///
+    /// Each complete 30-byte cell contains four 3-byte ambient RGB records,
+    /// four 3-byte diffuse RGB records, four style bytes, and a lat/long
+    /// direction pair.  Style `255` marks an unused slot.
+    ///
+    /// `light_array` contains little-endian `u16` cell indices in
+    /// `z * layer + y * row + x` order.  Complete pairs are decoded; trailing
+    /// bytes are ignored.  `world_mins`/`world_maxs` are model-0 bounds and
+    /// `grid_size` uses the same fallback rules as
+    /// [`crate::bsp::lightgrid::LightGrid::parse`].
     pub fn parse_fbsp(
         lump: &[u8],
         light_array: &[u8],
@@ -144,11 +180,35 @@ impl LightGrid {
         }
     }
 
+    /// Returns `true` when no complete light-grid cells were decoded.
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
 
-    /// Trilinear light at `origin` (`R_LightForOrigin` without dynamic lights).
+    /// Samples baked ambient/diffuse light and direction at a world-space point.
+    ///
+    /// Coordinates are in BSP units.  The implementation computes the cell base
+    /// around `origin`, trilinearly blends the eight neighboring cells, sums
+    /// active style values, clamps and normalizes RGB in the legacy manner, and
+    /// normalizes the direction.  `IBSP` has an identity index mapping;
+    /// `FBSP` uses `lightarray` indirection.  Out-of-grid cell indices are
+    /// clamped to the first/last available index.
+    ///
+    /// An empty grid returns a default [`crate::bsp::lightgrid::GridLight`]: a fixed normalized direction,
+    /// ambient `0.55`, and diffuse `0.45`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use qf_content::bsp::lightgrid::LightGrid;
+    /// use qf_math::Vec3;
+    ///
+    /// let grid = LightGrid::default();
+    /// assert!(grid.is_empty());
+    /// let light = grid.sample(Vec3::ZERO);
+    /// assert_eq!(light.ambient.to_array(), [0.55, 0.55, 0.55]);
+    /// assert_eq!(light.diffuse.to_array(), [0.45, 0.45, 0.45]);
+    /// ```
     pub fn sample(&self, origin: Vec3) -> GridLight {
         if self.cells.is_empty() {
             return GridLight::default();

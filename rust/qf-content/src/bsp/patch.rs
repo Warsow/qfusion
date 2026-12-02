@@ -9,9 +9,15 @@ use qf_math::{Bounds, Vec3};
 
 use super::Plane;
 
-/// Legacy `SUBDIVISIONS_DEFAULT` (the `r_subdivisions` default) used for render meshes.
+/// Legacy render-patch flatness threshold in BSP units.
+///
+/// This is the `r_subdivisions` default passed to [`crate::bsp::patch::flatness`] when
+/// [`crate::bsp::Bsp::model_mesh`] tessellates Bezier faces.
 pub const RENDER_SUBDIVISIONS: f32 = 5.0;
-/// Legacy `CM_SUBDIV_LEVEL`, the flatness threshold for collision grids.
+/// Legacy collision-patch flatness threshold in BSP units.
+///
+/// `CM_CreatePatch`-style builders use this value in [`crate::bsp::patch::flatness`] to decide
+/// how finely curved collision surfaces must be subdivided.
 pub const COLLISION_SUBDIVISIONS: f32 = 16.0;
 /// Upper bound on the flatness exponent (`1 << flat` steps per patch cell).
 /// Legacy has no bound; this only guards against NaN/huge malformed patches.
@@ -23,6 +29,19 @@ const PLANE_DIST_EPSILON: f32 = 0.01;
 
 /// True for control-point grids the legacy evaluator can address safely
 /// (odd dimensions of at least 3 backed by enough vertices).
+///
+/// This only checks the grid shape and the product range against `num_verts`;
+/// it does not inspect coordinates or ensure they are finite.
+///
+/// # Example
+///
+/// ```rust
+/// use qf_content::bsp::patch::valid_control_points;
+///
+/// assert!(valid_control_points([3, 3], 9));
+/// assert!(!valid_control_points([4, 3], 12));
+/// assert!(!valid_control_points([3, 3], 8));
+/// ```
 pub fn valid_control_points(cp: [i32; 2], num_verts: i32) -> bool {
     cp[0] >= 3
         && cp[1] >= 3
@@ -50,7 +69,17 @@ fn flatness_test(maxflat2: f32, p0: Vec3, p1: Vec3, p2: Vec3, depth: u32) -> u32
     1 + ft0.max(ft1)
 }
 
-/// Subdivision exponents `[u, v]` needed so every curve deviates less than `maxflat`.
+/// Subdivision exponents `[u, v]` needed for each Bezier curve to deviate less
+/// than `maxflat` from its control polygon.
+///
+/// The control grid is row-major with width `cp[0]`.  Callers must use an odd
+/// width/height of at least 3 and provide at least `cp[0] * cp[1]` points.
+/// The result exponent is capped by [`crate::bsp::patch::MAX_FLATNESS`] at 6, so one patch axis
+/// contributes at most `1 << 6 == 64` subdivisions per control cell.
+///
+/// `maxflat` and input coordinates should be finite.  The implementation uses
+/// squared Euclidean deviation and does not perform a separate public validation
+/// or return an error for malformed grids.
 pub fn flatness(maxflat: f32, points: &[[f32; 3]], cp: [usize; 2]) -> [u32; 2] {
     let maxflat2 = maxflat * maxflat;
     let mut flat = [0u32; 2];
@@ -97,12 +126,44 @@ fn bezier<const N: usize>(t: f32, p0: &[f32; N], p1: &[f32; N], p2: &[f32; N]) -
     std::array::from_fn(|k| p0[k] * tt + p1[k] * tt2 + p2[k] * qt)
 }
 
-/// Output grid dimensions for the given control grid and per-axis step counts.
+/// Computes tessellated output dimensions for an odd control grid and steps.
+///
+/// For control width/height `cp`, the dimensions are
+/// `(cp[0] / 2) * step[0] + 1` and `(cp[1] / 2) * step[1] + 1`.
+/// This matches the legacy subdivision layout where each 3x3 control cell
+/// contributes `step[axis]` intervals.
 pub fn grid_size(cp: [usize; 2], step: [usize; 2]) -> [usize; 2] {
     [(cp[0] / 2) * step[0] + 1, (cp[1] / 2) * step[1] + 1]
 }
 
-/// Evaluates a control grid (row-major, `cp[0]` wide) into a `grid_size` grid.
+/// Evaluates a row-major quadratic Bezier control grid into a regular grid.
+///
+/// `cp` is `[width, height]` and `step` is the number of subdivisions per
+/// control-patch cell on the U and V axes.  The output is row-major in the
+/// dimensions returned by [`crate::bsp::patch::grid_size`].  Corners and shared patch boundaries
+/// are evaluated consistently.
+///
+/// `N` may be 2 for UV/LM coordinates, 3 for positions/normals, or 4 for
+/// colors.  The caller must provide at least `cp[0] * cp[1]` points and a
+/// positive step in each axis.  This function is a tessellation primitive and
+/// does not validate these preconditions.
+///
+/// # Example
+///
+/// ```rust
+/// use qf_content::bsp::patch::{evaluate, grid_size};
+///
+/// let flat = vec![
+///     [0.0f32, 0.0], [0.5, 0.0], [1.0, 0.0],
+///     [0.0, 0.5], [0.5, 0.5], [1.0, 0.5],
+///     [0.0, 1.0], [0.5, 1.0], [1.0, 1.0],
+/// ];
+/// assert_eq!(grid_size([3, 3], [2, 2]), [3, 3]);
+/// let grid = evaluate(&flat, [3, 3], [2, 2]);
+/// assert_eq!(grid.len(), 9);
+/// assert_eq!(grid[0], flat[0]);
+/// assert_eq!(grid[8], flat[8]);
+/// ```
 pub fn evaluate<const N: usize>(
     points: &[[f32; N]],
     cp: [usize; 2],
@@ -162,6 +223,12 @@ fn linear_deviation(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> f32 {
 
 /// Finds grid columns and rows that are straight lines between their neighbours
 /// (`Patch_RemoveLinearColumnsRows`). Returns the kept column and row indices.
+///
+/// `size` is `[width, height]` and `verts` must contain at least
+/// `width * height` row-major positions.  The result removes interior columns
+/// and rows whose squared linear deviation is below `0.01`; the first and last
+/// entries on each axis are always retained when that axis has length greater
+/// than one.
 pub fn kept_rows_columns(verts: &[[f32; 3]], size: [usize; 2]) -> (Vec<usize>, Vec<usize>) {
     let [width, height] = size;
     let at = |col: usize, row: usize| verts[row * width + col];
@@ -196,6 +263,10 @@ pub fn kept_rows_columns(verts: &[[f32; 3]], size: [usize; 2]) -> (Vec<usize>, V
 }
 
 /// Keeps only the given columns and rows of a row-major grid `width` wide.
+///
+/// Output order is row-major over `rows` from outer to inner and `cols` from
+/// inner to outer.  The caller must ensure every selected index is valid for
+/// `grid` and `width`; this function does not perform bounds validation.
 pub fn select<const N: usize>(
     grid: &[[f32; N]],
     width: usize,
@@ -209,16 +280,31 @@ pub fn select<const N: usize>(
 
 /// A tessellated patch: row-major grid of `size[0] x size[1]` vertices.
 pub struct PatchGrid {
+    /// Grid dimensions `[width, height]`.
     pub size: [usize; 2],
+    /// Evaluated BSP-world positions for the retained grid.
     pub positions: Vec<[f32; 3]>,
+    /// Evaluated and normalized per-vertex normals.
     pub normals: Vec<[f32; 3]>,
+    /// Evaluated shader/texture UV coordinates.
     pub uvs: Vec<[f32; 2]>,
+    /// Evaluated style-0 lightmap UV coordinates before atlas packing.
     pub lm_uvs: Vec<[f32; 2]>,
-    /// Vertex colours in 0..=255 floats.
+    /// Evaluated vertex colours with components represented as floats in
+    /// `0.0..=255.0`.
     pub colors: Vec<[f32; 4]>,
 }
 
 /// Tessellates a patch with `flat` subdivision exponents, dropping linear rows/columns.
+///
+/// `positions`, `normals`, and `uvs` are the face's control-vertex arrays.
+/// `cp` is the odd `[width, height]` control-grid size.  `flat` contains per-axis
+/// exponents, with `step = 1 << flat[axis]`.  Lightmap UV and vertex color are
+/// initialized uniformly in this convenience API.
+///
+/// Callers should obtain `cp` and `flat` from the validated BSP face and
+/// [`crate::bsp::patch::flatness`] rather than supplying inconsistent lengths.  The result is a
+/// row-major grid; use [`crate::bsp::patch::grid_indices`] to create legacy-winding triangles.
 pub fn tessellate(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
@@ -231,7 +317,15 @@ pub fn tessellate(
     tessellate_lit(positions, normals, uvs, &lm_uvs, &colors, cp, flat)
 }
 
-/// Like [`tessellate`], interpolating lightmap coordinates and vertex colours as well.
+/// Like [`crate::bsp::patch::tessellate`], interpolating lightmap coordinates and vertex colours as well.
+///
+/// `lm_uvs` and `colors` must have one entry for every control position and
+/// may use local lightmap UV or RGBA-style control data.  All five control
+/// arrays are evaluated with the same `cp` and `flat`, then linear rows/columns
+/// are removed consistently.  Patch normals are normalized after evaluation.
+///
+/// This function is deterministic and GPU-independent.  Its output grid can be
+/// converted into triangles with [`crate::bsp::patch::grid_indices`].
 pub fn tessellate_lit(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
@@ -271,6 +365,10 @@ pub fn tessellate_lit(
 }
 
 /// Triangle indices for a grid, in the legacy winding.
+///
+/// `size` is `[width, height]`.  For each grid cell the function emits six
+/// indices forming two triangles.  Indices are base-zero and positions are
+/// expected row-major.  Grids smaller than 2 by 2 produce no triangles.
 pub fn grid_indices(size: [usize; 2]) -> Vec<u32> {
     let mut out = Vec::with_capacity(size[0].saturating_sub(1) * size[1].saturating_sub(1) * 6);
     for v in 0..size[1].saturating_sub(1) {
@@ -286,17 +384,27 @@ pub fn grid_indices(size: [usize; 2]) -> Vec<u32> {
 /// A convex collision brush built from one quad or triangle of a patch grid.
 #[derive(Debug, Clone)]
 pub struct PatchFacet {
+    /// Convex plane set representing the facet.
+    ///
+    /// The first plane is the surface plane.  Remaining axis/edge planes bound
+    /// a region around the tessellated quad/triangle.
     pub planes: Vec<Plane>,
+    /// Conservative axis-aligned bounds expanded by one world unit.
     pub bounds: Bounds,
 }
 
 /// Collision data for one patch face.
 #[derive(Debug, Clone)]
 pub struct PatchCollide {
+    /// Index of the source face in the BSP face array.
     pub face: usize,
+    /// Index of the source shader in the BSP shader array.
     pub shader: usize,
+    /// Shader content bits used by collision-mask checks.
     pub contents: i32,
+    /// Conservative bounds for the entire patch, expanded by one world unit.
     pub bounds: Bounds,
+    /// Convex facets tessellated from the patch grid.
     pub facets: Vec<PatchFacet>,
 }
 
@@ -433,6 +541,17 @@ fn create_facet(verts: &[[f32; 3]]) -> Option<PatchFacet> {
 
 /// `CM_CreatePatch`: builds collision facets for a control grid. `None` when no
 /// facet could be created.
+///
+/// `control_points` are row-major positions in BSP world units and `cp` is the
+/// odd `[width, height]` control-grid size.  The caller must provide at least
+/// `cp[0] * cp[1]` points and should call [`crate::bsp::patch::valid_control_points`] first.
+/// The function uses [`crate::bsp::patch::COLLISION_SUBDIVISIONS`] to select the flatness level,
+/// removes nearly-linear grid rows/columns, splits patch quads into triangle
+/// facets, and expands returned bounds and facet bounds by one unit.
+///
+/// Returns `None` for a degenerate patch or if no valid convex facet can be
+/// constructed.  On success, the first pair is the patch bounds and the vector
+/// contains the collision facets.
 pub fn build_facets(
     control_points: &[[f32; 3]],
     cp: [usize; 2],

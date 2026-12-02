@@ -1,3 +1,15 @@
+//! Window-surface ownership and per-frame composition.
+//!
+//! [`crate::renderer::Renderer`] acquires a swap-chain texture, prepares the shared
+//! [`crate::scene::SceneRenderer`], draws the world and overlay, submits the
+//! command encoder, and presents the frame.  It assumes a native window already
+//! supplied a compatible `wgpu` surface target.
+//!
+//! Canvas coordinates remain top-left screen coordinates.  Renderer content is
+//! emitted into a reversed-Z world pass followed by an overlay pass.  The
+//! optional `profile` feature adds GPU timestamp readbacks around the world
+//! pass, without changing the normal presentation path.
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +27,10 @@ use crate::overlay::OverlayRenderer;
 use crate::scene::{SceneFrame, SceneRenderer};
 use crate::seams::OverlayExtension;
 
+/// Surface-backed owner for GPU context, scene state, overlay state, and depth target.
+///
+/// The renderer owns a configured surface.  Public methods mutate or submit
+/// GPU state and should be called from the thread that owns the window/surface.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     context: crate::context::GpuContext,
@@ -30,6 +46,19 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Creates a surface renderer and all scene/overlay GPU resources.
+    ///
+    /// `target` is converted into a surface; `initial_size` is clamped to at
+    /// least 1 x 1.  The selected surface format is used for overlay output,
+    /// while the world `wgpu::TextureFormat` removes sRGB suffixes as needed
+    /// and is passed to scene construction.  Presentation is configured with
+    /// `AutoVsync`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the BSP world mesh has no positions/indices, no
+    /// compatible adapter/surface can be selected, the surface has no usable
+    /// default configuration, or scene construction fails.
     pub fn new<T: Into<wgpu::SurfaceTarget<'static>> + Clone>(
         fov_x: f32,
         target: T,
@@ -88,6 +117,10 @@ impl Renderer {
         })
     }
 
+    /// Reconfigures the surface, depth attachment, and overlay for a new size.
+    ///
+    /// A zero width or height is ignored.  Positive dimensions replace the
+    /// surface configuration without preserving stale surface textures.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -99,27 +132,52 @@ impl Renderer {
         self.overlay.resize(&self.context.device, width, height);
     }
 
+    /// Returns the configured physical surface width and height in pixels.
     pub fn size(&self) -> [f32; 2] {
         [self.config.width as f32, self.config.height as f32]
     }
+    /// Returns the renderer's current horizontal field of view in degrees.
     pub fn fov_x(&self) -> f32 {
         self.fov_x
     }
+    /// Replaces the horizontal field of view used for subsequent frames.
+    ///
+    /// The value is read from `frame.camera` only in [`Self::render`];
+    /// this method overrides it with `fov_x`.  Units remain degrees.
     pub fn set_fov_x(&mut self, fov_x: f32) {
         self.fov_x = fov_x;
     }
 
+    /// Applies visibility changes to entity/model instances in subsequent frames.
     pub fn set_entities_visible(&mut self, changes: &[(usize, bool)]) {
         self.scene.set_entities_visible(changes);
     }
+    /// Replaces dynamic model props and uploads their GPU resources.
+    ///
+    /// `content` supplies names, materials, and asset data referenced by
+    /// `props`.  The operation is performed on this renderer's device and queue.
     pub fn set_dynamic_props(&mut self, content: &AssetManager, props: &[DynamicProp]) {
         self.scene
             .set_dynamic_props(&self.context.device, &self.context.queue, content, props);
     }
+    /// Appends a custom GPU overlay extension to the overlay renderer.
+    ///
+    /// Extensions are invoked after the built-in HUD pass and receive the
+    /// current logical screen size and DPI scale.
     pub fn add_overlay_extension(&mut self, extension: Box<dyn OverlayExtension>) {
         self.overlay.add_extension(extension);
     }
 
+    /// Acquires the surface, prepares/draws the scene and HUD, submits, and presents.
+    ///
+    /// `frame.camera.fov_x` is overridden by [`Self::fov_x`].  The
+    /// `hud` canvas is rendered after the world pass.  `scale_factor` is the
+    /// window/display DPI scale supplied to HUD layout and margin calculations.
+    ///
+    /// An outdated or lost surface reconfigures and returns without presenting.
+    /// Other acquisition states also return without a frame.  GPU and surface
+    /// submission errors are surfaced through `wgpu` callbacks/logging rather
+    /// than this method's return value.
     pub fn render(
         &mut self,
         frame: &SceneFrame<'_>,
@@ -231,6 +289,13 @@ impl Renderer {
         }
     }
 
+    /// Compatibility entry point for constructing a frame from legacy camera inputs.
+    ///
+    /// It derives aspect ratio from the configured surface, sets the zoom state
+    /// from `zoom_time`, uses renderer-local elapsed time for `frame.time`, and
+    /// obtains dynamic lights from `fx`.  It always calls [`Self::render`]
+    /// with a unit HUD scale factor.  View-weapon and player-model optional draws
+    /// remain unset.
     #[allow(clippy::too_many_arguments)]
     pub fn render_legacy(
         &mut self,

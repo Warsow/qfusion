@@ -8,6 +8,21 @@ use super::event::GameError;
 use super::handles::Game;
 
 impl GameHost {
+    /// Add a player to the simulation roster and call `on_player_joined(g, id)`.
+    ///
+    /// The new player starts at origin `(0, 0, 0)` with no view angles, is alive
+    /// false initially, and has noclip enabled for a spectator team. The script hook
+    /// is responsible for spawn and inventory setup. HUD caches are cleared after the
+    /// hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::host::GameError`] if an invoked hook faults or is
+    /// rejected by the fault limit. The inserted player is not rolled back.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all player slots are occupied.
     pub fn add_player(&mut self, team: Team) -> Result<usize, GameError> {
         let id = {
             let core = &mut self.core;
@@ -31,6 +46,15 @@ impl GameHost {
         Ok(id)
     }
 
+    /// Dispatch a team-change request through `on_team_change(g, id, team)`.
+    ///
+    /// This method does not mutate the [`qf_sim::combat::player::Player`] directly.
+    /// The gametype script owns team semantics and normally calls the script API
+    /// `set_team`; the host clears player HUD caches after the hook returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::host::GameError`] if the hook faults or the gametype is disabled.
     pub fn change_team(&mut self, id: usize, team: Team) -> Result<(), GameError> {
         let result = self
             .call("on_team_change", (Game, id as i64, team.index() as i64))

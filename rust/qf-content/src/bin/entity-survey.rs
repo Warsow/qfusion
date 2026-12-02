@@ -2,6 +2,12 @@
 //!
 //! Usage: `entity-survey [--dump] [basewsw-dir]` (default `WARSOW_BASEWSW`);
 //! `--dump` also prints every `func_*` brush entity with its keys.
+//!
+//! The optional base directory is a Warsow `basewsw` directory. The executable
+//! examines `map_*.pk3` files, reads `maps/<map>.bsp` from each archive, and
+//! aggregates non-world (`*1` and higher) brush entities by lowercase classname.
+//! Counts are emitted once per entity and once per map for each classname. Input
+//! directories and individual archives/maps that cannot be read are skipped.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

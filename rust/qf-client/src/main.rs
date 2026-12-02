@@ -1,3 +1,10 @@
+//! Executable entry point for the QFusion native client.
+//!
+//! The binary initializes trace telemetry, parses normal CLI options, loads the BSP or PK3,
+//! optionally renders a screenshot, and otherwise creates a local session and runs the Winit
+//! event loop.  Fatal setup and event-loop failures are printed to stderr and exit with status
+//! `1`.
+
 use qf_client::app::App;
 use qf_client::cli::{self, CliAction};
 use qf_client::content::LoadedMap;

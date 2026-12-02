@@ -1,27 +1,72 @@
-//! Sound file decoding (wav and ogg vorbis) into interleaved `f32` PCM.
+//! Container detection and decoding for WAV and Ogg Vorbis sound data.
+//!
+//! [`crate::decode::decode`] examines the leading magic bytes and dispatches to [`crate::decode::decode_wav`] or
+//! [`crate::decode::decode_ogg`]. Both decoders produce interleaved mono or stereo `f32` samples
+//! with the source sample rate attached. Decoded values are normalized where the
+//! source format is integer-based: 8-bit WAV is unsigned and centered about 128,
+//! 16-, 24-, and 32-bit PCM are signed and scaled to approximately `[-1, 1]`, and
+//! Ogg Vorbis samples are converted from i16 amplitude.
+//!
+//! This module performs no file or device I/O. It accepts a byte slice and returns
+//! one owned [`crate::decode::Pcm`] value or a [`crate::decode::DecodeError`]. A source with no matching magic
+//! bytes is never guessed from the filename.
 
 use std::fmt;
 use std::io::Cursor;
 
-/// Decoded audio: interleaved samples, one or two channels.
+/// Owned decoded PCM representation.
+///
+/// `sample_rate` is the source playback rate, `channels` is 1 for mono or 2 for
+/// stereo, and `samples` is interleaved in source-channel order. This value is
+/// produced by [`crate::decode::decode`], [`crate::decode::decode_wav`], or
+/// [`crate::decode::decode_ogg`] and can be converted into a mixer
+/// [`crate::mixer::Buffer`].
+///
+/// # Device-free example
+///
+/// ```
+/// use qf_audio::decode::Pcm;
+///
+/// let pcm = Pcm {
+///     sample_rate: 48_000,
+///     channels: 2,
+///     samples: vec![0.0, 1.0, 0.5, -0.5],
+/// };
+/// assert_eq!(pcm.frames(), 2);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pcm {
+    /// Playback sample rate in samples per second.
     pub sample_rate: u32,
+    /// Interleaved channel count: 1 for mono or 2 for stereo.
     pub channels: u16,
+    /// Owned interleaved PCM samples, in source-channel order.
     pub samples: Vec<f32>,
 }
 
 impl Pcm {
+    /// Returns the number of complete frames in [`Self::samples`].
+    ///
+    /// A frame contains `channels` interleaved samples. The divisor is clamped
+    /// to at least one; this does not validate the channel count for playback.
     pub fn frames(&self) -> usize {
         self.samples.len() / usize::from(self.channels.max(1))
     }
 }
 
+/// A container or format problem found while decoding sound bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
+    /// The bytes do not begin with a recognized RIFF/WAVE or OggS signature.
     UnknownFormat,
+    /// A required chunk or header is absent or shorter than required; the payload
+    /// names the missing information, such as `"fmt chunk"` or `"data chunk"`.
     Truncated(&'static str),
+    /// The file is recognized but uses a channel or sample format this crate
+    /// cannot decode; the payload describes the unsupported value.
     Unsupported(String),
+    /// The file is structurally corrupted or an Ogg decoder reports invalid data;
+    /// the payload contains decoder or validation detail.
     Corrupt(String),
 }
 
@@ -38,7 +83,26 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Detects the container from its magic bytes and decodes it.
+/// Detects a supported container and decodes `data`.
+///
+/// RIFF data beginning with `RIFF` is passed to [`decode_wav`]; data beginning with
+/// `OggS` is passed to [`decode_ogg`]. No attempt is made to inspect or infer the
+/// container from extension or other metadata.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::UnknownFormat`] when neither magic signature is present.
+/// Recognized containers return the WAV- or Ogg-specific truncation, format, or
+/// corruption errors documented on [`DecodeError`].
+///
+/// # Device-free example
+///
+/// ```
+/// use qf_audio::decode::{decode, DecodeError};
+///
+/// let error = decode(b"plain text").unwrap_err();
+/// assert_eq!(error, DecodeError::UnknownFormat);
+/// ```
 pub fn decode(data: &[u8]) -> Result<Pcm, DecodeError> {
     profiling::scope!("qf_audio::decode");
     if data.starts_with(b"RIFF") {
@@ -62,6 +126,24 @@ const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
+/// Decodes a RIFF/WAVE byte slice into interleaved mono or stereo `f32` PCM.
+///
+/// The implementation accepts PCM 8-, 16-, 24-, and 32-bit integer formats,
+/// 32-bit floating-point PCM, and WAVE_FORMAT_EXTENSIBLE whose subformat tag is
+/// one of those recognized formats. Only mono and stereo channel counts are
+/// accepted. The returned sample count is truncated to complete channel frames
+/// if the data chunk ends in a partial frame.
+///
+/// Chunk scanning recognizes `fmt ` and `data` and tolerates unknown chunks and
+/// odd-byte padding. A declared data size larger than the available bytes is
+/// clamped to the file length.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::UnknownFormat`] for input that is not a complete
+/// RIFF/WAVE header, [`DecodeError::Truncated`] for missing or short `fmt ` or
+/// `data` chunks, [`DecodeError::Unsupported`] for unsupported channels or format
+/// tags, and [`DecodeError::Corrupt`] for a zero sample rate.
 pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
     if data.len() < 12 || &data[8..12] != b"WAVE" {
         return Err(DecodeError::UnknownFormat);
@@ -148,6 +230,18 @@ pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
     })
 }
 
+/// Decodes an Ogg Vorbis byte slice into interleaved mono or stereo `f32` PCM.
+///
+/// The decoder accepts the identification header and all packets reported by
+/// `lewton::inside_ogg::OggStreamReader`. Vorbis integer samples are normalized
+/// from the i16 amplitude range into `f32`; only one or two audio channels are
+/// supported.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Unsupported`] for more than two channels and
+/// [`DecodeError::Corrupt`] for invalid Ogg/Vorbis setup or packet decoding
+/// failures. The original decoder message is retained in the variant payload.
 pub fn decode_ogg(data: &[u8]) -> Result<Pcm, DecodeError> {
     let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(data))
         .map_err(|e| DecodeError::Corrupt(e.to_string()))?;

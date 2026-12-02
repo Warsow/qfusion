@@ -7,6 +7,11 @@ use qf_content::image::Rgba8Image;
 use qf_content::map::flags;
 use wgpu::util::DeviceExt;
 
+/// Distance from the camera eye to each sky cubemap corner in world units.
+///
+/// Sky vertices are rebuilt around the current eye with each face corner scaled to this
+/// radius.  The depth pass does not write depth, so the far distance does not need to
+/// match the view-frustum far plane.
 pub const SKY_SIZE: f32 = 4096.0;
 
 /// Skybox faces (image suffix, corners at u0v0, u1v0, u1v1, u0v1) in Quake axes.

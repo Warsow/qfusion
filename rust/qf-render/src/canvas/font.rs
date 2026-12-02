@@ -1,3 +1,11 @@
+//! Font asset selection, text measurement/layout, Quake color tokens, and a 1024-pixel atlas.
+//!
+//! [`crate::canvas::font::FontSystem`] lazily loads font files through [`qf_content::assets::AssetManager`],
+//! rasterizes glyph outlines into a CPU RGBA atlas, and lays text out in top-left
+//! canvas coordinates.  Text can be color-token parsed or rendered with one
+//! base color.  Missing requested fonts fall back to the asset manager's fallback
+//! font path when that file is available.
+
 #![allow(
     dead_code,
     clippy::too_many_arguments,
@@ -15,12 +23,20 @@ use super::{FontSpec, FontStyle, HudAlign};
 
 const ATLAS_SIZE: usize = 1024;
 
+/// A borrowed source-text slice with the color active for that slice.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorSpan<'a> {
+    /// Slice of the original source text or the literal `^` emitted by `^^`.
     pub text: &'a str,
+    /// RGBA color active for this slice.
     pub color: [f32; 4],
 }
 
+/// Converts a Quake-style color digit to RGBA.
+///
+/// Digits `0` through `7` select black, red, green, yellow, blue, cyan,
+/// magenta, and white respectively; `8` is orange and digits `9` or greater
+/// are gray.
 pub fn quake_color(digit: u8) -> [f32; 4] {
     let rgb = match digit {
         0 => [0.0, 0.0, 0.0],
@@ -37,6 +53,12 @@ pub fn quake_color(digit: u8) -> [f32; 4] {
     [rgb[0], rgb[1], rgb[2], 1.0]
 }
 
+/// Parses Quake `^digit` and `^^` sequences into borrowed text spans.
+///
+/// `^0` through `^9` change the active color for following text.  `^^` emits
+/// a literal caret.  Unknown two-character sequences preserve the caret as
+/// ordinary text.  The function does not allocate or copy source text slices
+/// beyond the returned `String`-free spans.
 pub fn parse_color_tokens(text: &str) -> Vec<ColorSpan<'_>> {
     let mut result = Vec::new();
     let mut color = [1.0; 4];
@@ -81,35 +103,64 @@ pub fn parse_color_tokens(text: &str) -> Vec<ColorSpan<'_>> {
     result
 }
 
+/// Removes Quake color tokens and returns visible text.
+///
+/// `^^` becomes one literal caret.  This is useful for sizing or plain-text
+/// consumers that do not need span colors.
+///
+/// # Example
+/// ```
+/// use qf_render::canvas::font::strip_color_tokens;
+/// assert_eq!(strip_color_tokens("^1Red ^7White ^^literal"), "Red White ^literal");
+/// ```
 pub fn strip_color_tokens(text: &str) -> String {
     parse_color_tokens(text).iter().map(|s| s.text).collect()
 }
 
+/// Cached placement of one glyph inside the CPU font atlas.
 #[derive(Clone, Copy, Debug)]
 pub struct AtlasGlyph {
+    /// Normalized atlas rectangle `[u0,v0,u1,v1]`.
     pub uv: [f32; 4],
+    /// Horizontal offset of the outline's minimum x in atlas-glyph local pixels.
     pub x: f32,
+    /// Vertical offset of the outline's minimum y in atlas-glyph local pixels.
     pub y: f32,
+    /// Rasterized outline width in pixels.
     pub w: f32,
+    /// Rasterized outline height in pixels.
     pub h: f32,
 }
 
+/// One placed character in a final text layout.
 #[derive(Clone, Debug)]
 pub struct LayoutGlyph {
+    /// Source character.
     pub ch: char,
+    /// Left edge in top-left screen coordinates.
     pub x: f32,
+    /// Top edge in top-left screen coordinates.
     pub y: f32,
+    /// Width of the rasterized glyph.
     pub w: f32,
+    /// Height of the rasterized glyph.
     pub h: f32,
+    /// Normalized atlas rectangle.
     pub uv: [f32; 4],
+    /// RGBA color for this character.
     pub color: [f32; 4],
 }
 
+/// Wrapped and aligned output of [`crate::canvas::font::FontSystem::layout`].
 #[derive(Clone, Debug, Default)]
 pub struct TextLayout {
+    /// Individual glyph placements and per-glyph colors.
     pub glyphs: Vec<LayoutGlyph>,
+    /// Maximum rendered line width.
     pub width: f32,
+    /// Total layout block height.
     pub height: f32,
+    /// Number of wrapped lines.
     pub lines: usize,
 }
 
@@ -120,6 +171,11 @@ struct FontKey {
     glyph: GlyphId,
 }
 
+/// Lazy font loader, 1024-pixel RGBA atlas, and text layout cache owner.
+///
+/// Font data and glyph placements are mutated as text is measured and laid out.
+/// The atlas is shared by a renderer and can be uploaded with
+/// [`crate::canvas::font::FontSystem::upload`] after `take_dirty` becomes true.
 pub struct FontSystem {
     fonts: HashMap<String, Option<FontArc>>,
     pixels: Vec<u8>,
@@ -130,6 +186,7 @@ pub struct FontSystem {
     dirty: bool,
 }
 
+/// Creates a font system through [`crate::canvas::font::FontSystem::new`].
 impl Default for FontSystem {
     fn default() -> Self {
         Self::new()
@@ -137,6 +194,10 @@ impl Default for FontSystem {
 }
 
 impl FontSystem {
+    /// Creates an empty cache with a 1024x1024 RGBA CPU atlas.
+    ///
+    /// No font assets are read at construction; font files are loaded on the
+    /// first availability, measure, or layout request.
     pub fn new() -> Self {
         Self {
             fonts: HashMap::new(),
@@ -149,16 +210,30 @@ impl FontSystem {
         }
     }
 
+    /// Returns the CPU and GPU atlas dimensions, currently `(1024, 1024)`.
     pub fn dimensions(&self) -> (u32, u32) {
         (ATLAS_SIZE as u32, ATLAS_SIZE as u32)
     }
+    /// Returns the row-major RGBA8 atlas bytes.
+    ///
+    /// Rasterized glyph pixels use white RGB and coverage in alpha; unwritten
+    /// pixels remain zero.  The slice length is `1024 * 1024 * 4`.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+    /// Returns whether the atlas changed and clears the dirty flag.
+    ///
+    /// This uses a read-and-clear operation.  A first call after new glyph
+    /// rasterization returns `true`; a subsequent call before another change
+    /// returns `false`.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Reports whether `spec` resolves to a loadable font or fallback font.
+    ///
+    /// This caches missing and present font results by resolved family path.
+    /// Font availability does not guarantee that every glyph outline exists.
     pub fn font_available(&mut self, assets: &AssetManager, spec: &FontSpec) -> bool {
         self.font(assets, spec).is_some()
     }
@@ -182,6 +257,10 @@ impl FontSystem {
             .clone()
     }
 
+    /// Measures one line with font kerning and horizontal advances.
+    ///
+    /// Returns `0.0` if the requested family/fallback font cannot be loaded.
+    /// Color-token syntax is not interpreted or stripped by this method.
     pub fn measure(&mut self, assets: &AssetManager, spec: &FontSpec, text: &str) -> f32 {
         let Some(font) = self.font(assets, spec) else {
             return 0.0;
@@ -189,6 +268,16 @@ impl FontSystem {
         measure_line(&font, spec.size_px, text)
     }
 
+    /// Wraps and lays out text, rasterizing missing glyphs into the atlas.
+    ///
+    /// `pos` is the alignment anchor and `align` determines horizontal/vertical
+    /// placement.  When `parse_colors` is true, Quake `^digit` and `^^` spans
+    /// supply per-glyph colors; otherwise `base_color` is used.  `max_width`
+    /// enables word wrapping at spaces and explicit newline splitting.
+    ///
+    /// Returns `None` if the requested family and fallback font cannot be
+    /// loaded.  Otherwise it returns glyph positions, maximum line width, total
+    /// block height, and line count.
     pub fn layout(
         &mut self,
         assets: &AssetManager,
@@ -338,6 +427,11 @@ impl FontSystem {
         Some(result)
     }
 
+    /// Uploads the current 1024x1024 RGBA atlas if it is dirty.
+    ///
+    /// `texture` is expected to be a matching 1024x1024 RGBA texture.  The
+    /// method clears the dirty flag by calling [`crate::canvas::font::FontSystem::take_dirty`] and
+    /// returns `true` only when `queue.write_texture` work was requested.
     pub fn upload(&mut self, queue: &wgpu::Queue, texture: &wgpu::Texture) -> bool {
         if !self.take_dirty() {
             return false;
@@ -405,6 +499,11 @@ fn wrap_text(font: &FontArc, size: f32, text: &str, max_width: Option<f32>) -> V
     }
     lines
 }
+/// Resolves an engine font family and style to an asset path.
+///
+/// Matching is ASCII-case-insensitive and recognizes known Warsow family names.
+/// Bold families use the bold asset when available; unknown families resolve
+/// to the fallback font path.
 pub fn font_path(family: &str, style: FontStyle) -> &'static str {
     let family = family.to_ascii_lowercase();
     match (family.as_str(), style) {

@@ -1,42 +1,108 @@
-//! Command-line parsing for the qfusion client.
+//! Command-line parsing for the QFusion client.
+//!
+//! [`crate::cli::parse_args`] reads the process arguments.  [`crate::cli::parse_args_from`] accepts an
+//! already-collected argument iterator for tests and embedders.  Help is returned as
+//! [`crate::cli::CliAction::Help`], while a run request carries a [`crate::cli::CliOptions`] value.
+//!
+//! A run needs a map BSP or PK3 input.  `--entry` overrides PK3 BSP entry selection; otherwise
+//! PK3 loading auto-selects only an unambiguous `maps/*.bsp`.  `--sensitivity` is a positive
+//! finite multiplier (default [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a finite horizontal field
+//! of view strictly between 1 and 179 degrees.
+//!
+//! Screenshot vectors are comma-separated finite `[x, y, z]` values, `--shot-size` is
+//! `WIDTHxHEIGHT` with nonzero dimensions, and every shot option must follow `--screenshot`.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::cli::{CliAction, parse_args_from};
+//! use qf_client::session::GametypeKind;
+//! use qf_sim::combat::Team;
+//! use std::path::PathBuf;
+//!
+//! let action = parse_args_from([
+//!     "arena.pk3".to_owned(),
+//!     "--entry".to_owned(),
+//!     "maps/arena.bsp".to_owned(),
+//!     "--team".to_owned(),
+//!     "beta".to_owned(),
+//!     "--freeplay".to_owned(),
+//! ]);
+//! let CliAction::Run(options) = action.unwrap() else {
+//!     panic!("expected a run request");
+//! };
+//! assert_eq!(options.input, PathBuf::from("arena.pk3"));
+//! assert_eq!(options.entry.as_deref(), Some("maps/arena.bsp"));
+//! assert_eq!(options.team, Some(Team::Beta));
+//! assert_eq!(options.gametype, GametypeKind::Freeplay);
+//! assert!(options.freeplay);
+//! ```
 use crate::session::GametypeKind;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use qf_sim::combat::Team;
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta|spec] [--enemy] [--gametype bomb|freeplay] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH] [--shot-light x,y,z]...]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+/// Compact command-line usage text printed for parsing and map-loading failures.
+pub const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta|spec] [--enemy] [--gametype bomb|freeplay] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH] [--shot-light x,y,z]...]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\n--enemy adds one opposing player slot with no AI.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+
+/// Mouse-look sensitivity used when `--sensitivity` is omitted.
+///
+/// This dimensionless multiplier is passed to [`crate::input::InputState::new`].
 pub const DEFAULT_SENSITIVITY: f32 = 3.0;
 
+/// Screenshot destination, camera overrides, dimensions, and dynamic light origins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenshotArgs {
+    /// Destination PNG path.
     pub path: PathBuf,
+    /// Optional world-space camera eye override as `[x, y, z]`.
     pub eye: Option<[f32; 3]>,
+    /// Optional camera view override as `[pitch, yaw, roll]` in degrees.
     pub angles: Option<[f32; 3]>,
+    /// Output dimensions as `(width, height)` in pixels.
     pub size: (u32, u32),
+    /// Additional explosion-light origins in world space.
     pub lights: Vec<[f32; 3]>,
 }
 
+/// Fully resolved options for a normal client run or one headless screenshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CliOptions {
+    /// Positional BSP file or PK3 pack.
     pub input: PathBuf,
+    /// Explicit PK3 BSP entry, or `None` to use PK3 auto-detection.
     pub entry: Option<String>,
+    /// Starting team request; `None` leaves team choice to the session.
     pub team: Option<Team>,
+    /// Whether an enemy/opposing player is requested for the session.
     pub enemy: bool,
+    /// Effective gametype. `--freeplay` also sets this to freeplay.
     pub gametype: GametypeKind,
+    /// Whether freeplay was requested directly or selected through `--gametype`.
     pub freeplay: bool,
+    /// Mouse-look sensitivity multiplier; always positive and finite.
     pub sensitivity: f32,
+    /// Ordered game/content directories supplied by repeated `--game-dir` flags.
     pub game_dirs: Vec<PathBuf>,
+    /// Movement recording destination from `--record`, if present.
     pub record_path: Option<PathBuf>,
+    /// Screenshot request and camera/output options, if `--screenshot` was present.
     pub screenshot: Option<ScreenshotArgs>,
+    /// HUD script/preset name supplied with `--hud`, if present.
     pub hud_override: Option<String>,
+    /// Start the window in borderless fullscreen.
     pub fullscreen: bool,
+    /// Horizontal camera field of view in degrees.
     pub fov: f32,
 }
 
+/// Result of parsing the normal process arguments.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CliAction {
+    /// Print help and perform no map or session initialization.
     Help,
+    /// Run the client or one headless/HUD-composited screenshot with these options.
     Run(CliOptions),
 }
 
@@ -124,14 +190,33 @@ struct CliArgs {
     shot_lights: Vec<[f32; 3]>,
 }
 
+/// Read normal client arguments from the current process.
+///
+/// The executable name is omitted, so the iterator contains only arguments after the process
+/// name.  The result is [`CliAction::Help`] for `-h` or `--help`, a run request for valid
+/// options, or a human-readable string for missing values, unknown arguments, or invalid
+/// numeric/team/gametype values.
 pub fn parse_args() -> Result<CliAction, String> {
     parse_args_from(std::env::args().skip(1))
 }
 
+/// Render the generated `qf-client` help text.
 pub fn help_text() -> String {
     CliArgs::command().render_help().to_string()
 }
 
+/// Parse a supplied argument list into a help or run action.
+///
+/// This function does not touch a window or filesystem.  It validates option syntax and
+/// converts recognized values, but it does not verify that the map path exists or that a
+/// PK3 entry is present; map loading is performed separately by
+/// [`crate::content::LoadedMap::load`].
+///
+/// # Errors
+///
+/// Returns an error string for missing required values, unknown flags, flags in the wrong
+/// position, malformed triples or sizes, out-of-range FOV/sensitivity, or malformed trace
+/// frame limits.
 pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
     let raw: Vec<String> = args.into_iter().collect();
     if raw

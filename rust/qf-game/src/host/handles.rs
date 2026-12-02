@@ -6,17 +6,36 @@ use super::api::{ScriptResult, from_vec3};
 use super::core::{BorrowGuard, Core, CoreGuard};
 use rhai::{Dynamic, Engine, Map};
 
+/// Stable script-facing index for a player slot.
+///
+/// Handles become invalid only when a host has no matching slot. The numeric value is
+/// the player-slot index and is comparable to integers in Rhai.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlayerHandle(pub u8);
+pub struct PlayerHandle(
+    /// Stable player-slot index held by the script-facing handle.
+    pub u8,
+);
 
 /// A validated script-facing BSP entity lump index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EntHandle(pub usize);
+pub struct EntHandle(
+    /// Lump index in the host entity catalog.
+    pub usize,
+);
 
+/// Script-facing handle for a validated bomb-site index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SiteHandle(pub u8);
+pub struct SiteHandle(
+    /// Index of the bomb site in the host simulation.
+    pub u8,
+);
 
-/// Lightweight script handle whose target is installed by [`HostScope`].
+/// Lightweight Rhai handle that addresses the active [`crate::host::GameHost`].
+///
+/// The handle contains no target pointer or owned state. While a host hook or lifecycle
+/// call is executing, the host installs a thread-local core target so script functions
+/// can resolve this handle. The value must not be retained and used from Rust outside
+/// an active host hook scope.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Game;
 

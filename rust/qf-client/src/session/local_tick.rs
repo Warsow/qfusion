@@ -1,3 +1,9 @@
+//! Fixed-tick advancement for [`crate::session::LocalGameSession`].
+//!
+//! Each tick pushes movement and weapon input, advances the GameHost, collects
+//! simulation and script events, rewrites respawn and teleport view state, logs
+//! walk outcomes when requested, and commits elapsed-time remainder afterward.
+
 use std::time::Duration;
 
 use qf_math::{Vec3, ViewAngles};
@@ -51,6 +57,7 @@ impl LocalGameSession {
                 }
             };
             self.host.push_weapon_input(self.player, input);
+            self.push_opponent_idle_input();
             self.host.tick()?;
 
             for event in self.host.take_sim_events() {

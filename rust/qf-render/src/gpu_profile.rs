@@ -1,3 +1,16 @@
+//! GPU timestamp readback and rolling frame timing statistics.
+//!
+//! This module is available only with the crate's `profile` feature.  It uses
+//! three in-flight query slots so that a completed frame can be read back while
+//! the next frames are rendered.  World timestamps occupy query indices zero
+//! and one; HUD timestamps occupy indices two and three when the HUD pass opts
+//! into profiling.
+//!
+//! Profiling is disabled at construction time when the selected adapter does not
+//! expose [`wgpu::Features::TIMESTAMP_QUERY`].  When it is disabled, renderer
+//! code receives `None` from [`crate::gpu_profile::GpuProfiler::new`] and continues without GPU
+//! timestamp writes.
+
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -39,6 +52,13 @@ impl Rolling {
     }
 }
 
+/// Rotating GPU timestamp profiler for world and optional HUD render passes.
+///
+/// A slot represents one submitted frame's four possible timestamp queries.
+/// Call [`Self::begin_frame`], attach its returned slot to world
+/// and optionally HUD passes, encode resolution and copy, submit, then map and
+/// later wait for/read the slot.  The implementation may temporarily return no
+/// slot if all three readback buffers are still in flight.
 pub struct GpuProfiler {
     slots: Vec<Slot>,
     next: usize,
@@ -49,6 +69,12 @@ pub struct GpuProfiler {
 }
 
 impl GpuProfiler {
+    /// Creates a profiler if the adapter supports timestamp queries.
+    ///
+    /// The queue supplies the timestamp period used to convert raw GPU ticks
+    /// into milliseconds.  If `supported_features` lacks
+    /// [`wgpu::Features::TIMESTAMP_QUERY`], this method returns `None` and logs
+    /// the adapter limitation.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -91,6 +117,16 @@ impl GpuProfiler {
         })
     }
 
+    /// Acquires an available timestamp slot for a frame.
+    ///
+    /// Polling and readback harvesting may release older slots.  The return
+    /// value is an index valid only for this profiler and must be passed to
+    /// [`Self::world_timestamps`],
+    /// [`Self::hud_timestamps`],
+    /// [`Self::resolve_and_copy`],
+    /// [`Self::map_after_submit`], and
+    /// [`Self::wait_for_slot`].  Returns `None` while every
+    /// slot is pending or otherwise not yet available.
     pub fn begin_frame(&mut self, device: &wgpu::Device) -> Option<usize> {
         if let Err(error) = device.poll(wgpu::PollType::Poll) {
             tracing::warn!(target: "qf_render::gpu", %error, "GPU timestamp poll failed");
@@ -111,6 +147,14 @@ impl GpuProfiler {
         None
     }
 
+    /// Returns timestamp writes for the beginning and end of the world pass.
+    ///
+    /// The returned values use query indices zero and one of `slot`.  `slot`
+    /// should have come from [`Self::begin_frame`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is not a valid index for this profiler's slots.
     pub fn world_timestamps(&self, slot: usize) -> wgpu::RenderPassTimestampWrites<'_> {
         wgpu::RenderPassTimestampWrites {
             query_set: &self.slots[slot].query_set,
@@ -119,6 +163,16 @@ impl GpuProfiler {
         }
     }
 
+    /// Returns timestamp writes for the beginning and end of the HUD pass.
+    ///
+    /// Calling this method marks the slot as having a HUD pass, causing
+    /// [`Self::resolve_and_copy`] to resolve all four query
+    /// indices instead of only the world pair.  `slot` should be active from
+    /// [`Self::begin_frame`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is not a valid index for this profiler's slots.
     pub fn hud_timestamps(&mut self, slot: usize) -> wgpu::RenderPassTimestampWrites<'_> {
         self.slots[slot].hud_queried = true;
         wgpu::RenderPassTimestampWrites {
@@ -128,6 +182,15 @@ impl GpuProfiler {
         }
     }
 
+    /// Resolves this frame's timestamp queries and copies them to its readback buffer.
+    ///
+    /// This appends GPU commands to `encoder` and must be called before
+    /// submitting the encoder.  It resolves only the world pair unless
+    /// [`Self::hud_timestamps`] was called for `slot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is not a valid index for this profiler's slots.
     pub fn resolve_and_copy(&self, encoder: &mut wgpu::CommandEncoder, slot: usize) {
         let slot = &self.slots[slot];
         let count = if slot.hud_queried { 4 } else { 2 };
@@ -135,6 +198,15 @@ impl GpuProfiler {
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, QUERY_BYTES);
     }
 
+    /// Requests asynchronous CPU readback after the frame submission completes.
+    ///
+    /// The slot becomes pending immediately and is promoted to ready or failed
+    /// by the asynchronous map callback.  Call this after submitting the encoder
+    /// that contains the resolve/copy commands.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is not a valid index for this profiler's slots.
     pub fn map_after_submit(&self, slot: usize) {
         let slot = &self.slots[slot];
         let state = Arc::clone(&slot.state);
@@ -153,6 +225,15 @@ impl GpuProfiler {
             });
     }
 
+    /// Blocks until a pending slot is no longer pending and harvests completed samples.
+    ///
+    /// Polling waits indefinitely for device work.  If the wait or readback fails,
+    /// the slot is released and a warning is emitted.  Completed world and optional
+    /// HUD durations are added to the profiler's rolling statistics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is not a valid index for this profiler's slots.
     pub fn wait_for_slot(&mut self, device: &wgpu::Device, slot: usize) {
         while self.slots[slot].state.load(Ordering::Acquire) == STATE_PENDING {
             if let Err(error) = device.poll(wgpu::PollType::Wait {

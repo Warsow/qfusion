@@ -1,4 +1,8 @@
-//! HUD dictionary parsing and script-event extraction for local sessions.
+//! Script-HUD synchronization and script-event extraction for local sessions.
+//!
+//! This module translates the GameHost's bomb HUD dictionary and Freeplay
+//! `"can_shoot"` value into client data, and converts script game events into
+//! spawn, explosion, kill, and announcement queues consumed by a frame step.
 
 use std::collections::BTreeMap;
 

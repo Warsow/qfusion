@@ -5,18 +5,46 @@ use qf_math::{Vec3, ViewAngles};
 
 use qf_content::bsp::entities::Entity;
 
+/// Fixed movement update rate used by noclip and walking APIs.
+///
+/// Each complete tick represents 8 milliseconds; the complement of
+/// [`TICK_DURATION`] in a full second is 125 updates.
 pub const TICK_RATE_HZ: u32 = 125;
+
+/// Duration of one fixed movement tick.
+///
+/// Frame accumulators consume whole multiples of this 8 ms duration and retain
+/// the remainder for the next call. Equal total elapsed time produces the same
+/// tick count regardless of frame grouping; matching state also requires the
+/// same per-tick inputs.
 pub const TICK_DURATION: Duration = Duration::from_millis(8);
+
+/// Horizontal and full 3D noclip travel speed, in world units per second.
 pub const NOCLIP_SPEED: f32 = 320.0;
 
+/// Collision-free player pose used by noclip mode.
+///
+/// The position is in engine world units and view angles are public API degrees.
+/// Switching into noclip mode converts a walking pose to this representation;
+/// noclip itself performs no BSP or entity collision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoclipPlayer {
+    /// Current collision-free origin in engine world units.
     pub position: Vec3,
-    /// Pitch, yaw, and roll in degrees.
+    /// Pitch, yaw, and roll in public view degrees.
     pub view_angles: ViewAngles,
 }
 
 impl NoclipPlayer {
+    /// Selects a map spawn entity and constructs a noclip player at that pose.
+    ///
+    /// Spawn classes are tried in this order: `info_player_deathmatch`,
+    /// `info_player_start`, `team_CTF_alphaspawn`, then
+    /// `team_CTF_betaspawn`. Within each class, the first entity with a finite
+    /// parsable `origin` and valid angle fields is used. An `angles` key takes
+    /// precedence; otherwise `angle` supplies yaw and the other angles are zero.
+    ///
+    /// Returns [`SpawnError::NoSpawnPoint`] when no usable entity exists.
     pub fn spawn(entities: &[Entity]) -> Result<Self, SpawnError> {
         let spawn = [
             "info_player_deathmatch",
@@ -47,6 +75,16 @@ impl NoclipPlayer {
         })
     }
 
+    /// Advances the noclip pose by exactly one [`TICK_DURATION`] (8 ms).
+    ///
+    /// Forward, right, and up inputs are clamped to `[-1, 1]` and combined in
+    /// the view basis. If the combined vector exceeds unit length, it is
+    /// normalized so the tick travels at [`NOCLIP_SPEED`] for 8 ms; partial
+    /// inputs (`length <= 1`) retain their fraction of that tick distance.
+    /// A stationary or cancelled wish vector leaves position unchanged.
+    /// The angle is normalized and stored even if no movement occurs. The method
+    /// validates command components and angles before mutating the player,
+    /// returning [`StepError::NonFiniteInput`] when any are non-finite.
     pub fn step(&mut self, command: PlayerCommand) -> Result<(), StepError> {
         command.validate()?;
 
@@ -65,11 +103,20 @@ impl NoclipPlayer {
     }
 }
 
+/// One fixed-tick noclip movement command.
+///
+/// The three axes are normalized command magnitudes rather than world-space
+/// distances. Values outside `[-1, 1]` are clamped by [`NoclipPlayer::step`].
+/// Angles are public view degrees and are normalized each tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerCommand {
+    /// Forward axis, clamped to `[-1, 1]`; positive follows the view forward basis.
     pub forward: f32,
+    /// Right axis, clamped to `[-1, 1]`; positive follows the view right basis.
     pub right: f32,
+    /// Up axis, clamped to `[-1, 1]`; positive follows the view up basis.
     pub up: f32,
+    /// Pitch, yaw, and roll used for both the movement basis and the next pose.
     pub view_angles: ViewAngles,
 }
 
@@ -87,8 +134,10 @@ impl PlayerCommand {
     }
 }
 
+/// Error selecting a spawn point for [`NoclipPlayer::spawn`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpawnError {
+    /// No supported player-spawn entity with a valid origin and angles exists.
     NoSpawnPoint,
 }
 
@@ -102,10 +151,18 @@ impl fmt::Display for SpawnError {
 
 impl std::error::Error for SpawnError {}
 
+/// Error from one noclip step or fixed-frame accumulation.
+///
+/// Validation happens before state mutation where possible. `ElapsedTimeOverflow`
+/// and `TooManyTicks` are frame-accumulator failures; `NonFiniteInput` is also
+/// reported for direct [`NoclipPlayer::step`] calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepError {
+    /// A command axis or view-angle component is NaN or infinite.
     NonFiniteInput,
+    /// Adding elapsed frame time to the accumulated remainder overflowed `Duration`.
     ElapsedTimeOverflow,
+    /// The elapsed duration contains more 8 ms ticks than `usize` can represent.
     TooManyTicks,
 }
 
@@ -121,6 +178,11 @@ impl fmt::Display for StepError {
 
 impl std::error::Error for StepError {}
 
+/// Fixed 125 Hz accumulator for a collision-free [`NoclipPlayer`].
+///
+/// Elapsed durations are partitioned into complete 8 ms ticks. Remainder time
+/// is retained between calls, and no wall-clock sleep or rendering frame cadence
+/// is used. The stored player is mutated only for successfully processed ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixedStepSimulation {
     player: NoclipPlayer,
@@ -128,6 +190,7 @@ pub struct FixedStepSimulation {
 }
 
 impl FixedStepSimulation {
+    /// Starts fixed-step simulation with `player` and an empty elapsed remainder.
     pub fn new(player: NoclipPlayer) -> Self {
         Self {
             player,
@@ -135,10 +198,54 @@ impl FixedStepSimulation {
         }
     }
 
+    /// Returns the player currently owned by this fixed-step simulation.
     pub fn player(&self) -> &NoclipPlayer {
         &self.player
     }
 
+    /// Accumulates `elapsed` and advances exactly one 8 ms tick for each complete interval.
+    ///
+    /// The command is the same for every complete tick in this call. Its axes and
+    /// angles are validated once before accumulation or mutation. The retained
+    /// remainder is updated after all ticks complete. Returns the number of
+    /// ticks consumed, which is zero when `elapsed` is shorter than 8 ms.
+    ///
+    /// # Errors
+    ///
+    /// [`StepError::NonFiniteInput`] is returned for a non-finite command.
+    /// [`StepError::ElapsedTimeOverflow`] is returned when the remainder plus
+    /// elapsed cannot be represented, and [`StepError::TooManyTicks`] is returned
+    /// when the resulting tick count cannot fit in `usize`.
+    ///
+    /// # Example
+    ///
+    /// Sixteen milliseconds consume two fixed ticks and leave no remainder.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use qf_math::{Vec3, ViewAngles};
+    /// use qf_sim::movement::player::{
+    ///     FixedStepSimulation, NoclipPlayer, PlayerCommand,
+    /// };
+    ///
+    /// let player = NoclipPlayer {
+    ///     position: Vec3::ZERO,
+    ///     view_angles: ViewAngles::ZERO,
+    /// };
+    /// let mut fixed = FixedStepSimulation::new(player);
+    /// let ticks = fixed
+    ///     .advance_frame(
+    ///         Duration::from_millis(16),
+    ///         PlayerCommand {
+    ///             forward: 1.0,
+    ///             ..PlayerCommand::default()
+    ///         },
+    ///     )
+    ///     .expect("valid command");
+    ///
+    /// assert_eq!(ticks, 2);
+    /// assert!(fixed.player().position[0] > 0.0);
+    /// ```
     pub fn advance_frame(
         &mut self,
         elapsed: Duration,

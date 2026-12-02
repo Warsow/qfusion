@@ -1,6 +1,6 @@
 # Game Audio Architecture
 
-Audio is split across three crates so gameplay simulation stays completely device-free and deterministic while real-time mixing runs without locks or allocations on the audio thread:
+Audio is split across three crates so gameplay simulation stays device-free and deterministic while real-time mixing uses a lock-free command queue and preallocated callback buffers:
 
 ```text
 qf-sim::sound (pure descriptors)
@@ -39,8 +39,8 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 ## Audio Engine (`qf-audio`)
 
 - **Decoding (`decode.rs`)**: Decodes WAV (8/16/24/32-bit PCM and float, mono/stereo) and Ogg Vorbis (`lewton`) into normalized `f32` sample buffers.
-- **Caching (`cache.rs`)**: `SoundCache<S: SoundSource>` resolves paths with legacy extension probing (explicit `.ogg`/`.wav` tried first then swapped; extensionless names try `.ogg` then `.wav`). Both loaded `Arc<Buffer>`s and `SoundError`s (`NotFound`, `Decode`) are cached permanently: missing assets never trigger repeated disk/zip lookups, and keeping `Arc<Buffer>` alive in the cache guarantees the real-time audio thread never drops the last reference or deallocates memory.
-- **Spatialization (`spatial.rs`)**: Implements legacy OpenAL `AL_INVERSE_DISTANCE_CLAMPED` attenuation (`ref_distance = 250.0`, `max_distance = 8000.0`, `gain = ref / (ref + rolloff * (clamp(d, ref, max) - ref))`) and equal-power stereo panning from the listener's right vector (`Listener::from_yaw`).
+- **Caching (`cache.rs`)**: `SoundCache<S: SoundSource>` resolves paths with legacy extension probing (explicit `.ogg`/`.wav` tried first then swapped; extensionless names try `.ogg` then `.wav`). Loaded `Arc<Buffer>`s and `SoundError`s (`NotFound`, `Decode`) are cached for the cache's lifetime. To avoid buffer deallocation on the audio thread, direct mixer users must retain another `Arc` until queued commands and voices have finished.
+- **Spatialization (`spatial.rs`)**: Implements legacy OpenAL `AL_INVERSE_DISTANCE_CLAMPED` attenuation (`ref_distance = 250.0`, `max_distance = 8000.0`, `gain = ref / (ref + rolloff * (clamp(d, ref, max) - ref))`) and cosine-shaped stereo panning from the listener's right vector (`Listener::from_yaw`).
 - **Real-time Mixer & Device (`mixer.rs`, `device.rs`)**:
   - Preallocates **128 voices** with priority tiers (`Ambient < Loop < OneShot < Local < Stream`); when full, steals the lowest-priority (then oldest) voice.
   - Supports looping, pitch scaling, linear resampling to the output device's sample rate, per-block gain smoothing ramps, click-free stop fade-outs, and output clamping across `cpal` `f32`/`i16`/`u16` streams (mono, stereo, or multi-channel front pair).

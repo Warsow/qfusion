@@ -1,4 +1,9 @@
-//! Unified active session variants.
+//! Unified active-session variants.
+//!
+//! [`crate::session::ActiveSession`] is the enum used to wrap the local session implementation
+//! behind one client-session type. It currently has a [`crate::session::ActiveSession::Local`]
+//! variant and delegates the [`ClientSession`]
+//! operations and solid traces to that contained session.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +22,9 @@ use crate::session::types::{
     SessionStepOutput, SpectatorMode,
 };
 
+/// Wrapper for the currently supported active client session implementations.
 pub enum ActiveSession {
+    /// A session backed by an embedded [`crate::session::LocalGameSession`].
     Local(Box<LocalGameSession>),
 }
 
@@ -34,6 +41,12 @@ impl ActiveSession {
         }
     }
 
+    /// Traces a box from `start` to `end` against the contained local session.
+    ///
+    /// `mins` and `maxs` are the collision box bounds and are expressed in the
+    /// same simulation coordinate system as the trace positions. The returned
+    /// [`qf_sim::movement::pmove::PmTrace`] describes the first solid hit (or
+    /// the end position if nothing blocks the sweep).
     pub fn trace_solid(
         &self,
         start: qf_math::Vec3,

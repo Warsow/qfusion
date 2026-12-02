@@ -1,12 +1,32 @@
 //! Real-time mixer: voices, priorities, looping, resampling and spatial gains.
 //!
-//! [`Mixer`] is owned by the audio callback. Everything it needs arrives through a
-//! lock-free single-producer ring buffer of [`Command`]s sent by the [`MixerHandle`]; the
-//! callback itself never locks, allocates or frees memory.
+//! [`crate::mixer::Mixer`] is owned by the audio callback or an offline renderer. Everything it needs
+//! arrives through a lock-free single-producer ring buffer of [`crate::mixer::Command`]s sent by the
+//! [`crate::mixer::MixerHandle`]. Rendering uses fixed voice slots and caller-owned output
+//! buffers. [`crate::mixer::Mixer::render`] also drains pending commands, so command changes
+//! become visible at the beginning of the next render call.
 //!
-//! Buffers are shared as `Arc<Buffer>`. The sound cache keeps a reference for as long as
-//! the buffer may be playing, so a voice finishing inside the callback never drops the
-//! last reference.
+//! Buffers are shared as `Arc<Buffer>`. A live sound cache retains its successful
+//! entries, but direct mixer users must retain another reference until commands
+//! and voices finish if deallocation must not occur on the rendering thread.
+//!
+//! # Voice lifecycle
+//!
+//! A play command is accepted only if the buffer has at least one frame and the
+//! pitch is finite and positive. A voice receives one of the fixed
+//! [`crate::mixer::MAX_VOICES`] slots. Channel replacement, free slots, and legacy priority
+//! allocation are checked in that order. One-shot voices finish after their source
+//! position reaches the end; looping voices wrap by source-frame position. A stop
+//! command marks a voice to stop and its gains move to zero over the next render;
+//! [`crate::mixer::Mixer::render`] removes it once rendered.
+//!
+//! # Output contract
+//!
+//! [`crate::mixer::Mixer::render`] always fills the supplied slice and expects interleaved
+//! stereo `f32` samples: left, right, left, right. Complete pairs are rendered;
+//! an odd trailing sample is zeroed rather than rendered. Every output sample is
+//! passed through `f32::clamp(-1.0, 1.0)`; `NaN` remains `NaN`. Even an empty
+//! or no-pair slice first drains pending commands, then updates the active-voice counter.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,11 +36,17 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::spatial::{Listener, spatial_gains};
 
-/// Same voice limit as the legacy `MAX_SRC`.
+/// Maximum concurrently active mixer voices.
+///
+/// This is the legacy `MAX_SRC` limit. The fixed voice table lets allocation and
+/// rendering avoid heap growth in the callback.
 pub const MAX_VOICES: usize = 128;
 const COMMAND_CAPACITY: usize = 512;
 
-/// Lock-free audio runtime counters shared by the mixer and its control side.
+/// Lock-free runtime counters shared by the mixer and its control-side handle.
+///
+/// Counters use relaxed atomic loads and updates. [`Self::snapshot`] is a cheap
+/// observation and is not a transactional view of simultaneously changing fields.
 #[derive(Debug, Default)]
 pub struct AudioStats {
     active_voices: AtomicU64,
@@ -31,6 +57,12 @@ pub struct AudioStats {
 }
 
 impl AudioStats {
+    /// Loads a point-in-time snapshot of all runtime counters.
+    ///
+    /// Loads use relaxed atomic ordering; callers should treat the fields as
+    /// independently observed values rather than a transaction. `callback_count`
+    /// and `peak_callback_duration` require callback timing to have been
+    /// recorded by the owning output stream.
     pub fn snapshot(&self) -> AudioStatsSnapshot {
         AudioStatsSnapshot {
             active_voices: self.active_voices.load(Ordering::Relaxed),
@@ -53,85 +85,177 @@ impl AudioStats {
 /// An audio runtime snapshot composed from lock-free relaxed atomic loads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AudioStatsSnapshot {
+    /// Number of mixer voice slots currently occupied.
     pub active_voices: u64,
+    /// Number of play commands rejected when priority and serial allocation found no replaceable slot.
     pub dropped_voices: u64,
+    /// Number of control-ring pushes rejected because the command queue was full.
     pub dropped_commands: u64,
+    /// Number of output-callback timings recorded.
     pub callback_count: u64,
+    /// Largest callback duration observed, or zero if no callback was recorded.
     pub peak_callback_duration: Duration,
 }
 
-/// Immutable decoded sound shared between the cache and playing voices.
+/// Decoded sound data shared between the cache and one or more mixer voices.
+///
+/// Instances are normally created by a [`crate::cache::SoundCache`] and wrapped
+/// in `Arc<Buffer>`. Callers should not mutate a buffer through public fields while
+/// it is being shared with a mixer; the type itself does not hide its fields.
+/// `channels` is expected to be one or two and `samples`
+/// is interleaved in source-channel order.
 #[derive(Debug)]
 pub struct Buffer {
+    /// Source path or diagnostic name associated with the decoded buffer.
     pub name: String,
+    /// Source sample rate in samples per second.
     pub sample_rate: u32,
+    /// Interleaved channel count, normally 1 for mono or 2 for stereo.
     pub channels: u16,
+    /// Interleaved decoded samples owned by this buffer.
     pub samples: Box<[f32]>,
 }
 
 impl Buffer {
+    /// Returns the number of complete frames in the buffer.
+    ///
+    /// A frame is `channels` samples. The divisor is clamped to at least one;
+    /// this does not validate the channel count for playback.
     pub fn frames(&self) -> usize {
         self.samples.len() / usize::from(self.channels.max(1))
     }
 
+    /// Returns source-duration in seconds, computed from frames and sample rate.
+    ///
+    /// A zero or otherwise directly constructed sample rate is treated as `1`
+    /// only for this duration calculation, preventing division by zero.
     pub fn duration_secs(&self) -> f32 {
         self.frames() as f32 / self.sample_rate.max(1) as f32
     }
 }
 
+/// Stable identifier for a mixer voice and loop/tracking association.
+///
+/// IDs are opaque to the mixer. [`MixerHandle::next_voice_id`] allocates them
+/// by wrapping a monotonically advanced `u32`; user-created values are accepted
+/// but must be consistent when stopping or updating voices.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct VoiceId(pub u32);
+pub struct VoiceId(
+    /// Wrapped numeric identifier carried by mixer commands.
+    pub u32,
+);
 
 /// Legacy source priorities (`SRCPRI_*`): a new sound may only displace a voice of lower
 /// priority, or an older one of equal priority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Priority {
+    /// Lowest-priority environmental or ambient voice.
     Ambient = 0,
+    /// Looping voice, above ambient and below one-shot voices.
     Loop = 1,
+    /// Standard world or effect one-shot voice.
     OneShot = 2,
+    /// Local player-facing one-shot voice.
     Local = 3,
+    /// Highest legacy stream priority.
     Stream = 4,
 }
 
+/// Position and gain mode for a playing voice.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placement {
-    /// Centered at full gain.
+    /// Centered at full gain in left and right channels.
+    ///
+    /// Local placement bypasses listener distance and pan and is not
+    /// spatially attenuated. Stereo source channels remain separate.
     Local,
+    /// Positioned in world coordinates with legacy distance attenuation.
     World {
+        /// World-space source position in `[x, y, z]` form.
         origin: [f32; 3],
+        /// Legacy attenuation/rolloff value used by the spatial gain formula.
+        ///
+        /// A value less than or equal to zero is treated by the mixer as
+        /// centered full gain, with no distance or lateral effect.
         rolloff: f32,
     },
 }
 
+/// Complete parameters captured when a play command starts a voice.
+///
+/// The mixer validates only the buffer frame count and pitch. It does not clamp
+/// `volume` or sanitize placement or channel values on a direct play command,
+/// although higher-level [`crate::system::AudioSystem`] calls clamp event volume
+/// and master-volume commands are clamped by the mixer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayParams {
+    /// Identifier used for later update and stop commands.
     pub id: VoiceId,
+    /// Legacy allocation priority used if all fixed voice slots are occupied.
     pub priority: Priority,
+    /// Local or world gain and positioning mode.
     pub placement: Placement,
+    /// Base voice gain multiplied by the mixer master gain.
     pub volume: f32,
+    /// Source playback multiplier. It must be finite and greater than zero.
     pub pitch: f32,
+    /// Whether source-frame position wraps to zero after the final frame.
     pub looping: bool,
-    /// `(entity, channel)`; a new voice replaces the one with the same key.
+    /// Optional `(entity, channel)` replacement key.
+    ///
+    /// Channel zero disables replacement. A nonzero channel replaces an existing
+    /// voice carrying the same `(entity, channel)`, before free-slot and priority
+    /// allocation is considered.
     pub channel_key: Option<(u32, u8)>,
 }
 
+/// Control command sent from a [`MixerHandle`] to a [`Mixer`].
+///
+/// Commands are queued in a fixed ring and drain at the start of
+/// [`Mixer::render`]. They are not applied synchronously by [`MixerHandle::send`].
 pub enum Command {
+    /// Starts a voice with a shared decoded buffer and complete parameters.
+    ///
+    /// The play is ignored if `buffer.frames()` is zero or
+    /// `params.pitch` is not finite and positive. A full voice table can reject
+    /// the voice through priority allocation and increment `dropped_voices`.
     Play {
+        /// Shared decoded sound data.
         buffer: Arc<Buffer>,
+        /// Voice identity, priority, position, gain, pitch, and channel settings.
         params: PlayParams,
     },
+    /// Updates the placement and voice volume of a matching, non-stopping voice.
+    ///
+    /// The volume is clamped to `0.0..=1.0` when the command is drained.
     Update {
+        /// Identifier of the voice to update.
         id: VoiceId,
+        /// New local or world placement.
         placement: Placement,
+        /// New voice volume, clamped when applied.
         volume: f32,
     },
+    /// Begins stopping the voice carrying `VoiceId`.
+    ///
+    /// The gain is moved toward silence and the slot is removed by a later render.
     Stop(VoiceId),
+    /// Begins stopping every currently occupied mixer voice.
     StopAll,
+    /// Replaces the listener used for world spatialization.
     SetListener(Listener),
+    /// Replaces the mixer master gain with the supplied value.
+    ///
+    /// The mixer clamps the value to `0.0..=4.0` when it drains this command.
     SetMasterVolume(f32),
 }
 
-/// Control-side endpoint. Cheap to call from the game thread; never blocks.
+/// Control-side endpoint for one mixer.
+///
+/// A handle pushes commands into a fixed 512-entry, single-producer ring buffer
+/// and returns immediately for each push. It never waits for audio callbacks,
+/// locks the mixer, or allocates a decoded buffer. It is intended for the game
+/// or control thread; the matching [`Mixer`] is used for rendering.
 pub struct MixerHandle {
     producer: Producer<Command>,
     next_id: u32,
@@ -139,12 +263,24 @@ pub struct MixerHandle {
 }
 
 impl MixerHandle {
+    /// Allocates the next wrapping numeric [`VoiceId`].
+    ///
+    /// The first handle-created identifier is `1`; the internal counter advances
+    /// with wrapping addition and is therefore reusable after `u32::MAX`.
     pub fn next_voice_id(&mut self) -> VoiceId {
         self.next_id = self.next_id.wrapping_add(1);
         VoiceId(self.next_id)
     }
 
-    /// Returns `false` (and counts the loss) when the queue is full.
+    /// Attempts to queue one [`Command`] without blocking.
+    ///
+    /// Returns `true` if the fixed ring accepted the command. Returns `false` if
+    /// the ring is full; a failed push is counted in
+    /// [`AudioStatsSnapshot::dropped_commands`] and is not applied to the mixer.
+    ///
+    /// Sending a play or stop command does not wait for voice allocation or
+    /// callback rendering. Only successful queue entries are observed by
+    /// [`Mixer::render`].
     pub fn send(&mut self, command: Command) -> bool {
         let ok = self.producer.push(command).is_ok();
         if !ok {
@@ -153,10 +289,15 @@ impl MixerHandle {
         ok
     }
 
+    /// Returns the cumulative number of commands rejected by the full ring.
     pub fn dropped_commands(&self) -> u64 {
         self.stats.dropped_commands.load(Ordering::Relaxed)
     }
 
+    /// Returns a point-in-time snapshot of counters shared with the mixer handle.
+    ///
+    /// Field values use relaxed atomic loads and should be interpreted as an
+    /// observation rather than a transaction across several fields.
     pub fn stats(&self) -> AudioStatsSnapshot {
         self.stats.snapshot()
     }
@@ -178,6 +319,16 @@ struct Voice {
     stopping: bool,
 }
 
+/// Real-time or offline voice renderer and command consumer.
+///
+/// A mixer owns a fixed table of at most [`MAX_VOICES`] voices, a consumer end
+/// of the command ring, the listener and master gain, and shared runtime
+/// counters. Its intended owner performs successive [`Self::render`] calls.
+///
+/// Rendering linearly interpolates mono/stereo source frames, resamples using
+/// source and destination rates plus pitch, sums active voices, applies a
+/// per-frame gain ramp, clamps the final stereo samples, and removes finished or
+/// stopping voices.
 pub struct Mixer {
     sample_rate: u32,
     consumer: Consumer<Command>,
@@ -188,7 +339,34 @@ pub struct Mixer {
     stats: Arc<AudioStats>,
 }
 
-/// Creates the control handle and the mixer that renders what the handle queues.
+/// Creates a control [`MixerHandle`] and the [`Mixer`] that consumes its commands.
+///
+/// `sample_rate` becomes the mixer destination sample rate and is used with each
+/// buffer's source rate and pitch to calculate the source-frame step. Pass the
+/// intended output or offline render rate; the mixer does not validate or
+/// normalize this value. The returned pair starts with:
+///
+/// - one 512-entry command ring,
+/// - [`MAX_VOICES`] unoccupied voice slots,
+/// - master gain `1.0`,
+/// - the default listener,
+/// - shared zeroed runtime counters,
+/// - a handle whose next identifier is `1`.
+///
+/// # Device-free example
+///
+/// ```
+/// use qf_audio::mixer;
+///
+/// let (mut handle, mut mixer) = mixer::create(48_000);
+/// assert_eq!(mixer.sample_rate(), 48_000);
+/// assert_eq!(mixer.active_voices(), 0);
+///
+/// let mut stereo = [1.0_f32; 2];
+/// mixer.render(&mut stereo);
+/// assert_eq!(stereo, [0.0, 0.0]);
+/// assert_eq!(handle.stats().active_voices, 0);
+/// ```
 pub fn create(sample_rate: u32) -> (MixerHandle, Mixer) {
     let (producer, consumer) = RingBuffer::new(COMMAND_CAPACITY);
     let stats = Arc::new(AudioStats::default());
@@ -226,19 +404,33 @@ fn target_gains(voice: &Voice, listener: &Listener, master: f32) -> (f32, f32) {
 }
 
 impl Mixer {
+    /// Returns the destination sample rate supplied to [`create`].
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
+    /// Returns the number of voice slots currently occupied.
+    ///
+    /// This includes a voice marked by `Stop` or `StopAll` until the next render
+    /// removes it. It does not include play commands still waiting in the ring.
     pub fn active_voices(&self) -> usize {
         self.voices.iter().flatten().count()
     }
 
-    /// Voices that could not be started because everything playing outranked them.
+    /// Returns the cumulative number of voices rejected by the priority allocator.
+    ///
+    /// This counter increases only when a play command finds no free slot and no
+    /// occupied voice that the new priority or serial age can replace after
+    /// channel-key and free-slot allocation. Empty
+    /// buffers and invalid pitches are ignored without incrementing it.
     pub fn dropped_voices(&self) -> u64 {
         self.stats.dropped_voices.load(Ordering::Relaxed)
     }
 
+    /// Returns a point-in-time snapshot of counters shared with the control handle.
+    ///
+    /// Field values use relaxed atomic loads and should not be assumed to form a
+    /// transaction across several counters.
     pub fn stats(&self) -> AudioStatsSnapshot {
         self.stats.snapshot()
     }
@@ -336,7 +528,32 @@ impl Mixer {
         self.voices[slot] = Some(voice);
     }
 
-    /// Renders `out.len() / 2` stereo frames (interleaved) into `out`.
+    /// Drains pending commands and renders interleaved stereo PCM into `out`.
+    ///
+    /// The first `out.len() / 2` complete frames are replaced with mixed output:
+    /// left and right samples occupy adjacent elements. Pending commands are
+    /// drained before voice processing. Mono buffers are duplicated to both
+    /// channels; local stereo buffers retain separate channels; world stereo
+    /// buffers are downmixed to mono before spatial gain. Voice source frames
+    /// are linearly interpolated and advanced according to source rate,
+    /// destination rate, and pitch.
+    ///
+    /// The output is cleared before mixing and each final sample is passed
+    /// through `f32::clamp(-1.0, 1.0)`; `NaN` remains `NaN`. An odd trailing
+    /// element is left zero. Empty or no-pair output
+    /// still drains commands and updates the active-voice snapshot. Finished
+    /// one-shots and stopping voices release their voice slots during this call.
+    ///
+    /// # Device-free example
+    ///
+    /// ```
+    /// use qf_audio::mixer;
+    ///
+    /// let (_handle, mut mixer) = mixer::create(48_000);
+    /// let mut stereo = [1.0_f32; 4];
+    /// mixer.render(&mut stereo);
+    /// assert_eq!(stereo, [0.0, 0.0, 0.0, 0.0]);
+    /// ```
     pub fn render(&mut self, out: &mut [f32]) {
         self.drain_commands();
         out.fill(0.0);

@@ -1,8 +1,9 @@
 //! Crosshair HUD element: a centred cross, dot or cross + dot drawn from plain rectangles.
 //!
-//! Placement, scale, colour and visibility come from the element's [`ElementLayout`]
+//! Placement, scale, colour and visibility come from the element's
+//! [`crate::hud::layout::ElementLayout`]
 //! (`elements.crosshair`); the shape (style, arm length, thickness, gap) lives in
-//! [`CrosshairShape`] (`[crosshair]` in `hud.toml`). Sizes are logical pixels, multiplied by the
+//! [`crate::hud::crosshair::CrosshairShape`] (`[crosshair]` in `hud.toml`). Sizes are logical pixels, multiplied by the
 //! layout scale and the window DPI scale.
 
 use serde::{Deserialize, Serialize};
@@ -10,17 +11,37 @@ use serde::{Deserialize, Serialize};
 use crate::hud::layout::{self, ElementLayout, HudLayout};
 use qf_render::canvas::{Canvas, Rect, Screen};
 
+/// Default RGBA colour used when the crosshair element has no layout colour override.
+///
+/// Components are normalized floating-point values: the default is a bright green with full
+/// opacity.
 pub const DEFAULT_COLOR: [f32; 4] = [0.3, 1.0, 0.3, 1.0];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Geometric style of the fallback crosshair.
+///
+/// TOML serializes variants as `cross`, `dot`, and `cross_dot`.
 pub enum CrosshairStyle {
+    /// Four arms extending outward from a central gap.
     Cross,
+    /// A solid square dot at the exact screen centre.
     Dot,
+    /// A cross and a solid centre dot together.
     CrossDot,
 }
 
 impl CrosshairStyle {
+    /// Advances to the next style in cyclic order: cross, dot, cross+dot.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use qf_client::hud::crosshair::CrosshairStyle;
+    ///
+    /// assert_eq!(CrosshairStyle::Cross.next(), CrosshairStyle::Dot);
+    /// assert_eq!(CrosshairStyle::CrossDot.next(), CrosshairStyle::Cross);
+    /// ```
     pub fn next(self) -> Self {
         match self {
             Self::Cross => Self::Dot,
@@ -29,6 +50,7 @@ impl CrosshairStyle {
         }
     }
 
+    /// Returns a stable display label for menu and customization UI.
     pub fn name(self) -> &'static str {
         match self {
             Self::Cross => "CROSS",
@@ -40,7 +62,12 @@ impl CrosshairStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+/// Crosshair geometry independent of screen/DPI scale.
+///
+/// `size`, `thickness`, and `gap` use logical pixels. They are multiplied by the element layout
+/// scale and viewport [`qf_render::canvas::Screen::scale`] when the fallback crosshair is drawn.
 pub struct CrosshairShape {
+    /// Whether arms, a centre dot, or both are drawn.
     pub style: CrosshairStyle,
     /// Length of each arm in logical pixels.
     pub size: f32,
@@ -51,11 +78,35 @@ pub struct CrosshairShape {
 }
 
 impl CrosshairShape {
+    /// Maximum accepted arm length, in logical pixels.
     pub const MAX_SIZE: f32 = 64.0;
+    /// Maximum accepted line and dot thickness, in logical pixels.
     pub const MAX_THICKNESS: f32 = 16.0;
+    /// Maximum accepted centre gap, in logical pixels.
     pub const MAX_GAP: f32 = 64.0;
 
-    /// Replaces non-finite values and clamps to the supported ranges.
+    /// Replaces non-finite values with defaults and clamps dimensions to supported ranges.
+    ///
+    /// Arm length is limited to `1.0..=64.0`, thickness to `1.0..=16.0`, and centre gap to
+    /// `0.0..=64.0`, all in logical pixels. This keeps hand-edited TOML values from creating
+    /// NaN geometry or an unbounded crosshair.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use qf_client::hud::crosshair::CrosshairShape;
+    ///
+    /// let shape = (CrosshairShape {
+    ///     size: 100.0,
+    ///     thickness: 100.0,
+    ///     gap: -1.0,
+    ///     ..CrosshairShape::default()
+    /// }).sanitized();
+    ///
+    /// assert_eq!(shape.size, CrosshairShape::MAX_SIZE);
+    /// assert_eq!(shape.thickness, CrosshairShape::MAX_THICKNESS);
+    /// assert_eq!(shape.gap, 0.0);
+    /// ```
     pub fn sanitized(mut self) -> Self {
         let default = Self::default();
         let fix =
@@ -78,17 +129,27 @@ impl Default for CrosshairShape {
     }
 }
 
-/// Side in pixels of the square box the crosshair occupies (its widest style).
+/// Computes the side length of the square allocation box for a crosshair.
+///
+/// The result is in viewport pixels after combining shape dimensions, layout scale, and
+/// [`qf_render::canvas::Screen::scale`]. It uses the wider of the arm extent and the thickness,
+/// then doubles the extent so the box is centred around the crosshair origin.
 pub fn box_size(shape: &CrosshairShape, layout_scale: f32, screen_scale: f32) -> f32 {
     2.0 * (shape.gap + shape.size).max(shape.thickness) * layout_scale * screen_scale
 }
 
+/// Stateful fallback crosshair renderer.
+///
+/// The shape and visibility/anchor are copied from [`HudLayout`] when [`Crosshair::set_layout`]
+/// is called. The crosshair remains centre-pinned even if the layout map contains an off-centre
+/// anchor. Drawing appends one outline rectangle and one fill rectangle per geometric part.
 pub struct Crosshair {
     layout: ElementLayout,
     shape: CrosshairShape,
 }
 
 impl Crosshair {
+    /// Creates a fallback crosshair with the default shape and centre-pinned layout.
     pub fn new() -> Self {
         Self {
             layout: HudLayout::default_for(layout::CROSSHAIR),
@@ -96,11 +157,21 @@ impl Crosshair {
         }
     }
 
+    /// Copies the crosshair element layout and `[crosshair]` shape from `layout`.
+    ///
+    /// The layout is always centre-pinned, and the element colour defaults to
+    /// [`DEFAULT_COLOR`] when it has no RGBA override.
     pub fn set_layout(&mut self, layout: &HudLayout) {
         self.layout = layout.get(layout::CROSSHAIR);
         self.shape = layout.crosshair;
     }
 
+    /// Appends the crosshair outline and fill rectangles to `canvas`.
+    ///
+    /// No commands are appended if the element is disabled. Sizes are computed in logical pixels,
+    /// multiplied by the layout and viewport scales, rounded, and clamped to a minimum thickness
+    /// and arm length. Cross and dot parts are emitted only for their corresponding
+    /// [`CrosshairStyle`].
     pub fn draw(&self, screen: &Screen, canvas: &mut Canvas) {
         if !self.layout.enabled {
             return;

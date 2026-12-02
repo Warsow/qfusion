@@ -1,3 +1,29 @@
+//! Conversion of preprocessed HUD tokens into structured statements and
+//! right-associated numeric expressions.
+//!
+//! Commands are matched ASCII-case-insensitively and ordinary `include` and
+//! control directives are excluded from the resulting statement vector.
+//! `if` and `ifnot` lines begin nested blocks; a matching `endif` closes the
+//! block, and an unmatched top-level `endif` is ignored.  Numeric arguments are
+//! parsed as [`crate::hud::NumExpr`] trees and remain unevaluated until a
+//! [`crate::hud::HudStatProvider`] supplies runtime values.
+//!
+//! Expressions recognize floating-point literals, `%NAME` HUD references,
+//! `#NAME` constants, item constants beginning with `ITEM_`, unary `+`, `-`,
+//! and `!`, and the operators `+`, `-`, `*`, `/`, `&`, `|`, `^`, `==`, `!=`,
+//! `>`, `>=`, `<`, `<=`, `&&`, and `||`.  Unknown references and constants
+//! resolve to `0.0` with a warning; unknown numeric text is also a warning.
+//! Binary expressions are intentionally right-associated.
+//!
+//! Commas split fixed-argument groups.  Short argument lists are padded with
+//! `0.0`, and overlong lists are truncated where a fixed-arity statement only
+//! consumes its expected number of values.  Unknown commands are omitted and
+//! recorded in [`crate::hud::HudProgram::warnings`].
+//!
+//! Parser diagnostics use `source:line: message`, with `source` supplied by the
+//! loader or in-memory parsing entry point.  The AST does not retain source
+//! coordinates on individual statements or expressions.
+
 use crate::hud::ast::{BinOp, FontSizeArg, HudProgram, HudStmt, NumExpr, StrOrExpr};
 use crate::hud::constants::{HudStat, resolve_constant};
 use crate::hud::lexer::{HudToken, HudTokenKind};

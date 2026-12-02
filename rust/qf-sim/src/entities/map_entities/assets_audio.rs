@@ -13,6 +13,11 @@ use crate::entities::components::{
 };
 
 impl MapEntities {
+    /// Mounts a client asset manager and resets static presentation references
+    /// to the stock set.
+    ///
+    /// Asset lookup is presentation-only; mounting it does not change ECS
+    /// simulation state or deterministic state hashes.
     pub fn set_asset_manager(&mut self, assets: Arc<AssetManager>) {
         self.world.insert_resource(components::AssetRegistry {
             manager: Some(assets),
@@ -20,18 +25,25 @@ impl MapEntities {
         });
     }
 
+    /// Returns the mounted asset manager, if presentation assets were configured.
     pub fn asset_manager(&self) -> Option<Arc<AssetManager>> {
         self.world
             .get_resource::<components::AssetRegistry>()
             .and_then(|registry| registry.manager.clone())
     }
 
+    /// Returns stock static asset references mounted in this entity world.
     pub fn static_asset_references(&self) -> Option<Arc<[AssetReference]>> {
         self.world
             .get_resource::<components::AssetRegistry>()
             .map(|registry| registry.references.clone())
     }
 
+    /// Lists presentation model requirements for live lump entities.
+    ///
+    /// Entries include lump index, optional origin, angles, model references
+    /// and current visibility. Dynamic presentation models are reported
+    /// separately by [`crate::entities::MapEntities::dynamic_models`].
     pub fn entity_asset_requirements(&self) -> Vec<crate::entities::EntityAssetRequirements> {
         self.world
             .resource::<Registry>()
@@ -53,15 +65,20 @@ impl MapEntities {
             .collect()
     }
 
-    /// Instantiates supported entities from a parsed entity lump for a
+    /// Returns nonfatal diagnostics for supported entities whose behavior could
+    /// not be instantiated, such as missing targets or invalid mover setup.
     pub fn warnings(&self) -> &[SpawnWarning] {
         &self.warnings
     }
 
+    /// Returns asset-loading warnings produced for speaker entities.
     pub fn speaker_warnings(&self) -> &[crate::sound::SpeakerWarning] {
         &self.speaker_warnings
     }
 
+    /// Lists lump entity IDs together with their current presentation visibility.
+    ///
+    /// Entities without an asset component are omitted.
     pub fn entity_visibility(&self) -> Vec<(usize, bool)> {
         self.world
             .resource::<Registry>()
@@ -81,6 +98,7 @@ impl MapEntities {
             .collect()
     }
 
+    /// Returns the noise asset paths configured by instantiated speakers.
     pub fn speaker_sounds(&self) -> Vec<String> {
         self.world
             .resource::<Registry>()
@@ -92,6 +110,7 @@ impl MapEntities {
             .collect()
     }
 
+    /// Returns loop-start sound events for speakers that are active at spawn.
     pub fn initial_speaker_events(&self) -> Vec<crate::sound::SoundEvent> {
         self.world
             .resource::<Registry>()
@@ -104,6 +123,7 @@ impl MapEntities {
             .collect()
     }
 
+    /// Returns presentation sound specifications for instantiated movers.
     pub fn mover_sound_specs(&self) -> Vec<crate::sound::MoverSound> {
         self.world
             .resource::<Registry>()
@@ -115,6 +135,11 @@ impl MapEntities {
             .collect()
     }
 
+    /// Creates or replaces a caller-managed dynamic model by `id`.
+    ///
+    /// A `None` specification or an empty model list removes the existing
+    /// dynamic entity for that ID. A nonempty list updates origin, yaw and
+    /// model references; `yaw` is stored in degrees.
     pub fn set_dynamic_model(
         &mut self,
         id: u32,
@@ -154,6 +179,10 @@ impl MapEntities {
         }
     }
 
+    /// Returns visible caller-managed dynamic models in ascending ID order.
+    ///
+    /// The bomb objective's internal dynamic model is also included when
+    /// `DynamicModelId(0)` is active and visible.
     pub fn dynamic_models(&self) -> Vec<crate::entities::DynamicModelView> {
         let Some(mut query) =
             self.world

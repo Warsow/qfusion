@@ -1,3 +1,10 @@
+//! Headless and HUD-composited screenshot rendering.
+//!
+//! [`crate::screenshot::run_screenshot`] loads content, constructs optional explosion lights, chooses a camera,
+//! and writes a PNG.  When no HUD override is supplied it renders the BSP headlessly directly.
+//! When a HUD override is supplied it creates a local session, advances it through a fixed
+//! 5.016-second setup interval, synchronizes a HUD frame, and composites the HUD canvas.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +19,23 @@ use crate::hud::runtime::HudKeyState;
 use crate::hud::{HudController, HudFrameContext, Screen};
 use crate::session::{ActiveSession, ClientSession, LocalGameSession};
 
+/// Render one screenshot to `shot.path` according to CLI and screenshot options.
+///
+/// The default camera is the map initial spawn plus 30 world units on Z, with the initial
+/// spawn angles.  `shot.eye` and `shot.angles` replace those defaults independently.  Shot
+/// lights become explosion effect lights in world coordinates.
+///
+/// If `options.hud_override` is `None`, the function calls the headless BSP renderer and does
+/// not initialize a session.  Otherwise it creates a local session, advances bomb matches to
+/// the established post-start setup point, requires a regular Warsow HUD script, builds one
+/// HUD frame at the requested aspect and FOV, and renders the screenshot with the session world
+/// snapshot.
+///
+/// # Errors
+///
+/// Returns filesystem/headless-rendering errors, local-session construction or fixed-step
+/// errors, a missing Warsow HUD script error, unavailable static assets, or renderer output
+/// errors from the underlying screenshot implementation.
 pub fn run_screenshot(
     options: &CliOptions,
     shot: &ScreenshotArgs,

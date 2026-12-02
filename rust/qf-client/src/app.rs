@@ -1,3 +1,11 @@
+//! Windowed application state and Winit event-loop integration.
+//!
+//! [`crate::app::App`] owns the native window and renderer once they are created, plus the loaded map,
+//! mounted assets, active session, input/keybind state, HUD/UI, movement recorder, effects,
+//! and frame timing.  Event handling translates Winit input into
+//! [`crate::command::ClientCommand`] values, while redraw catch-up is implemented by the
+//! `App::redraw` method in the [`crate::frame`] module.
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,28 +29,62 @@ use crate::input::{
 };
 use crate::session::{ActiveSession, ClientSession, MovementRecorder};
 use crate::ui::{MenuKey, UiManager};
+
+/// Top-level state for one windowed QFusion client run.
+///
+/// Construction happens before Winit resumes and can initialize assets, audio, keybinds, and
+/// recording.  The native window and renderer remain `None` until `resumed` successfully
+/// creates them.  Per-frame simulation and rendering operate on this state through the
+/// Winit event-loop implementation and the redraw method in [`crate::frame`].
 pub struct App {
+    /// Native window after Winit resume; `None` before window creation.
     pub window: Option<Arc<Window>>,
+    /// Renderer after successful initialization; `None` before resume or on failure.
     pub renderer: Option<qf_render::Renderer>,
+    /// Started audio system; `None` if initialization failed or session audio is unavailable.
     pub audio: Option<GameSound>,
+    /// Parsed and prepared map BSP, world mesh, identity, and spawn.
     pub map: LoadedMap,
+    /// Mounted and shader-loaded content used for map, HUD, and entities.
     pub assets: Arc<AssetManager>,
+    /// Active session implementation and snapshot/simulation state.
     pub session: ActiveSession,
+    /// Held keyboard/mouse/weapon input and current view angles.
     pub input: InputState,
+    /// Commands emitted by event routing and waiting for frame-boundary handling.
     pub commands: CommandQueue,
+    /// Effective character key bindings loaded from configuration.
     pub keybinds: Keybinds,
+    /// HUD runtime, layout, scripts, and counters.
     pub hud: HudController,
+    /// Menu and legacy HUD editor state.
     pub ui: UiManager,
+    /// Movement recorder destination and collected tick state.
     pub recorder: MovementRecorder,
+    /// Short-lived visual effects.
     pub fx: qf_render::fx::Fx,
+    /// Monotonic instant at application construction.
     pub start_instant: Instant,
+    /// Previous successful redraw instant, used to calculate elapsed frame duration.
     pub last_frame: Option<Instant>,
+    /// Whether the window was requested to start or remain in borderless fullscreen.
     pub fullscreen: bool,
+    /// Optional frame count at which a profiling run exits.
     pub trace_frames: Option<u64>,
+    /// Number of redraw frames processed since construction.
     pub traced_frames: u64,
 }
 
 impl App {
+    /// Construct application state for a prepared map and active session.
+    ///
+    /// This loads and mounts content, attaches the asset manager to the session, initializes
+    /// input from the session view and CLI sensitivity/FOV, creates the HUD and keybind state,
+    /// initializes audio, and starts recording when `options.record_path` is set.  Window,
+    /// renderer, and audio can remain optional; construction does not create a native window.
+    ///
+    /// Keybind warnings are logged and do not prevent construction.  Audio initialization
+    /// failures are also logged and leave [`Self::audio`] as `None`.
     pub fn new(
         options: &CliOptions,
         map: LoadedMap,
@@ -86,6 +128,10 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    /// Create the window and renderer once Winit resumes.
+    ///
+    /// A repeated resume call is ignored if a window already exists.  Window or renderer
+    /// creation failures are logged and request event-loop exit.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -130,12 +176,18 @@ impl ApplicationHandler for App {
         self.window.as_ref().expect("window").request_redraw();
     }
 
+    /// Forward raw mouse-motion device events to accumulated mouse state.
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             self.input.on_mouse_motion(delta);
         }
     }
 
+    /// Dispatch keyboard, cursor, mouse, focus, resize, and redraw window events.
+    ///
+    /// UI/editor key handling takes priority in their respective modes.  Spectator mouse
+    /// buttons, normal gameplay fire, menu clicks, and window grab changes are routed to their
+    /// corresponding input or command handlers.
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -275,6 +327,7 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// Stop an active movement recording as the event loop exits.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.stop_recording();
     }

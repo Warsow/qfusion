@@ -17,67 +17,49 @@ use super::super::schedule::Borrowed;
 use super::super::weapons::{HasPendingKnockback, PendingShots, ShotIds, TargetQuery, WeaponCmd};
 use super::projectiles::detonate_on_targets;
 
-fn collect_target_order(
-    target_order: &mut Vec<(u8, u32, Entity)>,
-    targets: &mut TargetQuery<'_, '_>,
-) {
+fn collect_target_order(target_order: &mut Vec<(u8, Entity)>, targets: &mut TargetQuery<'_, '_>) {
     target_order.clear();
     target_order.extend(
         targets
             .iter_mut()
-            .filter(|(_, _, _, _, health, alive, damageable, _)| {
+            .filter(|(_, _, _, health, alive, damageable, _)| {
                 alive.0 && damageable.0 && health.0 > 0.0
             })
-            .filter_map(|(entity, _, slot, enemy, _, _, _, _)| {
-                if let Some(slot) = slot {
-                    Some((0, u32::from(slot.0), entity))
-                } else {
-                    enemy.map(|enemy| (1, enemy.0, entity))
-                }
-            }),
+            .map(|(entity, _, slot, _, _, _, _)| (slot.0, entity)),
     );
-    target_order.sort_unstable_by_key(|&(kind, id, _)| (kind, id));
+    target_order.sort_unstable_by_key(|&(slot, _)| slot);
 }
 
-pub(super) fn target_of(
-    target_order: &[(u8, u32, Entity)],
-    target: CombatTarget,
-) -> Option<Entity> {
-    let key = match target {
-        CombatTarget::Player(slot) => (0, u32::try_from(slot).ok()?),
-        CombatTarget::Enemy(id) => (1, id),
-    };
+pub(super) fn target_of(target_order: &[(u8, Entity)], target: CombatTarget) -> Option<Entity> {
+    let CombatTarget::Player(slot) = target;
+    let slot = u8::try_from(slot).ok()?;
     target_order
         .iter()
-        .find_map(|&(kind, id, entity)| ((kind, id) == key).then_some(entity))
+        .find_map(|&(indexed, entity)| (indexed == slot).then_some(entity))
 }
 
 pub(super) fn fill_target_bounds(
     bounds: &mut Vec<TargetBounds>,
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     targets: &mut TargetQuery<'_, '_>,
 ) {
     bounds.clear();
-    for &(kind, id, entity) in target_order {
-        let Ok((_, hitbox, _, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
+    for &(slot, entity) in target_order {
+        let Ok((_, hitbox, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
             continue;
         };
         if !alive.0 || !damageable.0 || health.0 <= 0.0 {
             continue;
         }
         bounds.push(TargetBounds {
-            target: if kind == 0 {
-                CombatTarget::Player(id as usize)
-            } else {
-                CombatTarget::Enemy(id)
-            },
+            target: CombatTarget::Player(usize::from(slot)),
             bounds: qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs),
         });
     }
 }
 
 pub(super) fn target_active(
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     targets: &mut TargetQuery<'_, '_>,
     target: CombatTarget,
 ) -> bool {
@@ -86,7 +68,7 @@ pub(super) fn target_active(
     };
     targets
         .get(entity)
-        .is_ok_and(|(_, _, _, _, health, alive, damageable, _)| {
+        .is_ok_and(|(_, _, _, health, alive, damageable, _)| {
             alive.0 && damageable.0 && health.0 > 0.0
         })
 }
@@ -94,7 +76,7 @@ pub(super) fn target_active(
 fn shooter_alive(targets: &TargetQuery<'_, '_>, entity: Entity) -> bool {
     targets
         .get(entity)
-        .is_ok_and(|(_, _, _, _, health, alive, _, _)| alive.0 && health.0 > 0.0)
+        .is_ok_and(|(_, _, _, health, alive, _, _)| alive.0 && health.0 > 0.0)
 }
 
 pub(super) fn collision_world<'a>(
@@ -110,7 +92,7 @@ fn fire_weapon(
     start: Vec3,
     forward: Vec3,
     targets: &mut TargetQuery<'_, '_>,
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     active: &mut Vec<TargetBounds>,
     world: &dyn crate::movement::pmove::PmoveWorld,
     rng: &mut Rng,
@@ -244,7 +226,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     mut pending_knockback: ResMut<HasPendingKnockback>,
     mut outbox: ResMut<Outbox>,
     mut shooter_order: Local<Vec<(u8, Entity)>>,
-    mut target_order: Local<Vec<(u8, u32, Entity)>>,
+    mut target_order: Local<Vec<(u8, Entity)>>,
     mut active: Local<Vec<TargetBounds>>,
     mut shooters: Query<(Entity, &Walker, &mut Inventory, &mut WeaponCmd)>,
     mut targets: TargetQuery,

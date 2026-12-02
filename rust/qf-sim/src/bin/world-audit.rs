@@ -2,6 +2,18 @@
 //! scripts, resolves every texture referenced by the BSP and reports what the client would
 //! replace with the checker texture, the shader warnings (grouped by directive) and sounds
 //! that cannot be found.
+//!
+//! The executable mounts the game directory and requested map packs into a virtual filesystem,
+//! parses each map's BSP and shader library, and then checks content references and basic
+//! entity/sound simulation support. If `--map` is omitted it audits every `map_*.pk3` in the
+//! game directory. `--verbose` expands missing textures, unreadable textures, missing sounds,
+//! shader warnings, and missing textures by map.
+//!
+//! Totals are summed across maps. A shader warning and missing asset are reported according
+//! to the mounted content; repeated base content can therefore produce repeated warning counts.
+//! The binary exits with status `1` for argument, filesystem, BSP, or virtual-filesystem errors,
+//! and status `0` after a completed audit. It does not use a wall clock or fixed simulation
+//! ticks: entity and mover systems are instantiated only for content/spawn inspection.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

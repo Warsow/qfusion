@@ -1,3 +1,17 @@
+//! Command-line harness for the QFusion networking proof of concept.
+//!
+//! The `server` subcommand binds a UDP socket, advances one authoritative simulation at
+//! a configured simulation rate, and sends snapshots at a configured snapshot rate. The
+//! `mock-client` subcommand performs the Hello/Welcome handshake, sends Input packets,
+//! accepts newer Snapshot packets, sends a Disconnect packet, and waits for the server's
+//! Disconnected acknowledgement.
+//!
+//! Simulation and snapshot rates are in hertz and limited to `1..=1000`. Movement axes
+//! are protocol units in `-1000..=1000` and are added directly to the authoritative
+//! position once per simulation step. Durations are milliseconds. Protocol packets are
+//! encoded with `qfusion_networking_poc::protocol`; malformed or oversize datagrams
+//! received by the harness are ignored.
+
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use qfusion_networking_poc::protocol::{
     decode, encode, sequence_is_newer, Message, Packet, ProtocolError, MAX_DATAGRAM,

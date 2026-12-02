@@ -1,8 +1,45 @@
+//! Versioned UDP datagram format used by the networking proof of concept.
+//!
+//! Every datagram has a 16-byte header followed by a message payload:
+//!
+//! | Offset | Size | Field |
+//! |-------:|-----:|-------|
+//! | 0 | 4 | ASCII magic [`crate::protocol::MAGIC`] |
+//! | 4 | 1 | [`crate::protocol::VERSION`] |
+//! | 5 | 1 | Message kind |
+//! | 6 | 2 | Big-endian payload length |
+//! | 8 | 4 | Big-endian packet [`crate::protocol::Packet::sequence`] |
+//! | 12 | 4 | Big-endian packet [`crate::protocol::Packet::tick`] |
+//! | 16 | variable | Payload |
+//!
+//! There are no UDP transport retries or packet-loss recovery in this format itself.
+//! `sequence` and `tick` are carried as wrapping 32-bit integers. Sequence ordering uses
+//! [`crate::protocol::sequence_is_newer`]; tick values describe the sender's simulation tick and are not
+//! encoded as milliseconds.
+//!
+//! Integer fields in the payload use big-endian encoding. Payload sizes and datagram
+//! sizes are validated by [`crate::protocol::encode`] and [`crate::protocol::decode`]. A `client_id` is reserved with zero
+//! as an invalid value, a nonce must be nonzero, movement axes must remain between
+//! `-1000` and `1000`, and the proof-of-concept currently requires `buttons` to be zero.
+
 use std::fmt;
 
+/// Four-byte ASCII datagram prefix: `QFNP`.
 pub const MAGIC: [u8; 4] = *b"QFNP";
+
+/// Current wire-format version.
+///
+/// [`crate::protocol::decode`] rejects datagrams whose version byte differs from this value.
 pub const VERSION: u8 = 1;
+
+/// Size in bytes of the common datagram header, including magic, version, kind, payload
+/// length, sequence, and tick.
 pub const HEADER_LEN: usize = 16;
+
+/// Largest datagram, including its header, accepted by [`crate::protocol::encode`] and [`crate::protocol::decode`].
+///
+/// UDP applications should provide at least a [`crate::protocol::MAX_DATAGRAM`] plus one byte receive
+/// buffer when they also need to distinguish an over-limit datagram from a normal one.
 pub const MAX_DATAGRAM: usize = 1200;
 
 const HELLO: u8 = 1;
@@ -12,50 +49,111 @@ const SNAPSHOT: u8 = 4;
 const DISCONNECT: u8 = 5;
 const DISCONNECTED: u8 = 6;
 
+/// A complete framed packet value.
+///
+/// `sequence` orders packets for a sender, `tick` identifies the sender's simulation
+/// state, and `message` contains the payload. Encoding and decoding preserve all three
+/// fields and use the byte layout documented on [`crate::protocol`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Packet {
+    /// Sender-local monotonically increasing sequence number.
+    ///
+    /// The value is transmitted unsigned and wraps in 32-bit arithmetic. Receivers
+    /// should use [`crate::protocol::sequence_is_newer`] instead of a plain `>`.
     pub sequence: u32,
+    /// Sender-local simulation tick associated with this packet.
+    ///
+    /// The value is not a timestamp or millisecond count. It wraps in 32-bit arithmetic
+    /// in the authoritative simulation.
     pub tick: u32,
+    /// Typed protocol payload.
     pub message: Message,
 }
 
+/// A typed payload carried inside [`crate::protocol::Packet`].
+///
+/// The variants implement the proof-of-concept handshake, input/snapshot exchange,
+/// and clean disconnect lifecycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
+    /// Initial client contact to a server.
+    ///
+    /// The nonce identifies this handshake attempt and must be echoed by the server in
+    /// [`crate::protocol::Message::Welcome`]. Its encoded value must not be zero.
     Hello {
+        /// Nonzero nonce chosen by the initiating client.
         nonce: u64,
     },
+    /// Server acknowledgement of [`crate::protocol::Message::Hello`].
     Welcome {
+        /// Nonzero server-assigned or reserved client identifier.
         client_id: u32,
+        /// Echo of the nonce sent in the matching [`crate::protocol::Message::Hello`].
         nonce: u64,
     },
+    /// Client movement input for an authoritative simulation tick.
     Input {
+        /// Horizontal movement axis, in protocol units from `-1000` through `1000`.
         move_x: i16,
+        /// Vertical movement axis, in protocol units from `-1000` through `1000`.
         move_y: i16,
+        /// Reserved button bitfield; the proof-of-concept format requires zero.
         buttons: u16,
     },
+    /// Server snapshot of one client's authoritative state.
     Snapshot {
+        /// Nonzero identifier of the client described by the snapshot.
         client_id: u32,
+        /// Latest client input sequence accepted by the server.
+        ///
+        /// It is initialized to the Hello sequence (`1`) during the handshake and updated
+        /// when a newer Input packet is accepted. It is not proof that the input has
+        /// already been incorporated into a simulation step.
         acknowledged_input: u32,
+        /// Authoritative x-coordinate in implementation-defined position units.
         x: i32,
+        /// Authoritative y-coordinate in implementation-defined position units.
         y: i32,
     },
+    /// Request from a client to end its active session.
     Disconnect {
+        /// Nonzero identifier of the disconnecting client.
         client_id: u32,
     },
+    /// Server acknowledgement that a disconnect completed.
     Disconnected {
+        /// Nonzero identifier of the disconnected client.
         client_id: u32,
     },
 }
 
+/// A validation or framing error returned by [`crate::protocol::encode`] or
+/// [`crate::protocol::decode`].
+///
+/// These errors distinguish datagram structure, protocol version, message kind,
+/// payload length, and field-domain failures; they do not report socket I/O errors.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProtocolError {
+    /// A datagram was shorter than [`crate::protocol::HEADER_LEN`] bytes.
     DatagramTooShort,
+    /// Encoding or decoding exceeded [`crate::protocol::MAX_DATAGRAM`] bytes.
     DatagramTooLarge,
+    /// The first four bytes were not [`crate::protocol::MAGIC`].
     BadMagic,
+    /// The datagram used a wire version other than [`crate::protocol::VERSION`].
     UnsupportedVersion(u8),
+    /// The message kind byte did not name one of the six message types.
     UnknownMessage(u8),
-    InvalidPayloadLength { message: u8, length: usize },
+    /// The payload length disagreed with the actual datagram length or its message kind.
+    InvalidPayloadLength {
+        /// Message kind byte for which the payload length was evaluated.
+        message: u8,
+        /// Payload length declared by the datagram header.
+        length: usize,
+    },
+    /// A field was outside the value domain allowed by the format.
     InvalidField(&'static str),
+    /// An encoded payload length could not fit in the 16-bit header field.
     PayloadLengthOverflow,
 }
 
@@ -83,6 +181,33 @@ impl fmt::Display for ProtocolError {
 
 impl std::error::Error for ProtocolError {}
 
+/// Encode `packet` as a versioned proof-of-concept datagram.
+///
+/// The result includes [`crate::protocol::MAGIC`], [`crate::protocol::VERSION`], a
+/// message-kind byte, a big-endian payload length, big-endian `sequence` and `tick`
+/// fields, and the payload. The encoded datagram is never larger than
+/// [`crate::protocol::MAX_DATAGRAM`] bytes.
+///
+/// # Errors
+///
+/// Returns [`crate::protocol::ProtocolError::InvalidField`] for an out-of-range nonce,
+/// client identifier, movement axis, or reserved button field. Returns
+/// [`crate::protocol::ProtocolError::PayloadLengthOverflow`] or
+/// [`crate::protocol::ProtocolError::DatagramTooLarge`] if the payload or complete
+/// datagram exceeds format limits.
+///
+/// # Example
+///
+/// ```
+/// use qfusion_networking_poc::protocol::{encode, Message, Packet};
+///
+/// let packet = Packet {
+///     sequence: 1,
+///     tick: 0,
+///     message: Message::Hello { nonce: 42 },
+/// };
+/// assert!(encode(&packet).is_ok());
+/// ```
 pub fn encode(packet: &Packet) -> Result<Vec<u8>, ProtocolError> {
     let (kind, payload) = encode_payload(&packet.message)?;
     if payload.len() > u16::MAX as usize {
@@ -104,6 +229,31 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>, ProtocolError> {
     Ok(bytes)
 }
 
+/// Decode one proof-of-concept datagram into a [`crate::protocol::Packet`].
+///
+/// The input must contain the 16-byte header and exactly the payload length declared by
+/// it. Header integers are interpreted as big-endian values, and payload fields are
+/// checked against the same domain rules used by [`crate::protocol::encode`].
+///
+/// # Errors
+///
+/// Returns [`crate::protocol::ProtocolError`] for short or oversized datagrams, bad
+/// magic or version, unknown message kinds, inconsistent payload lengths, or invalid
+/// protocol fields.
+///
+/// # Example
+///
+/// ```
+/// use qfusion_networking_poc::protocol::{decode, encode, Message, Packet};
+///
+/// let original = Packet {
+///     sequence: 3,
+///     tick: 9,
+///     message: Message::Input { move_x: 500, move_y: -250, buttons: 0 },
+/// };
+/// let decoded = decode(&encode(&original).unwrap()).unwrap();
+/// assert_eq!(decoded, original);
+/// ```
 pub fn decode(bytes: &[u8]) -> Result<Packet, ProtocolError> {
     if bytes.len() < HEADER_LEN {
         return Err(ProtocolError::DatagramTooShort);
@@ -138,6 +288,22 @@ pub fn decode(bytes: &[u8]) -> Result<Packet, ProtocolError> {
     })
 }
 
+/// Test whether `candidate` is newer than `previous` in 32-bit serial-number order.
+///
+/// This uses wrapping subtraction and returns true only when the candidate is ahead by
+/// a positive distance strictly less than `1 << 31`. Equal values and values at least
+/// half the sequence space behind or ahead are therefore not considered newer. This
+/// behavior allows sequence counters to wrap while deliberately limiting ambiguity.
+///
+/// # Example
+///
+/// ```
+/// use qfusion_networking_poc::protocol::sequence_is_newer;
+///
+/// assert!(sequence_is_newer(1, u32::MAX));
+/// assert!(!sequence_is_newer(u32::MAX, 1));
+/// assert!(!sequence_is_newer(7, 7));
+/// ```
 pub fn sequence_is_newer(candidate: u32, previous: u32) -> bool {
     let difference = candidate.wrapping_sub(previous);
     difference != 0 && difference < (1 << 31)

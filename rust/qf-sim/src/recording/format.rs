@@ -1,3 +1,20 @@
+//! Text serialization and parsing for version 1 movement recordings.
+//!
+//! A recording starts with the magic format name and version, followed by map identity,
+//! tick rate, touch-hook, generator, initial movement state, statistics, and an exact
+//! tick-column header. Tick rows are ordered CSV-like records: the zero-based row index
+//! is the tick index, command columns hold the exact legacy command sent to `pmove` (normally
+//! `msec = 8` for a 125 Hz recording),
+//! and result columns hold the movement-visible state after that command.
+//!
+//! Text fields use Rust float round-trip formatting and require finite `f32` values in
+//! tick rows. Event and touch lists use semicolon separators. The row's serialized
+//! leading tick index is written for readability, but the parser does not validate it
+//! against the row position.
+//! [`crate::recording::Recording::from_text`]
+//! rejects unsupported versions, unknown keys, unexpected columns, malformed values,
+//! non-finite floats, and a mismatch between the declared and actual tick count.
+
 use std::fmt::{self, Write as _};
 
 use crate::movement::pmove::{PmoveCommand, PmoveState, PmoveStats};
@@ -7,11 +24,22 @@ use super::{
     FORMAT_NAME, FORMAT_VERSION, InitialState, MapIdentity, Recording, TickRecord, TickResult,
 };
 
+/// Exact ordered CSV header for each tick row in format version 1.
+///
+/// The text parser requires this string after `tick_columns`; renaming or reordering a column
+/// makes a recording unsupported instead of silently shifting fields.
 pub const TICK_COLUMNS: &str = "tick,msec,buttons,forward,side,up,angle0,angle1,angle2,x,y,z,vx,vy,vz,grounded,flags,pm_time,view_height,maxs_z,delta0,delta1,delta2,water_level,ladder,step,trigger,events,touches";
 
+/// Error encountered while parsing a movement recording from text.
+///
+/// `line` identifies the source line when known, and `message` describes the rejected field,
+/// row, or format invariant. Header-level tick-count mismatches use line zero because no
+/// particular row can be blamed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParseError {
+    /// Source line number, or zero for an aggregate header/tick-count mismatch.
     pub line: usize,
+    /// Human-readable description of the parse failure.
     pub message: String,
 }
 
@@ -35,6 +63,12 @@ fn join<T: fmt::Display>(values: &[T]) -> String {
 }
 
 impl Recording {
+    /// Serializes this recording to the versioned movement-recording text format.
+    ///
+    /// Header values are written first, followed by the exact `TICK_COLUMNS` header and one
+    /// comma-separated row per tick. `f32` values use Rust's shortest round-trip formatting;
+    /// events and touched entity IDs use semicolon-separated `id:parameter` and `id` lists.
+    /// This method does not revalidate the tick count or map identity.
     pub fn to_text(&self) -> String {
         let s = &self.initial.state;
         let mut out = String::new();
@@ -102,6 +136,30 @@ impl Recording {
         out
     }
 
+    /// Parses and validates a versioned movement recording from text.
+    ///
+    /// Empty lines and comments beginning with `#` are ignored anywhere in the text. The first
+    /// non-comment line must begin with [`crate::recording::FORMAT_NAME`] and the exact
+    /// [`crate::recording::FORMAT_VERSION`].
+    /// Header fields and every tick row are parsed according to
+    /// [`crate::recording::TICK_COLUMNS`]; unknown keys,
+    /// unsupported versions, invalid numbers, non-finite tick-row `f32` values, unexpected
+    /// columns, and malformed events or touches are rejected.
+    /// `start_view_height` uses an ordinary `f32` parser and is not separately checked for
+    /// finiteness; vector header fields use `Vec3::parse`, which rejects non-finite components.
+    /// Header `touch_hook` accepts `"1"` as true and every other text value as false; it is
+    /// not range-checked. In tick rows, grounded/ladder/trigger values are numeric `u8`
+    /// fields where every nonzero value becomes `true`.
+    ///
+    /// The final invariant is that the `ticks` header count equals the number of parsed rows.
+    /// A successful parse has the same public values that
+    /// [`crate::recording::Recording::to_text`] emits when
+    /// serializing a valid recording.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::recording::ParseError`] containing the source line and a specific reason for every
+    /// malformed, unsupported, or inconsistent recording.
     pub fn from_text(text: &str) -> Result<Self, ParseError> {
         let mut lines = text.lines().enumerate().map(|(i, l)| (i + 1, l.trim()));
         let err = |line: usize, message: String| ParseError { line, message };

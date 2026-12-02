@@ -159,10 +159,72 @@ impl Mat4 {
 }
 
 impl IqmModel {
+    /// Bakes the model at the standing frame chosen by [`IqmModel::standing_frame`](crate::iqm::IqmModel::standing_frame).
+    ///
+    /// This is a convenience for CPU posing; it does not consult
+    /// [`standing_frame_from_config`](crate::iqm::standing_frame_from_config) or animate
+    /// over time.  The selected index is used only as a frame index:
+    /// [`IqmModel::standing_frame`](crate::iqm::IqmModel::standing_frame) already clamps named matches to the available frame list,
+    /// and models with no frames bake from pose offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IqmError`](crate::iqm::IqmError) for invalid joints or poses, malformed
+    /// frame channels, out-of-range blend or surface indices, or non-finite computed values.
+    ///
+    /// # Examples
+    ///
+    /// An empty pose model is still a valid CPU-baked model with no surfaces:
+    ///
+    /// ```
+    /// use qf_content::iqm::IqmModel;
+    ///
+    /// let model = IqmModel {
+    ///     name: String::new(),
+    ///     meshes: Vec::new(),
+    ///     vertices: Vec::new(),
+    ///     triangles: Vec::new(),
+    ///     joints: Vec::new(),
+    ///     poses: Vec::new(),
+    ///     animations: Vec::new(),
+    ///     frames: Vec::new(),
+    ///     frame_channels: 0,
+    ///     frame_bounds: Vec::new(),
+    /// };
+    /// let baked = model.bake_standing_pose()?;
+    /// assert!(baked.surfaces.is_empty());
+    /// assert_eq!(baked.bounds.radius, 0.0);
+    /// # Ok::<(), qf_content::iqm::IqmError>(())
+    /// ```
     pub fn bake_standing_pose(&self) -> Result<BakedIqmModel, IqmError> {
         self.bake_frame(self.standing_frame())
     }
 
+    /// Evaluates one zero-based frame and produces CPU-ready skinned surfaces.
+    ///
+    /// For a model with frames, `frame` must select an existing vector in
+    /// [`IqmModel::frames`](crate::iqm::IqmModel::frames).  Models with no frames ignore a frame index for data lookup
+    /// and bake from each pose's ten channel-offset values.  In either case, no
+    /// interpolation is performed.
+    ///
+    /// Base joint transforms are composed in parent-first hierarchy order.  Each pose starts
+    /// from its offset and scale, and each masked frame channel contributes
+    /// `offset + frame_u16 * scale`.  Translation is channels 0-2, quaternion rotation is
+    /// 3-6 in `[x, y, z, w]` order, and scale is 7-9.  The resulting pose matrices are
+    /// multiplied by base inverse matrices, and vertices are blended by positive weights;
+    /// weights sum to a normalization factor at bake time.
+    ///
+    /// Triangle indices in each returned surface are remapped relative to that surface's
+    /// vertex range.  If the selected frame has an entry in [`IqmModel::frame_bounds`](crate::iqm::IqmModel::frame_bounds), it
+    /// is copied unchanged; otherwise the bounds are calculated from the baked positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IqmError::BadIndex`](crate::iqm::IqmError::BadIndex) for a bad frame, blend, mesh, or triangle index;
+    /// [`IqmError::BadParent`](crate::iqm::IqmError::BadParent) for a malformed joint/pose hierarchy; [`IqmError::Truncated`](crate::iqm::IqmError::Truncated)
+    /// or [`IqmError::BadCount`](crate::iqm::IqmError::BadCount) for missing or extra frame channels; and
+    /// [`IqmError::BadFloat`](crate::iqm::IqmError::BadFloat) or [`IqmError::BadSize`](crate::iqm::IqmError::BadSize) for invalid transforms or computed
+    /// values.
     pub fn bake_frame(&self, frame: usize) -> Result<BakedIqmModel, IqmError> {
         if frame >= self.frames.len() && !self.frames.is_empty() {
             return Err(IqmError::BadIndex("frame"));
@@ -380,6 +442,35 @@ impl IqmModel {
 }
 
 impl BakedIqmModel {
+    /// Overrides baked surface materials using entries in a legacy `.skin` map.
+    ///
+    /// Each surface is matched by its preserved mesh name.
+    /// [`SkinMap::material`](crate::skin::SkinMap::material) normalizes the mesh name for
+    /// lookup, and only surfaces with a matching entry are changed.
+    /// Positions, normals, UVs, triangles, surface names, and model bounds are untouched.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use qf_content::iqm::IqmModel;
+    /// use qf_content::skin::parse;
+    ///
+    /// let model = IqmModel {
+    ///     name: String::new(),
+    ///     meshes: Vec::new(),
+    ///     vertices: Vec::new(),
+    ///     triangles: Vec::new(),
+    ///     joints: Vec::new(),
+    ///     poses: Vec::new(),
+    ///     animations: Vec::new(),
+    ///     frames: Vec::new(),
+    ///     frame_channels: 0,
+    ///     frame_bounds: Vec::new(),
+    /// };
+    /// let mut baked = model.bake_standing_pose().unwrap();
+    /// baked.apply_skin(&parse(b"head, models/players/head.tga").unwrap());
+    /// assert!(baked.surfaces.is_empty());
+    /// ```
     pub fn apply_skin(&mut self, skin: &SkinMap) {
         for surface in &mut self.surfaces {
             if let Some(material) = skin.material(&surface.name) {

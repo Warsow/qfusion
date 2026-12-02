@@ -1,4 +1,23 @@
-//! cpal output: owns the stream and runs the [`Mixer`] inside its callback.
+//! cpal output device and real-time callback adapter.
+//!
+//! [`crate::device::AudioDevice::start_default`] is the hardware-backed convenience entry point.
+//! It opens the default host's default output device, chooses that device's default
+//! configuration, creates a [`crate::mixer::Mixer`] at the configuration sample rate, and starts
+//! an output stream that repeatedly renders stereo PCM. The returned
+//! [`crate::mixer::MixerHandle`] queues commands to that callback.
+//!
+//! The callback uses a preallocated scratch buffer and processes large device
+//! buffers in at-most-2048-frame pieces. It converts the mixer's interleaved stereo
+//! output to mono, stereo, or a larger device layout:
+//! mono uses the average of left and right, stereo keeps the two front channels,
+//! and channels after the first two are written as silence.
+//!
+//! # Lifecycle and failures
+//!
+//! An [`crate::device::AudioDevice`] owns the cpal stream. Dropping it stops stream ownership and
+//! playback. The stream may report callback errors through tracing; device and
+//! stream setup failures are instead returned as [`crate::device::AudioError`]. Unsupported device
+//! formats are rejected unless they are `F32`, `I16`, or `U16`.
 
 use std::fmt;
 use std::time::Instant;
@@ -12,11 +31,23 @@ use crate::mixer::{self, AudioStats, AudioStatsSnapshot, Mixer, MixerHandle};
 /// scratch buffer can be allocated up front.
 const MAX_CHUNK_FRAMES: usize = 2048;
 
+/// Failure reported while finding or starting the default cpal output device.
+///
+/// These variants distinguish the absence of a host device, default-config
+/// query failure, an unsupported sample format, and stream build/start failure.
+/// The payload is cpal diagnostic text with no additional normalization.
 #[derive(Debug)]
 pub enum AudioError {
+    /// The default host has no default output device.
     NoOutputDevice,
+    /// Reading the default output configuration failed; the payload is cpal's
+    /// configuration error text.
     Config(String),
+    /// The default configuration uses a sample format without a converter; the
+    /// payload is cpal's format name.
     UnsupportedFormat(String),
+    /// Building or starting the output stream failed; the payload is cpal's
+    /// stream error text.
     Stream(String),
 }
 
@@ -33,7 +64,13 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
-/// A running output stream. Dropping it stops playback.
+/// Owning wrapper for a running cpal output stream.
+///
+/// This value keeps the stream alive and retains the sample rate and runtime
+/// counters associated with the mixer callback. It does not expose the cpal
+/// stream itself. Dropping the device releases the stream; it does not automatically
+/// stop or clear the separately owned mixer handle or any source cache held
+/// elsewhere.
 pub struct AudioDevice {
     _stream: Stream,
     sample_rate: u32,
@@ -41,15 +78,38 @@ pub struct AudioDevice {
 }
 
 impl AudioDevice {
+    /// Returns the output sample rate used to configure and time the mixer.
+    ///
+    /// It is copied from the default stream configuration when the device is
+    /// created and remains available even if the stream later reports an error.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
+    /// Returns a point-in-time snapshot of the mixer callback counters.
+    ///
+    /// The active voice count is updated by each render call; queue drops and
+    /// voice drops are accumulated relaxed atomics; callback count and peak
+    /// callback duration cover callback work performed while this stream is alive.
     pub fn stats(&self) -> AudioStatsSnapshot {
         self.stats.snapshot()
     }
 
-    /// Opens the default output device and starts a stream mixing for the returned handle.
+    /// Opens and starts the default output device.
+    ///
+    /// On success this creates a mixer at the default configuration sample rate,
+    /// starts the cpal output stream, and returns both the stream-owning
+    /// [`AudioDevice`] and the control-side [`MixerHandle`]. Commands sent to the
+    /// handle are consumed only while the stream callback remains active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::NoOutputDevice`] when no default device exists,
+    /// [`AudioError::Config`] if the default output configuration cannot be
+    /// queried, [`AudioError::UnsupportedFormat`] for formats other than `F32`,
+    /// `I16`, or `U16`, and [`AudioError::Stream`] if building or starting the
+    /// stream fails. A stream that starts successfully owns no separate callback
+    /// startup state to return as an error.
     pub fn start_default() -> Result<(Self, MixerHandle), AudioError> {
         let device = cpal::default_host()
             .default_output_device()

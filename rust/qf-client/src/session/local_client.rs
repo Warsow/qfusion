@@ -1,3 +1,10 @@
+//! [`crate::session::types::ClientSession`] implementation for local game sessions.
+//!
+//! This adapter converts the GameHost-backed [`crate::session::LocalGameSession`] into
+//! public step output and snapshots. A successful step drains frame-local
+//! explosion, kill, and announcement queues; a snapshot refreshes HUD state,
+//! resolves chase/spectator state, and collects world and player information.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -121,7 +128,7 @@ impl ClientSession for LocalGameSession {
             let player = self.host.player(id);
             players.push(SessionPlayer {
                 slot: id,
-                name: if self.enemy_slot == Some(id) {
+                name: if self.opponent_slot == Some(id) {
                     "ENEMY".to_owned()
                 } else {
                     format!("PLAYER {}", id + 1)
@@ -176,7 +183,6 @@ impl ClientSession for LocalGameSession {
             projectiles: self.projectiles(),
             movers: self.movers(),
             dynamic_models: self.dynamic_models(),
-            enemies: self.enemy_views(),
             entity_assets: self.entity_asset_requirements(),
             players,
             team_alive_counts: self.team_alive_counts(),

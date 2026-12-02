@@ -3,6 +3,21 @@ use qf_math::Vec3;
 use super::{Bsp, ModelPose, Trace, TraceError};
 
 impl Bsp {
+    /// Tests whether a box at a world-space origin overlaps an inline model.
+    ///
+    /// `mins` and `maxs` are relative to `origin`, so callers describe the box
+    /// without constructing a separate sweep end point.  The call mirrors a
+    /// zero-length [`crate::bsp::Bsp::trace_model`] and counts touching plane geometry as
+    /// overlap.  It returns `false` for model 0 (the world), an unknown model,
+    /// or a zero/unused content mask.
+    ///
+    /// All origin and bound components must be finite, and each axis must satisfy
+    /// `mins[axis] <= maxs[axis]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::bsp::TraceError::NonFiniteInput`] for NaN or infinite coordinates,
+    /// or [`crate::bsp::TraceError::InvertedBounds`] when a bound has `mins > maxs`.
     pub fn box_touches_model(
         &self,
         model: usize,
@@ -40,6 +55,23 @@ impl Bsp {
     /// never rotated; the hit plane normal is rotated back to world space.
     /// Brushes and solid patch faces of the model are both clipped. Model 0
     /// and unknown models never hit.
+    ///
+    /// `sweep.0` and `sweep.1` are the world-space start and end positions in
+    /// BSP units.  `sweep.2` and `sweep.3` are inclusive box offsets around
+    /// each position and must satisfy `mins[axis] <= maxs[axis]`.  `pose`
+    /// translates and may rotate the model; the swept box remains axis-aligned
+    /// in world space.
+    ///
+    /// Model 0, unknown model indices, and a zero content mask return an
+    /// unobstructed trace at fraction `1.0`.  Matching brush and patch records
+    /// are selected with `brush.contents & contents_mask != 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::bsp::TraceError::NonFiniteInput`] if a sweep coordinate,
+    /// box bound, or pose origin is not finite.  Returns
+    /// [`crate::bsp::TraceError::InvertedBounds`] if any bound axis has
+    /// `mins > maxs`.
     pub fn trace_model(
         &self,
         model: usize,

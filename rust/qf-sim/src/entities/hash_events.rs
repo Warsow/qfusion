@@ -146,18 +146,6 @@ fn weapon_event(hash: &mut Fnv, value: &WeaponEvent) {
             hash.vec3(*normal);
             hash.opt(victim.as_ref(), |h, v| h.u64(*v as u64));
         }
-        EnemyImpact {
-            weapon,
-            origin,
-            normal,
-            victim,
-        } => {
-            hash.u8(4);
-            hash.u64(weapon.index() as u64);
-            hash.vec3(*origin);
-            hash.vec3(*normal);
-            hash.u32(*victim);
-        }
         Damage {
             victim,
             attacker,
@@ -166,18 +154,6 @@ fn weapon_event(hash: &mut Fnv, value: &WeaponEvent) {
         } => {
             hash.u8(5);
             hash.u64(*victim as u64);
-            hash.u64(*attacker as u64);
-            hash.u64(weapon.index() as u64);
-            hash.f32_bits(*amount);
-        }
-        EnemyDamage {
-            victim,
-            attacker,
-            weapon,
-            amount,
-        } => {
-            hash.u8(6);
-            hash.u32(*victim);
             hash.u64(*attacker as u64);
             hash.u64(weapon.index() as u64);
             hash.f32_bits(*amount);

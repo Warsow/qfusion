@@ -1,5 +1,19 @@
 //! Textured world drawing: turns the parsed BSP, shader scripts and VFS content into GPU
 //! batches and draws them stage by stage (legacy `R_DrawSurfaces` semantics, simplified).
+//!
+//! The world pass owns GPU resources built from a parsed
+//! [`qf_content::bsp::Bsp`] and [`qf_content::bsp::WorldMesh`]:
+//! world and mover vertices/indices, shader pipelines, stage-uniform slots, textures,
+//! lightmaps, view uniforms, and an optional sky cubemap.
+//! [`crate::world::WorldRenderer::prepare`] uploads frame-varying view, stage, sky, and
+//! mover data; [`crate::world::WorldRenderer::draw_opaque`] and
+//! [`crate::world::WorldRenderer::draw_translucent`] emit the corresponding batches.
+//!
+//! World, mover, and eye coordinates are in map/world units.  The renderer uses
+//! reversed-Z depth with [`crate::world::DEPTH_FORMAT`] and expects callers to provide an MVP matrix
+//! that maps world positions to clip space.  Construction validates the static world
+//! mesh and returns a descriptive error before allocating the final renderer if vertex
+//! arrays or triangle indices are inconsistent.
 
 mod builder;
 pub mod material;
@@ -24,6 +38,10 @@ use qf_sim::entities::MoverPose;
 use crate::seams::{DynamicLight, pack_dynamic_lights};
 use crate::upload;
 
+/// Depth texture format required by world, model, FX, and HUD-model render passes.
+///
+/// It is also used with the renderer's reversed-Z `GreaterEqual` depth comparison.
+/// Render targets should pair this format with a 32-bit depth texture/view.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const SURF_SKY: i32 = flags::SURF_SKY as i32;
@@ -33,6 +51,10 @@ const MAX_STAGES: usize = 8;
 /// Multiplier applied to lightmap and vertex-lit colours (legacy overbright).
 const LIGHT_SCALE: f32 = 1.0;
 
+/// Asset source used to resolve BSP shaders, images, and the sky cubemap.
+///
+/// This alias keeps world construction tied to the VFS-backed
+/// [`qf_content::assets::AssetManager`].
 pub type Content = AssetManager;
 
 use builder::{
@@ -40,6 +62,18 @@ use builder::{
     builder_slot_count, check_mesh, lightmap_view, sort_opaque_batches,
 };
 
+/// GPU renderer for the static BSP world, animated/mover submodels, and sky.
+///
+/// Construction uploads static vertices and indices, builds shader pipelines, caches
+/// textures, and prepares per-stage uniforms.  The renderer retains persistent buffers
+/// and bind groups for the lifetime of the value; callers must keep it associated with
+/// the same wgpu device/queue and target color format used in
+/// [`crate::world::WorldRenderer::new`].
+///
+/// Frame preparation is incremental: view/lights are uploaded every prepare, animated
+/// stage uniforms are uploaded at `time`, the sky is updated only when the eye moves,
+/// and mover vertices are rebuilt only when poses change.  Draw calls assume
+/// [`crate::world::WorldRenderer::prepare`] has been called for the current frame.
 pub struct WorldRenderer {
     pipelines: Vec<wgpu::RenderPipeline>,
     shaders: Vec<PreparedShader>,
@@ -66,6 +100,16 @@ pub struct WorldRenderer {
 }
 
 impl WorldRenderer {
+    /// Builds world GPU resources from a parsed BSP and its static/mover meshes.
+    ///
+    /// `format` is the color target format for every world pipeline.  `content` supplies
+    /// shaders and textures, `bsp` supplies shader/lightmap data, `world` is the static
+    /// mesh, and `submodels` contains `(model-index, mesh)` mover meshes.
+    ///
+    /// Returns `Err` only for inconsistent static or mover vertex/index arrays.  Missing
+    /// images/shaders or unusable lightmaps use warnings and fallback content instead of
+    /// failing construction.  The caller must keep `device` and `queue` from the same
+    /// wgpu instance and must use compatible color/depth attachments for drawing.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -299,7 +343,17 @@ impl WorldRenderer {
         })
     }
 
-    /// Uploads per-frame data: view, shader-stage parameters at `time` and posed movers.
+    /// Prepares per-frame world data for view and mover state.
+    ///
+    /// `mvp` maps world coordinates to the clip-space convention of the current pass,
+    /// `eye` is the world-space camera position, and `time` is used for shader animation
+    /// and sky/mover decisions.  `movers` supplies current mover poses; dynamic lights are
+    /// packed into the view uniform and remain in world units.
+    ///
+    /// This method uploads only changed or frame-varying resources: it uses `belt` and
+    /// `encoder` for staging, does not begin a render pass, and does not submit commands.
+    /// A mover mesh is omitted if it is not a known submodel or would exceed the
+    /// persistent mover vertex capacity.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -436,7 +490,13 @@ impl WorldRenderer {
         }
     }
 
-    /// Draws sky, opaque world surfaces, and opaque movers.
+    /// Draws the sky, opaque static world surfaces, and opaque movers.
+    ///
+    /// This call is valid inside a render pass prepared for
+    /// [`crate::world::DEPTH_FORMAT`] and the color format used by
+    /// [`crate::world::WorldRenderer::new`].  [`crate::world::WorldRenderer::prepare`] must have
+    /// been called first.  Sky is drawn first with depth write disabled, then static and
+    /// mover batches are emitted.
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
         profiling::scope!("render::world_draw_opaque");
         pass.set_bind_group(0, &self.view_bg, &[]);
@@ -452,7 +512,11 @@ impl WorldRenderer {
         self.draw_layer(pass, false, &mut last_pipeline);
     }
 
-    /// Draws translucent world surfaces and translucent movers.
+    /// Draws translucent static world surfaces and translucent movers.
+    ///
+    /// Call this in the translucent/later pass after
+    /// [`crate::world::WorldRenderer::draw_opaque`].  The pass must expose the same view bind group and
+    /// depth/color state used by the renderer's pipelines.
     pub fn draw_translucent(&self, pass: &mut wgpu::RenderPass<'_>) {
         profiling::scope!("render::world_draw_translucent");
         pass.set_bind_group(0, &self.view_bg, &[]);
@@ -492,6 +556,11 @@ impl WorldRenderer {
 }
 
 impl WorldRenderer {
+    /// Builds a world renderer directly from prepared map render data.
+    ///
+    /// This is a convenience wrapper around [`crate::world::WorldRenderer::new`] that forwards the BSP,
+    /// static world mesh, and mover submesh list stored in `map`.  Its GPU lifetime and
+    /// error behavior are the same as [`crate::world::WorldRenderer::new`].
     pub fn from_map(
         device: &wgpu::Device,
         queue: &wgpu::Queue,

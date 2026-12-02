@@ -8,7 +8,20 @@
 //!                    [--out-dir DIR] [--tol-position 0.05] [--tol-velocity 0.05] [--window 125]
 //! ```
 //!
-//! Exit status: 0 identical within tolerance, 1 divergence, 2 usage or I/O error.
+//! `sample` loads one BSP, chooses a map spawn, applies the built-in movement script at
+//! 125 fixed ticks per second, and writes a versioned movement recording. `compare` loads
+//! that recording, verifies the BSP byte length and FNV-1a identity, and replays it against
+//! Rust `pmove` using the recorded Pmove commands and fixed replay rules. It can compare Rust replay against a legacy executable,
+//! a legacy recording, or the state stored in the Rust recording itself.
+//!
+//! Positions and velocities compared by this binary use the movement system's engine units;
+//! angle fields inside recordings use the legacy 16-bit-angle representation. Position and
+//! velocity tolerances default to the values in `qf_sim::compare::Tolerances`. Reports are
+//! written under `movecmp-report` unless `--out-dir` is supplied.
+//!
+//! Exit status: `0` means identical within tolerance, `1` means a replay/comparison
+//! divergence, and `2` means usage or I/O error. The binary performs no wall-clock sleep:
+//! fixed ticks are represented by recording commands and replay calls.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

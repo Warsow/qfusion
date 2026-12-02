@@ -2,8 +2,17 @@
 //! `source/common/helpers/anorms.h`, used to encode event directions exactly as
 //! the legacy `DirToByte` does.
 
+/// Number of entries in [`DIRECTIONS`] plus the legacy zero-direction sentinel.
+///
+/// Valid table indices are `0..162`; index `162` is returned by [`dir_to_byte`]
+/// for a zero vector and is not an index into [`DIRECTIONS`].
 pub const DIRECTION_COUNT: usize = 162;
 
+/// Unit vertex normals used by the legacy wall-jump event direction encoder.
+///
+/// The table is in source order and each row has `[x, y, z]` components.
+/// [`dir_to_byte`] performs the first exact match or greatest-dot-product search
+/// against this array, matching `DirToByte`'s event parameter conventions.
 pub const DIRECTIONS: [[f32; 3]; DIRECTION_COUNT] = [
     [-0.525731, 0.000000, 0.850651],
     [-0.442863, 0.238856, 0.864188],
@@ -169,7 +178,26 @@ pub const DIRECTIONS: [[f32; 3]; DIRECTION_COUNT] = [
     [-0.688191, -0.587785, -0.425325],
 ];
 
-/// Port of the legacy `DirToByte` best-match search.
+/// Encodes a collision normal or other direction using the legacy `DirToByte` search.
+///
+/// A zero vector returns `DIRECTION_COUNT` (`162`) as the sentinel. For a vector
+/// already of unit length, an exact dot product of `1.0` returns that table index
+/// immediately; otherwise the implementation chooses the table entry with the
+/// largest dot product. For non-unit inputs it follows the same dot-product search
+/// as the legacy code rather than normalizing the input first.
+///
+/// The returned byte is used to parameterize wall-jump and wall-jump-failed
+/// predicted events. It is deterministic and does not perform I/O.
+///
+/// # Example
+///
+/// ```
+/// use qf_math::Vec3;
+/// use qf_sim::movement::directions::{DIRECTION_COUNT, dir_to_byte};
+///
+/// assert_eq!(dir_to_byte(Vec3::ZERO), DIRECTION_COUNT as u8);
+/// assert_eq!(dir_to_byte(Vec3::Z), 5);
+/// ```
 pub fn dir_to_byte(dir: qf_math::Vec3) -> u8 {
     if dir.is_zero() {
         return DIRECTION_COUNT as u8;

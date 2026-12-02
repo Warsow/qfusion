@@ -65,15 +65,15 @@ fn explosion_effects_include_render_only_light() {
 }
 
 #[test]
-fn enemy_impacts_spawn_normal_hit_effects() {
+fn player_impacts_spawn_normal_hit_effects() {
     let mut fx = Fx::default();
     fx.update(
         0.0,
-        &[WeaponEvent::EnemyImpact {
+        &[WeaponEvent::Impact {
             weapon: WeaponId::Electrobolt,
             origin: Vec3::new(100.0, 0.0, 40.0),
             normal: -Vec3::X,
-            victim: 7,
+            victim: Some(7),
         }],
         &[],
     );

@@ -5,6 +5,75 @@ use super::{
 };
 
 impl Bsp {
+    /// Sweeps an axis-aligned box through world BSP geometry.
+    ///
+    /// `start` and `end` are world-space positions in BSP units.  `mins` and
+    /// `maxs` are the box offsets around the moving origin; a point trace uses
+    /// `[0.0; 3]` for both.  `contents_mask` selects geometry by bitwise
+    /// `brush.contents & mask` or `patch.contents & mask` membership.
+    ///
+    /// The BSP node tree is used to visit relevant leaves, and brushes and solid
+    /// Bezier patch facets are clipped as convex plane sets.  Duplicate leaves
+    /// and patch/brush references are avoided.  The result reports the earliest
+    /// contact in sweep fraction order.
+    ///
+    /// When `start == end`, this function performs the legacy position test:
+    /// nearby leaves are checked and touching geometry counts as
+    /// [`crate::bsp::Trace::start_solid`] and [`crate::bsp::Trace::all_solid`].
+    /// Outside such a hit, [`crate::bsp::Trace::fraction`] remains `1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::bsp::TraceError::NonFiniteInput`] if any coordinate or bound is not
+    /// finite.  Returns [`crate::bsp::TraceError::InvertedBounds`] if
+    /// `mins[axis] > maxs[axis]` on any axis.
+    ///
+    /// # Example
+    ///
+    /// A BSP with no collision nodes immediately returns an unobstructed trace:
+    ///
+    /// ```rust
+    /// use qf_content::bsp::{Bsp, Counts, Format, LightmapAtlas};
+    /// use qf_content::bsp::lightgrid::LightGrid;
+    ///
+    /// let bsp = Bsp {
+    ///     format: Format::Ibsp,
+    ///     magic: "IBSP".into(),
+    ///     version: 46,
+    ///     lumps: vec![],
+    ///     entities: String::new(),
+    ///     parsed_entities: vec![],
+    ///     shaders: vec![],
+    ///     planes: vec![],
+    ///     nodes: vec![],
+    ///     leafs: vec![],
+    ///     leaf_faces: vec![],
+    ///     leaf_brushes: vec![],
+    ///     brushes: vec![],
+    ///     brush_sides: vec![],
+    ///     models: vec![],
+    ///     vertices: vec![],
+    ///     elements: vec![],
+    ///     faces: vec![],
+    ///     lightmaps: LightmapAtlas::default(),
+    ///     lightgrid: LightGrid::default(),
+    ///     patches: vec![],
+    ///     face_patch: vec![],
+    ///     counts: Counts::default(),
+    ///     diagnostics: vec![],
+    /// };
+    ///
+    /// let trace = bsp.trace(
+    ///     [0.0, 0.0, 0.0],
+    ///     [64.0, 0.0, 0.0],
+    ///     [-16.0, -16.0, -24.0],
+    ///     [16.0, 16.0, 40.0],
+    ///     1,
+    /// ).unwrap();
+    /// assert_eq!(trace.fraction, 1.0);
+    /// assert_eq!(trace.end_position.to_array(), [64.0, 0.0, 0.0]);
+    /// assert!(!trace.start_solid);
+    /// ```
     pub fn trace(
         &self,
         start: [f32; 3],

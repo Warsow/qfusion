@@ -6,25 +6,50 @@ use super::{Cause, Comparison, Tolerances};
 
 /// Everything the report writers need.
 pub struct Report<'a> {
+    /// Source recording that supplied the Rust replay state and tick metadata.
     pub recording: &'a Recording,
+    /// Human-readable recording name used in report headings.
     pub recording_name: &'a str,
+    /// Description of the legacy/reference implementation used for the comparison.
     pub legacy_description: &'a str,
+    /// Per-tick Rust replay results, indexed by tick.
     pub rust: &'a [TickResult],
+    /// Per-tick legacy/reference results, indexed by tick.
     pub legacy: &'a [TickResult],
+    /// Tolerance-based per-tick Rust-versus-legacy comparison.
     pub comparison: &'a Comparison,
+    /// Tolerances used to classify the trajectory fields.
     pub tolerances: &'a Tolerances,
+    /// Optional trace-log-based explanation of the first divergence.
     pub cause: Option<&'a Cause>,
     /// First tick where the Rust replay differs from the Rust results stored in the file.
     pub replay_mismatch: Option<usize>,
+    /// Number of ticks that had map-trigger state resynchronized to the recording.
     pub trigger_ticks: usize,
+    /// Number of ticks in each chunk of the Markdown time-binned error table.
+    /// Values below one are treated as one by the report writer.
     pub window: usize,
 }
 
 impl Report<'_> {
+    /// Reports whether replay determinism and the movement comparison both pass.
+    ///
+    /// This is stricter than [`Comparison::passed`]: it also fails when
+    /// `replay_mismatch` records a difference between a replay and the recorded
+    /// Rust state. It does not perform additional trace-log or I/O checks.
     pub fn passed(&self) -> bool {
         self.comparison.passed() && self.replay_mismatch.is_none()
     }
 
+    /// Renders a self-contained Markdown movement-parity report.
+    ///
+    /// The output reports the map, tick rate, reference, tolerances, replay
+    /// determinism, first divergence, cause, and error-binned statistics. Position
+    /// and velocity errors are displayed in world units and world units per second;
+    /// report tick times use `tick + 1 / tick_rate_hz` seconds.
+    ///
+    /// The method does not return I/O or formatting errors: it builds the UTF-8
+    /// `String` deterministically and ignores impossible `write!` failures.
     pub fn to_markdown(&self) -> String {
         let c = self.comparison;
         let t = self.tolerances;
@@ -177,6 +202,16 @@ impl Report<'_> {
         format!("t = {:.3} s", (tick + 1) as f32 / hz)
     }
 
+    /// Renders a comma-separated per-tick comparison table.
+    ///
+    /// The first row names the columns. Each subsequent row contains the zero-based
+    /// tick, both origin vectors, both velocity vectors, component-wise maximum
+    /// position and velocity errors, grounded states, and a mismatch flag for that
+    /// tick. Origin is reported in world units, velocity in world units per second,
+    /// and component values use Rust's standard decimal formatting.
+    ///
+    /// `,`/newline escaping is not applied because this format mirrors the recorded
+    /// numeric state and field names rather than free-form text.
     pub fn to_csv(&self) -> String {
         let mut out = String::from(
             "tick,rust_x,rust_y,rust_z,legacy_x,legacy_y,legacy_z,rust_vx,rust_vy,rust_vz,legacy_vx,legacy_vy,legacy_vz,position_error,velocity_error,rust_grounded,legacy_grounded,mismatch\n",

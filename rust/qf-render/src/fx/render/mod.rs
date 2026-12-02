@@ -1,4 +1,26 @@
 //! GPU renderer for 3D weapon projectiles, impact models, billboard sprites, and beams.
+//!
+//! [`crate::fx::FxRenderer`] is the GPU-facing stage of the effects pipeline.  It consumes the
+//! CPU-only [`crate::fx::Fx`] state, stock asset metadata, and the current camera
+//! matrices to prepare a frame:
+//!
+//! 1. world-space projectiles are checked against the first-person minimum draw distance;
+//! 2. impact models, first-person beams, and billboards are converted to GPU draws;
+//! 3. dynamic vertices/indices and draw/view uniforms are uploaded through the supplied
+//!    staging belt and command encoder;
+//! 4. [`crate::fx::FxRenderer::draw`] binds the view and per-draw resources and emits indexed draws.
+//!
+//! Positions and orientations for projectiles and effects remain in world units.
+//! `mvp` is the caller-provided world-to-clip matrix and `eye`/`view_angles` are in
+//! world coordinates/degrees.  The renderer assumes a reversed-Z depth attachment using
+//! [`crate::world::DEPTH_FORMAT`].  It owns persistent model,
+//! shader, sampler, bind-group, and dynamic buffer resources; those resources remain
+//! valid until the renderer is dropped or the device is destroyed.
+//!
+//! Construct with a device/queue and registered asset references.  Missing optional
+//! models or textures are skipped or replaced with a checker texture and warnings; this
+//! constructor is infallible.  Call [`crate::fx::FxRenderer::prepare`] after advancing
+//! [`crate::fx::Fx`] and before recording [`crate::fx::FxRenderer::draw`] for that frame.
 
 use std::collections::HashMap;
 
@@ -29,6 +51,18 @@ use types::{
 };
 
 impl FxRenderer {
+    /// Creates the effect GPU resources and loads stock assets.
+    ///
+    /// `device` and `queue` must belong to the same wgpu instance/device, and `format`
+    /// must be the color format used by later render passes.  `static_assets` is the
+    /// renderer's asset-registration manifest; missing registrations are warned about
+    /// and rendered with best available fallbacks.  The constructor creates shader
+    /// modules, pipelines, samplers, view/draw buffers, and initial dynamic geometry
+    /// buffers, so it is intended to run after wgpu initialization rather than on every
+    /// frame.
+    ///
+    /// The method is infallible from the Rust API: unreadable models/textures and missing
+    /// hand projection rigs are omitted or logged instead of returning an error.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -209,6 +243,23 @@ impl FxRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Builds one frame of effect draws and uploads its GPU data.
+    ///
+    /// `mvp` is the current world-to-clip matrix.  `eye` is the camera position in world
+    /// units and `view_angles` is `[pitch, yaw, roll]` in degrees.  `local_player` is used
+    /// to project held/local beams through the weapon rig.  `aspect` is target width/height
+    /// and `view_fov_x` is the horizontal field of view in degrees; `zoomed` chooses the
+    /// weapon rig's zoom scale.  `time` is used for shader animation and stage UV uniforms.
+    ///
+    /// `projectiles` and `fx` supply render input.  The method clears prior prepared draws,
+    /// filters invisible/projectile-clipped effects, emits model/beacon/beam/billboard draws
+    /// in stable categories, grows persistent dynamic buffers if needed, and uses `belt`/
+    /// `encoder` to upload view, draw, vertex, and index data.  It does not begin a render
+    /// pass or submit commands.
+    ///
+    /// Call this before [`crate::fx::FxRenderer::draw`].  Reusing `belt` and `encoder` across the
+    /// frame, and finishing the staging belt in submission order, is the caller's
+    /// responsibility.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -496,6 +547,16 @@ impl FxRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Emits all prepared effect draws into `pass`.
+    ///
+    /// Opaque draws are issued before blended draws.  Projectiles and hits use prepared
+    /// MD3 buffers, beams and billboards use dynamic buffers, and model indices are
+    /// preserved.  The pass must use the same color format/depth convention supplied to
+    /// [`crate::fx::FxRenderer::new`], and must have a compatible view bind point.  The method binds
+    /// the renderer's view, per-draw, and texture resources; callers should not replace
+    /// the first three bind groups or pipeline state expected by the FX shaders.
+    ///
+    /// If [`crate::fx::FxRenderer::prepare`] produced no visible draws, this method emits nothing.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         profiling::scope!("render::fx_draw");
         if self.opaque_draws.is_empty() && self.blended_draws.is_empty() {

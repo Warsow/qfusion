@@ -7,8 +7,11 @@ use crate::movement::pmove::{
 
 use super::{BrushModels, LumpIndex, Mover, MoverPose, MoverPoseCache, pose_of};
 
-/// Movement collision with movers added to a static world: every hit by a
-/// mover reports its lump index as the entity number.
+/// Movement collision view that overlays active movers on static world geometry.
+///
+/// Traces use the nearest static or mover hit. A mover hit reports the mover's
+/// lump index as the collision entity number, and point contents include
+/// model-contact contents from active models.
 pub struct MoverWorld<'a> {
     world: &'a dyn PmoveWorld,
     models: &'a dyn BrushModels,
@@ -16,6 +19,11 @@ pub struct MoverWorld<'a> {
 }
 
 impl<'a> MoverWorld<'a> {
+    /// Builds collision view by overlaying active mover poses onto `world`.
+    ///
+    /// `models` traces and checks inline brush models. Movers are examined in
+    /// the order of `poses`, so callers that need stable slice order should
+    /// supply the cache in lump order.
     pub fn new(
         world: &'a dyn PmoveWorld,
         models: &'a dyn BrushModels,
@@ -79,7 +87,9 @@ impl PmoveWorld for MoverWorld<'_> {
 
 /// A player as seen by the pushers.
 pub struct PushedPlayer<'a> {
+    /// Engine slot of a registered walking player, or `None` for standalone pmove state.
     pub slot: Option<u8>,
+    /// Mutable movement state updated by mover collision and pushing.
     pub state: &'a mut PmoveState,
     /// Entity standing on after the last movement command.
     pub ground_entity: Option<i32>,

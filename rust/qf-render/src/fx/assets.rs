@@ -1,4 +1,17 @@
 //! Stock projectile, impact, sprite, and beam assets plus effect math.
+//!
+//! The enums in this module provide stable indices and canonical virtual paths for the
+//! stock content used by [`crate::fx::FxRenderer`].  [`crate::fx::FxRenderer::new`] matches these
+//! asset paths against registered assets, loads optional models when available, and
+//! warns when required content is missing.  Missing textures and unreadable stock models
+//! fall back according to the effect loader; they do not make construction fallible.
+//!
+//! [`crate::fx::assets::BeamKind`], [`crate::fx::assets::SpriteKind`],
+//! [`crate::fx::assets::ProjectileModel`], and [`crate::fx::assets::HitModel`] describe render
+//! assets, not simulation weapons.  Their indices are array offsets used in the effect
+//! renderer's fixed-size asset tables and must remain in lockstep with
+//! [`crate::fx::assets::ProjectileModel::ALL`]
+//! and the corresponding arrays for the other kinds.
 
 pub use super::Fx;
 use qf_content::assets::paths::{models, shaders};
@@ -11,16 +24,27 @@ use crate::model::tag_matrix;
 use crate::world::Content;
 
 /// Stock projectile `.md3` assets (`source/common/facilities/gs_qrespath.h`).
+///
+/// Each variant maps to a canonical VFS model path and to a slot in
+/// [`crate::fx::FxRenderer`]'s projectile-model table.  Unsupported weapons
+/// have no projectile model and are represented by
+/// [`ProjectileModel::for_weapon`] returning `None`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ProjectileModel {
+    /// Gunblade projectile model.
     Gunblade,
+    /// Grenade projectile model.
     Grenade,
+    /// Rocket projectile model.
     Rocket,
+    /// Plasma projectile model.
     Plasma,
+    /// Shockwave projectile model.
     Shockwave,
 }
 
 impl ProjectileModel {
+    /// All stock projectile variants in table-index order.
     pub const ALL: [Self; 5] = [
         Self::Gunblade,
         Self::Grenade,
@@ -29,10 +53,12 @@ impl ProjectileModel {
         Self::Shockwave,
     ];
 
+    /// Returns this variant's slot in [`ProjectileModel::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
+    /// Returns the canonical VFS path of this projectile model.
     pub const fn path(self) -> &'static str {
         match self {
             Self::Gunblade => models::PROJECTILE_GUNBLADE,
@@ -43,6 +69,20 @@ impl ProjectileModel {
         }
     }
 
+    /// Maps a stock weapon to its projectile model, if one has a `.md3` asset.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use qf_render::fx::assets::ProjectileModel;
+    /// use qf_sim::combat::WeaponId;
+    ///
+    /// assert_eq!(
+    ///     ProjectileModel::for_weapon(WeaponId::RocketLauncher),
+    ///     Some(ProjectileModel::Rocket)
+    /// );
+    /// assert_eq!(ProjectileModel::for_weapon(WeaponId::Machinegun), None);
+    /// ```
     pub const fn for_weapon(weapon: WeaponId) -> Option<Self> {
         match weapon {
             WeaponId::Gunblade => Some(Self::Gunblade),
@@ -56,17 +96,27 @@ impl ProjectileModel {
 }
 
 /// Stock impact / explosion `.md3` models (`models/weapon_hits/...`).
+///
+/// These variants are fixed table entries used for transient hit geometry.  Their
+/// [`HitModel::path`] values are loaded once and then reused for all hits of that kind.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HitModel {
+    /// Bullet impact model.
     Bullet,
+    /// Gunblade blast model.
     GunbladeBlast,
+    /// Plasma impact model.
     Plasma,
+    /// Lasergun impact model.
     Lasergun,
+    /// Electrobolt impact model.
     Electrobolt,
+    /// Instagun impact model.
     Instagun,
 }
 
 impl HitModel {
+    /// All stock impact variants in table-index order.
     pub const ALL: [Self; 6] = [
         Self::Bullet,
         Self::GunbladeBlast,
@@ -76,10 +126,12 @@ impl HitModel {
         Self::Instagun,
     ];
 
+    /// Returns this variant's slot in [`HitModel::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
+    /// Returns the canonical VFS path of this impact model.
     pub const fn path(self) -> &'static str {
         match self {
             Self::Bullet => models::HIT_BULLET,
@@ -93,19 +145,31 @@ impl HitModel {
 }
 
 /// Stock 3D billboard sprite shaders (`scripts/gfx.shader`).
+///
+/// The variants select a shader table entry and animation behavior.  They do not own
+/// textures or GPU state; [`crate::fx::FxRenderer`] caches those resources.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SpriteKind {
+    /// Large rocket-style explosion fireball.
     RocketExplosion,
+    /// Ground/area explosion ring.
     ExplosionRing,
+    /// Generic smoke puff.
     SmokePuff,
+    /// Rocket exhaust smoke.
     RocketSmoke,
+    /// Rocket exhaust fire.
     RocketFire,
+    /// Grenade smoke.
     GrenadeSmoke,
+    /// Small directional light/flare.
     Flare,
+    /// Shockwave ring billboard.
     BeamRing,
 }
 
 impl SpriteKind {
+    /// All stock sprite variants in table-index order.
     pub const ALL: [Self; 8] = [
         Self::RocketExplosion,
         Self::ExplosionRing,
@@ -117,10 +181,12 @@ impl SpriteKind {
         Self::BeamRing,
     ];
 
+    /// Returns this variant's slot in [`SpriteKind::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
+    /// Returns the canonical shader name used to render this sprite.
     pub const fn shader(self) -> &'static str {
         match self {
             Self::RocketExplosion => shaders::ROCKET_EXPLOSION,
@@ -134,21 +200,33 @@ impl SpriteKind {
         }
     }
 
+    /// Returns whether animation frame selection should stop at the final frame.
+    ///
+    /// This is currently true only for rocket explosions.  Other billboard kinds wrap
+    /// their shader animation frames according to stage FPS.
     pub const fn clamp_anim(self) -> bool {
         matches!(self, Self::RocketExplosion)
     }
 }
 
 /// Stock 3D beam / tracer shaders (`scripts/polybeams.shader`).
+///
+/// Each variant supplies a shader table entry, default width, and texture tile length.
+/// Tracer beams may use weapon-specific narrower widths in [`crate::fx::BeamEffect`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BeamKind {
+    /// Short bullet tracer segment.
     BulletTracer,
+    /// Held lasergun beam.
     LaserBeam,
+    /// Electrobolt beam with multi-plane geometry.
     ElectroBeam,
+    /// Instagun beam with stronger early fade and reduced opacity.
     InstaBeam,
 }
 
 impl BeamKind {
+    /// All stock beam variants in table-index order.
     pub const ALL: [Self; 4] = [
         Self::BulletTracer,
         Self::LaserBeam,
@@ -156,10 +234,12 @@ impl BeamKind {
         Self::InstaBeam,
     ];
 
+    /// Returns this variant's slot in [`BeamKind::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
+    /// Returns the canonical shader name used to render this beam.
     pub const fn shader(self) -> &'static str {
         match self {
             Self::BulletTracer => shaders::BULLET_TRACER,
@@ -169,6 +249,7 @@ impl BeamKind {
         }
     }
 
+    /// Returns the default full beam width in world units.
     pub const fn width(self) -> f32 {
         match self {
             Self::BulletTracer => 6.0,
@@ -178,6 +259,10 @@ impl BeamKind {
         }
     }
 
+    /// Returns the shader texture length used to repeat along the beam.
+    ///
+    /// Bullet tracers use their visible segment length instead, so this value mainly
+    /// describes the stock continuous-beam kinds.
     pub const fn tile_length(self) -> f32 {
         match self {
             Self::BulletTracer => 96.0,
@@ -187,6 +272,14 @@ impl BeamKind {
     }
 }
 
+/// Builds a right-handed model matrix for an oriented world-space effect.
+///
+/// `forward` defines the effect's local X axis.  It is normalized with a fallback of
+/// positive X when it is zero.  `roll_rad` rotates the local Y/Z basis around forward,
+/// and `scale` is applied uniformly to all three axes.  The returned matrix is in
+/// world units and can be used for MD3 impact/projectile instances.
+///
+/// The function does not upload anything and has no GPU resource requirements.
 pub fn oriented_matrix(origin: Vec3, forward: Vec3, roll_rad: f32, scale: f32) -> Mat4 {
     let f = forward.normalized_or(Vec3::X);
     let ref_up = if f.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
@@ -208,6 +301,10 @@ pub fn oriented_matrix(origin: Vec3, forward: Vec3, roll_rad: f32, scale: f32) -
 
 /// Hides newly-fired projectiles while their tail mesh would clip behind the first-person camera
 /// (`MIN_DRAWDISTANCE_FIRSTPERSON` in `source/client/cgame/cg_main.cpp`).
+///
+/// Projectiles younger than 80 ms use weapon-specific minimum distances; older projectiles
+/// are always visible.  `eye` is in world units and the distance threshold is squared
+/// internally to avoid a square root.
 pub fn projectile_visible(p: &Projectile, eye: Vec3) -> bool {
     if p.age_ms >= 80 {
         return true;
@@ -221,6 +318,17 @@ pub fn projectile_visible(p: &Projectile, eye: Vec3) -> bool {
     (p.origin - eye).length_squared() >= min_dist * min_dist
 }
 
+/// First-person weapon projection data loaded from the hand and weapon MD3 assets.
+///
+/// A rig combines:
+///
+/// * interpolated `"tag_weapon"` frames from the stock hand model;
+/// * the weapon model's `"tag_flash"` origin;
+/// * the hand offset and animation information in the weapon `.cfg`.
+///
+/// It is used to place first-person beam origins at the muzzle.  The rig owns plain
+/// render data and is cacheable: it may be loaded once and reused for every prepare
+/// frame.
 #[derive(Clone, Debug)]
 pub struct WeaponProjectionRig {
     hand_tags: Vec<Md3Tag>,
@@ -275,6 +383,17 @@ fn hand_config(config: &[u8]) -> Option<(Vec3, [f32; 3], usize, usize, f32)> {
 }
 
 impl WeaponProjectionRig {
+    /// Loads projection data for `weapon` through the VFS-backed `content`.
+    ///
+    /// The method requires:
+    ///
+    /// * `models/weapons/<name>/<name>.md3`;
+    /// * `models/weapons/<name>/<name>_hand.md3` with a `tag_weapon` tag;
+    /// * `models/weapons/<name>/<name>.cfg` with a valid `handOffset` and animation.
+    ///
+    /// Errors include the virtual path and a human-readable cause.  They are returned
+    /// directly for missing/unreadable models and configs or invalid tag/animation data.
+    /// This method performs no GPU allocation.
     pub fn load(content: &Content, weapon: WeaponId) -> Result<Self, String> {
         let name = weapon.def().name;
         let weapon_path = format!("models/weapons/{name}/{name}.md3");
@@ -341,6 +460,12 @@ impl WeaponProjectionRig {
         }
     }
 
+    /// Projects the stock weapon flash origin into world space for the given view.
+    ///
+    /// `eye` and the result are world-space positions.  `view_angles` is
+    /// `[pitch, yaw, roll]` in degrees.  `animation_age` is seconds since the strong
+    /// attack animation began; it is clamped and interpolated across the configured frame
+    /// range.  Aspect and zoom corrections are not applied by this overload.
     pub fn projection_source(&self, eye: Vec3, view_angles: [f32; 3], animation_age: f32) -> Vec3 {
         self.projection_source_scaled(eye, view_angles, animation_age, 1.0, 1.0)
     }
@@ -381,6 +506,13 @@ impl WeaponProjectionRig {
         Vec3::new(projected.x, projected.y, projected.z)
     }
 
+    /// Projects the weapon flash origin with first-person aspect/FOV scaling.
+    ///
+    /// `eye` is world space and `view_angles` is `[pitch, yaw, roll]` in degrees.
+    /// `animation_age` is seconds.  `aspect` is viewport width divided by height,
+    /// `view_fov_x` is the horizontal FOV in degrees, and `zoomed` selects the zoomed
+    /// weapon-axis scale.  The result is the world-space muzzle position used as a beam
+    /// start when rig data is available.
     pub fn projection_source_for_view(
         &self,
         eye: Vec3,
@@ -426,6 +558,12 @@ fn adjusted_fov_x(fov_x: f32, aspect: f32) -> f32 {
     calc_fov_x(four_by_three_y, aspect).max(fov_x)
 }
 
+/// Loads projection rigs for the stock weapons that have first-person beam starts.
+///
+/// The resulting map contains only successful loads.  Each failure is logged and omitted;
+/// this function does not return an error or create GPU resources.  Renderers should
+/// treat a missing rig for a weapon as an ordinary fallback to the event's `from`
+/// position.
 pub fn load_weapon_projection_rigs(content: &Content) -> HashMap<WeaponId, WeaponProjectionRig> {
     [
         WeaponId::Machinegun,
@@ -446,7 +584,12 @@ pub fn load_weapon_projection_rigs(content: &Content) -> HashMap<WeaponId, Weapo
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Projects the first-person ray through the stock hand/weapon tag hierarchy.
+/// Projects a beam origin through the stock hand/weapon tag hierarchy.
+///
+/// If `rig` is `None`, `from` is returned unchanged.  Otherwise `eye` and `view_angles`
+/// define the current first-person view, `animation_age` selects a hand frame,
+/// `aspect` and `view_fov_x` apply weapon projection scaling, and `zoomed` selects the
+/// zoomed scale.  The result is a world-space beam start position.
 pub fn beam_start(
     rig: Option<&WeaponProjectionRig>,
     from: Vec3,

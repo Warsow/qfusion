@@ -1,4 +1,56 @@
-//! Game-facing audio front end: turns engine [`SoundEvent`]s into mixer commands.
+//! Game-facing audio front end for [`qf_sim::sound::SoundEvent`] values.
+//!
+//! [`crate::system::AudioSystem`] owns a [`crate::mixer::MixerHandle`] and a [`crate::cache::SoundCache`]. Its
+//! control methods send listener, master-volume, loop, and stop commands to the
+//! real-time or offline mixer, while `handle_event` loads decoded assets before
+//! queuing play or update commands.
+//!
+//! The system has two distinct content-failure behaviors:
+//!
+//! * An asset configured with [`crate::system::AudioSystem::add_fallback`] may substitute a
+//!   fallback only when the original asset is missing. A decode failure never
+//!   activates that substitution.
+//! * [`crate::system::AudioSystem::take_reports`] drains human-readable diagnostics. Missing
+//!   and undecodable files are reported once per name while the system is alive;
+//!   successful fallback substitutions are also reported once.
+//!
+//! Local and world sound placement are translated according to the legacy priority
+//! and channel rules. Local one-shot sounds have `Local` priority, world one-shots
+//! have `OneShot`, and looping local/world sounds use `Loop`. Local one-shots on
+//! named entity channels replace an existing voice on the same entity/channel.
+//! Queue overflow and voice priority rejection are recorded by the mixer and are
+//! not converted into load reports.
+//!
+//! # Device-free example
+//!
+//! ```
+//! use qf_audio::cache::SoundSource;
+//! use qf_audio::mixer;
+//! use qf_audio::system::AudioSystem;
+//! use qf_sim::sound::{
+//!     SoundChannel, SoundEvent, SoundName, SoundPosition,
+//! };
+//!
+//! struct EmptySource;
+//! impl SoundSource for EmptySource {
+//!     fn read(&self, _path: &str) -> Option<Vec<u8>> {
+//!         None
+//!     }
+//! }
+//!
+//! let (handle, mut mixer) = mixer::create(48_000);
+//! let mut audio = AudioSystem::new(handle, EmptySource);
+//! audio.handle_event(&SoundEvent::Play {
+//!     sound: SoundName::Path("sounds/missing".into()),
+//!     position: SoundPosition::Local,
+//!     volume: 1.0,
+//!     channel: SoundChannel::Auto,
+//! });
+//! assert_eq!(audio.take_reports().len(), 1);
+//! let mut stereo = [0.0_f32; 4];
+//! mixer.render(&mut stereo);
+//! assert_eq!(stereo, [0.0, 0.0, 0.0, 0.0]);
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,9 +67,15 @@ use crate::mixer::{
 };
 use crate::spatial::Listener;
 
-/// Default of the legacy `s_volume` cvar.
+/// Initial master volume used by [`AudioSystem::new`].
+///
+/// This is the legacy `s_volume` default (`0.8`). The mixer later clamps any
+/// master-volume command to `0.0..=4.0`.
 pub const DEFAULT_MASTER_VOLUME: f32 = 0.8;
-/// Model used for `*sound` names until the client selects another one.
+/// Player-model directory used until [`AudioSystem::set_player_model`] replaces it.
+///
+/// Model-dependent names such as jump and dash sounds resolve below this stock
+/// model name until a client chooses another.
 pub const DEFAULT_PLAYER_MODEL: &str = "padpork";
 /// Entity id used for channel replacement of the local player's sounds.
 const LOCAL_PLAYER_ENTITY: u32 = u32::MAX;
@@ -41,7 +99,28 @@ fn variants(sound: PlayerSound) -> u32 {
     }
 }
 
-/// Resolves a model-dependent sound (`*jump_1`) to an asset path; `variant` wraps around.
+/// Resolves a model-dependent player sound to its stock asset path.
+///
+/// Jump, dash, and wall-jump sounds have two recorded variants; the supplied
+/// variant wraps through `1` and `2`. Fall sounds have one recorded set and map
+/// levels from zero through two to `fall_0`, `fall_1`, and `fall_2`; the
+/// implementation clamps fall levels above two to `fall_2`.
+///
+/// # Example
+///
+/// ```
+/// use qf_audio::system::player_sound_path;
+/// use qf_sim::sound::PlayerSound;
+///
+/// assert_eq!(
+///     player_sound_path("padpork", PlayerSound::Jump, 3),
+///     "sounds/players/padpork/jump_2",
+/// );
+/// assert_eq!(
+///     player_sound_path("padpork", PlayerSound::Fall(9), 0),
+///     "sounds/players/padpork/fall_2",
+/// );
+/// ```
 pub fn player_sound_path(model: &str, sound: PlayerSound, variant: u32) -> String {
     let n = variant % variants(sound) + 1;
     let file = match sound {
@@ -53,7 +132,14 @@ pub fn player_sound_path(model: &str, sound: PlayerSound, variant: u32) -> Strin
     qf_content::assets::paths::player_sound(model, &file)
 }
 
-/// Every asset the built-in events can request, for preloading and diagnostics.
+/// Returns every stock asset requested by known built-in sounds and player events.
+///
+/// The list includes teleport, jump-pad and launch-pad effects, wall-jump failure,
+/// both variants of jump/dash/wall-jump player sounds, fall levels zero through
+/// two, and every weapon and item sound in
+/// [`qf_sim::sound::WEAPON_AND_ITEM_SOUNDS`]. It is suitable for
+/// [`AudioSystem::preload`], but [`AudioSystem::preload_builtin`] adds no
+/// other speaker or mover assets discovered by the map or entity system.
 pub fn builtin_sound_paths(model: &str) -> Vec<String> {
     let mut paths = vec![
         SOUND_TELEPORT_IN.to_string(),
@@ -74,6 +160,17 @@ pub fn builtin_sound_paths(model: &str) -> Vec<String> {
     paths
 }
 
+/// Control-side adapter between simulation sound events and a mixer.
+///
+/// `AudioSystem` retains a source cache, loop-key bookkeeping, player-model
+/// state, and fallback/report state. It does not own an output stream or a
+/// [`crate::mixer::Mixer`]; construct those separately and pass the matching
+/// [`MixerHandle`] to [`Self::new`].
+///
+/// The system is intended for game-thread use. `handle_event` may read and decode
+/// content from `S`, and `preload` is likewise synchronous; repeated asset lookups
+/// are memoized by the cache. Commands are pushed into the mixer ring rather than
+/// rendered directly.
 pub struct AudioSystem<S> {
     handle: MixerHandle,
     cache: SoundCache<S>,
@@ -86,6 +183,13 @@ pub struct AudioSystem<S> {
 }
 
 impl<S: SoundSource> AudioSystem<S> {
+    /// Creates the control-side system around `handle` and `source`.
+    ///
+    /// It creates an empty [`crate::cache::SoundCache`], selects
+    /// [`DEFAULT_PLAYER_MODEL`], installs an empty fallback table and loop map,
+    /// and sends [`crate::mixer::Command::SetMasterVolume`] with
+    /// [`DEFAULT_MASTER_VOLUME`] to the mixer. The source is retained for later
+    /// cache reads. This constructor does not open a device or preload assets.
     pub fn new(mut handle: MixerHandle, source: S) -> Self {
         handle.send(Command::SetMasterVolume(DEFAULT_MASTER_VOLUME));
         Self {
@@ -100,14 +204,28 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
+    /// Changes the model used to resolve [`qf_sim::sound::SoundName::Player`].
+    ///
+    /// The string is stored verbatim and used by [`player_sound_path`] for future
+    /// resolution. It does not rewrite or restart already active voices.
     pub fn set_player_model(&mut self, model: &str) {
         self.player_model = model.to_string();
     }
 
+    /// Sends a new master volume to the mixer.
+    ///
+    /// The value is passed through this command without a system-side clamp.
+    /// [`crate::mixer::Mixer`] clamps it to `0.0..=4.0` when it drains the
+    /// command. Queue rejection is counted on the [`MixerHandle`] and is available
+    /// through [`Self::dropped_commands`] and [`Self::stats`].
     pub fn set_master_volume(&mut self, volume: f32) {
         self.handle.send(Command::SetMasterVolume(volume));
     }
 
+    /// Sends a listener origin and yaw to the mixer.
+    ///
+    /// Yaw is in degrees and is converted with the listener conventions in
+    /// [`crate::spatial::Listener::from_yaw`]. Pitch and roll are not inputs.
     pub fn set_listener(&mut self, origin: qf_math::Vec3, yaw_degrees: f32) {
         self.handle.send(Command::SetListener(Listener::from_yaw(
             origin,
@@ -115,21 +233,44 @@ impl<S: SoundSource> AudioSystem<S> {
         )));
     }
 
+    /// Stops every mixer voice and forgets all tracked loop keys.
+    ///
+    /// This sends [`crate::mixer::Command::StopAll`]. The mixer marks active voices
+    /// for stopping and removes them during the next render; this method does not
+    /// wait for callback completion.
     pub fn stop_all(&mut self) {
         self.loops.clear();
         self.handle.send(Command::StopAll);
     }
 
+    /// Returns the number of mixer commands dropped by a full control ring.
+    ///
+    /// This is a counter shared with the mixer handle and audio device wrapper.
+    /// It does not include a missing/undecodable asset, which is reported through
+    /// [`Self::take_reports`].
     pub fn dropped_commands(&self) -> u64 {
         self.handle.dropped_commands()
     }
 
+    /// Returns a point-in-time snapshot of mixer runtime counters.
+    ///
+    /// The snapshot includes active, dropped-voice, and dropped-command counts,
+    /// callback count, and peak callback duration. See
+    /// [`crate::mixer::AudioStatsSnapshot`] for field semantics.
     pub fn stats(&self) -> AudioStatsSnapshot {
         self.handle.stats()
     }
 
-    /// Opt-in fallback: when `name` is missing from the content, `fallback` is played instead
-    /// (the substitution is still reported once). Decode errors are never substituted.
+    /// Registers an exact-name fallback for an asset that is missing.
+    ///
+    /// If `name` is not readable through the cache, `fallback` is loaded and used
+    /// for that event or preload call. The successful substitution is reported once
+    /// through [`Self::take_reports`] as a diagnostic. If `fallback` is also
+    /// missing or cannot decode, it is reported as the load error instead.
+    ///
+    /// A fallback is considered only for [`crate::cache::SoundError::NotFound`].
+    /// Readable but corrupt or unsupported content produces
+    /// [`crate::cache::SoundError::Decode`] and is never replaced.
     pub fn add_fallback(&mut self, name: &str, fallback: &str) {
         self.fallbacks
             .insert(name.to_string(), fallback.to_string());
@@ -147,8 +288,15 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
-    /// One message per distinct failure (missing or undecodable sound); the caller shows
-    /// them. Nothing is ever substituted for a sound that failed to load.
+    /// Removes and returns pending human-readable content diagnostics.
+    ///
+    /// Each distinct name key is reported only once per system lifetime. Draining
+    /// the queue does not reset that de-duplication set, so a later call to
+    /// [`Self::take_reports`] is empty until a new, different name produces a
+    /// report. Missing and decode errors are included, as is an opt-in fallback
+    /// substitution. The same report text is not produced again.
+    ///
+    /// Taking reports never changes cache entries or mixer state.
     pub fn take_reports(&mut self) -> Vec<String> {
         std::mem::take(&mut self.reports)
     }
@@ -159,7 +307,17 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
-    /// Loads sounds ahead of time so gameplay never stalls on disk or decoding.
+    /// Loads and decodes an iterable of sound names ahead of playback.
+    ///
+    /// Each item is converted to `&str` through `AsRef<str>`. Successful buffers
+    /// are retained by the cache, so later event handling can reuse the `Arc`
+    /// without another source read or decode. Missing names and decode failures
+    /// are added once to the pending report queue; fallback rules from
+    /// [`Self::add_fallback`] apply during loading.
+    ///
+    /// Preloading is synchronous and may read or decode every new name. It does
+    /// not send play or loop commands. `take_reports` should be called to collect
+    /// diagnostics after preloading.
     pub fn preload<I, N>(&mut self, names: I)
     where
         I: IntoIterator<Item = N>,
@@ -174,6 +332,12 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
+    /// Preloads the stock built-in and weapon/item asset names for the current player model.
+    ///
+    /// This calls [`Self::preload`] with [`builtin_sound_paths`] and therefore also
+    /// collects missing or undecodable built-in assets in the report queue.
+    /// Map-speaker and mover names are not included; preload those separately
+    /// using [`Self::preload`] when they are known.
     pub fn preload_builtin(&mut self) {
         let paths = builtin_sound_paths(&self.player_model);
         self.preload(paths);
@@ -198,6 +362,58 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
+    /// Applies one simulation [`qf_sim::sound::SoundEvent`] to the cache and mixer.
+    ///
+    /// - `Play` resolves a path or player-model variant and queues a one-shot or
+    ///   channel-managed voice. Local one-shots use `Local` priority; world
+    ///   one-shots use `OneShot`.
+    /// - `LoopStart` updates an existing voice if the loop key and resolved path
+    ///   are unchanged, so position and volume change without restarting it. A
+    ///   changed path stops the old loop first and starts the new one.
+    /// - `LoopStop` removes the loop key and queues `Stop` for its voice.
+    ///
+    /// Volume on play events is clamped to `0.0..=1.0`. World placement is used
+    /// only when attenuation is greater than zero; zero or negative attenuation
+    /// is treated as local placement. Local named channels replace an existing
+    /// local voice on the same `(entity, channel)`.
+    ///
+    /// Missing content without a successful opt-in fallback, and undecodable
+    /// content, produce one pending diagnostic and no play command. A successful
+    /// fallback instead plays the fallback and reports its substitution once.
+    /// Mixer ring overflow and priority rejection are mixer counters rather than method
+    /// return values: this method has no `Result` and reports no queue failure.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use qf_audio::cache::SoundSource;
+    /// use qf_audio::mixer;
+    /// use qf_audio::system::AudioSystem;
+    /// use qf_sim::sound::{
+    ///     SoundChannel, SoundEvent, SoundName, SoundPosition,
+    /// };
+    ///
+    /// struct EmptySource;
+    /// impl SoundSource for EmptySource {
+    ///     fn read(&self, _path: &str) -> Option<Vec<u8>> {
+    ///         None
+    ///     }
+    /// }
+    ///
+    /// let (handle, mut mixer) = mixer::create(48_000);
+    /// let mut audio = AudioSystem::new(handle, EmptySource);
+    /// audio.handle_event(&SoundEvent::Play {
+    ///     sound: SoundName::Path("missing".into()),
+    ///     position: SoundPosition::Local,
+    ///     volume: 1.0,
+    ///     channel: SoundChannel::Auto,
+    /// });
+    /// assert_eq!(audio.take_reports().len(), 1);
+    ///
+    /// let mut out = [0.0_f32; 2];
+    /// mixer.render(&mut out);
+    /// assert_eq!(out, [0.0, 0.0]);
+    /// ```
     pub fn handle_event(&mut self, event: &SoundEvent) {
         match event {
             SoundEvent::Play {

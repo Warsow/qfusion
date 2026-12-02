@@ -1,3 +1,10 @@
+//! Entity-classname to stock MD3 model placement mappings.
+//!
+//! These helpers translate Warsow-style entity data into
+//! [`crate::assets::EntityModelReference`]
+//! values. They do not read or validate assets in the VFS; callers use the returned
+//! model paths for loading and attachment.
+
 use super::paths::models;
 use super::{EntityModelReference, paths};
 use crate::bsp::entities::Entity;
@@ -18,6 +25,18 @@ fn stationary(model: impl Into<String>) -> EntityModelReference {
     }
 }
 
+/// Maps a lowercased entity classname to stock MD3 model references.
+///
+/// Weapon classnames select a primary weapon model and, for Gunblade, Instagun,
+/// and Shockwave, an attached barrel model with `tag_barrel`. Ammo classnames
+/// map known weak/legacy ammo prefixes to the ammo box; unknown ammo classnames
+/// return no models. Armor and health classnames use their size/tier aliases,
+/// and the function includes legacy Quake-style powerup, flag, ammo, and capture
+/// names.
+///
+/// The returned models are VFS-style paths, with `animated: true` for ordinary
+/// pickup/weapon placements and `animated: false` for fixed stock placements
+/// such as flag bases and capture indicators.
 pub fn models_for_classname(classname: &str) -> Vec<EntityModelReference> {
     let classname = classname.to_ascii_lowercase();
     if let Some(weapon) = classname.strip_prefix("weapon_")
@@ -91,6 +110,33 @@ pub fn models_for_classname(classname: &str) -> Vec<EntityModelReference> {
     }
 }
 
+/// Maps a BSP entity to stock and explicitly supplied MD3 model references.
+///
+/// A `capture_area_indicator` entity uses `arealetter` for `a` through `d`;
+/// other or missing letters fall back to the generic capture indicator.
+/// `item_health` with spawnflags bit 2 set uses the mega model, otherwise
+/// medium health. All other classnames use [`models_for_classname`].
+///
+/// If the classname mapping is empty, an explicit `model` ending in `.md3` is
+/// accepted when it is not a BSP inline-model reference (`*name`). An explicit
+/// `model2` is always accepted independently and must also end in `.md3`.
+/// Explicit paths are normalized to `/`, stripped of leading `/`, and lowercased.
+///
+/// # Example
+/// ```rust
+/// use qf_content::assets::{entity_models, paths};
+/// use qf_content::bsp::entities::Entity;
+///
+/// let entity = Entity {
+///     properties: vec![
+///         ("classname".into(), "capture_area_indicator".into()),
+///         ("arealetter".into(), "b".into()),
+///     ],
+/// };
+/// let models = entity_models::models_for_entity(&entity);
+/// assert_eq!(models[0].model, paths::capture_model("b"));
+/// assert!(!models[0].animated);
+/// ```
 pub fn models_for_entity(entity: &Entity) -> Vec<EntityModelReference> {
     let classname = entity.get("classname").unwrap_or("");
     let lower = classname.to_ascii_lowercase();

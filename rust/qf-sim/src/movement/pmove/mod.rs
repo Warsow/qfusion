@@ -2,14 +2,16 @@
 //! Port of the legacy Warsow player movement (`source/common/facilities/gs_pmove.cpp`).
 //!
 //! The implementation is independent of rendering, windowing and the BSP
-//! format: it moves a [`PmoveState`] through any [`PmoveWorld`]. The same code
+//! format: it moves a [`crate::movement::pmove::PmoveState`] through any
+//! [`crate::movement::pmove::PmoveWorld`]. The same code
 //! can therefore run for local play, server authority and client prediction.
 //!
 //! Arithmetic deliberately mirrors the legacy `float` code, including its few
 //! `double` promotions (`M_PI`, `0.001`, `SLIDEMOVE_PLANEINTERACT_EPSILON`),
 //! because the ordering of branches and the exact event/flag transitions are
 //! compared against recorded legacy traces. Trigger touching and entity
-//! interaction are game-side concerns: they plug in through [`PmoveTouch`].
+//! interaction are game-side concerns: they plug in through
+//! [`crate::movement::pmove::PmoveTouch`].
 
 use qf_math::{Angles, Basis, Vec3, angle_to_short, short_to_angle};
 
@@ -23,6 +25,7 @@ mod special;
 mod touch;
 mod types;
 
+/// Re-exports the public movement constants and canonical content/surface masks.
 pub use consts::{
     BASE_GRAVITY, BUTTON_SPECIAL, BUTTON_WALK, BUTTON_ZOOM, CONTENTS_BODY, CONTENTS_LAVA,
     CONTENTS_PLAYERCLIP, CONTENTS_SLIME, CONTENTS_SOLID, CONTENTS_WATER, CROUCH_TIME,
@@ -38,8 +41,10 @@ pub use consts::{
     STEP_SIZE, SURF_LADDER, SURF_NODAMAGE, SURF_NOWALLJUMP, SURF_SKY, SURF_SLICK, ZOOM_TIME,
 };
 
+/// Re-exports the trigger-touch context and hook interface.
 pub use touch::{PmoveTouch, TouchContext};
 
+/// Re-exports movement modes, events, traces, commands, rules, state, and world interface.
 pub use types::{
     PmEvent, PmTrace, PmType, PmoveCommand, PmoveResult, PmoveRules, PmoveState, PmoveStats,
     PmoveWorld, PredictedEvent,
@@ -58,7 +63,18 @@ use consts::{
     SLIDEMOVEFLAG_WALL_BLOCKED, SPEEDKEY,
 };
 
-/// Advances one movement command (`Pmove`).
+/// Advances one legacy movement command (`Pmove`) without a game-side touch hook.
+///
+/// `rules` controls timer pause, initial snapping, collision skipping, ladder
+/// skipping, and fall damage. `state` is mutated in place and must contain the
+/// pre-command origin, velocity, flags, timers, bounds, and view angles.
+/// `command.msec` becomes the fixed frame duration in seconds, axes are converted
+/// at 500 units per second keyed by 127, and the collision mask is selected from
+/// `PmoveState::pm_type`.
+///
+/// The returned [`PmoveResult`] contains only the per-tick events, touched
+/// entities, ground/water/ladder classifications, and step height. It does not
+/// include the updated state; read those values back from `state`.
 pub fn pmove<W: PmoveWorld>(
     world: &W,
     rules: &PmoveRules,
@@ -68,8 +84,17 @@ pub fn pmove<W: PmoveWorld>(
     Mover::new(world, rules, state, *command, None).run()
 }
 
-/// `pmove` that also touches triggers and keeps delta angles in sync, as the
-/// legacy game module does.
+/// Advances one movement command and then invokes a game-side trigger hook.
+///
+/// This is the legacy game-module sequence: integrate movement, call
+/// `PmoveTouch::touch_triggers` with the pre-move origin/velocity and command
+/// angles, then refresh `PmoveState::delta_angles` so trigger rewrites of view
+/// angles are reflected in the next command. `touch` may modify `state` and
+/// append predicted events to the returned tick outcome.
+///
+/// Without the hook, use [`pmove`] instead. Collision, timing, and replay
+/// behavior inside movement are identical; only map/game-side trigger touching
+/// and post-move delta-angle refresh are added.
 pub fn pmove_with_touch<W: PmoveWorld>(
     world: &W,
     rules: &PmoveRules,

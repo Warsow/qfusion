@@ -1,3 +1,13 @@
+//! Frame-derived HUD counters and the movement-recording indicator.
+//!
+//! These elements are presentation-only. [`crate::hud::counters::HudState`] carries the local velocity and the elapsed
+//! seconds for one frame, while the counters apply refresh or averaging windows before updating
+//! their displayed text. UPS is the horizontal speed in units per second, FPS is an average over
+//! a half-second window, and recording state is a short-lived status display.
+//!
+//! Layout anchoring and all on-screen sizes use logical-pixel layout data multiplied by the
+//! [`qf_render::canvas::Screen`] DPI scale. Counter text and rect positions are therefore top-left
+//! coordinates in the current viewport, not simulation or world coordinates.
 use std::fmt::Write;
 
 use qf_math::Vec3;
@@ -5,24 +15,45 @@ use qf_render::canvas::{Canvas, Rect, Screen, text_size};
 
 use crate::hud::layout::{self, ElementLayout, HudLayout};
 #[derive(Clone, Debug, Default, PartialEq)]
+/// One frame of client data used to advance fallback HUD counters.
 pub struct HudState {
+    /// Local velocity in world units per second; counters use only the horizontal components.
     pub velocity: Vec3,
+    /// Elapsed frame time in seconds.
     pub frame_seconds: f32,
 }
 
 /// Horizontal speed in units per second, as the legacy `viewState->xyspeed`
 /// (`source/client/cgame/cg_view.cpp`) used by `cg_showSpeed`.
+///
+/// This is the Euclidean length of the velocity's horizontal `x` and `y` components. The vertical
+/// `z` component is ignored.
+///
+/// # Examples
+///
+/// ```rust
+/// use qf_client::hud::counters::horizontal_speed;
+/// use qf_math::Vec3;
+///
+/// assert_eq!(horizontal_speed(Vec3::new(3.0, 4.0, 100.0)), 5.0);
+/// ```
 pub fn horizontal_speed(velocity: Vec3) -> f32 {
     velocity.length_xy()
 }
 
+/// Interface implemented by frame-driven fallback HUD elements.
 pub trait HudElement {
+    /// Advances transient state using elapsed frame data.
     fn update(&mut self, state: &HudState);
+    /// Appends this element's rectangles and text to `canvas` in screen pixels.
     fn draw(&self, screen: &Screen, canvas: &mut Canvas);
 }
 
 /// Units-per-second counter. The shown number refreshes at a fixed rate so it is
 /// readable, and its text buffer is reused.
+///
+/// The counter displays horizontal velocity, excluding the vertical component. Layout anchoring
+/// comes from [`HudLayout`] and can be disabled or moved by a valid element layout.
 pub struct UpsCounter {
     layout: ElementLayout,
     shown: u32,
@@ -31,13 +62,16 @@ pub struct UpsCounter {
 }
 
 impl UpsCounter {
+    /// Applies an element layout, including enabled state, anchor, scale, and color.
     pub fn set_layout(&mut self, layout: ElementLayout) {
         self.layout = layout;
     }
 
+    /// Minimum elapsed presentation time between UPS refreshes, in seconds.
     pub const REFRESH_SECONDS: f32 = 0.1;
     const PIXEL: f32 = 3.0;
 
+    /// Creates an enabled-by-default counter with the built-in UPS layout.
     pub fn new() -> Self {
         Self {
             layout: HudLayout::default_for(layout::UPS),
@@ -47,6 +81,7 @@ impl UpsCounter {
         }
     }
 
+    /// Returns the most recently refreshed rounded horizontal speed.
     pub fn shown(&self) -> u32 {
         self.shown
     }
@@ -107,13 +142,16 @@ pub struct FpsCounter {
 }
 
 impl FpsCounter {
+    /// Applies an element layout, including enabled state, anchor, scale, and color.
     pub fn set_layout(&mut self, layout: ElementLayout) {
         self.layout = layout;
     }
 
+    /// Length of the elapsed-frame averaging window, in seconds.
     pub const WINDOW_SECONDS: f32 = 0.5;
     const PIXEL: f32 = 3.0;
 
+    /// Creates an FPS counter with the built-in top-right layout and a starting value of `0`.
     pub fn new() -> Self {
         Self {
             layout: HudLayout::default_for(layout::FPS),
@@ -124,6 +162,7 @@ impl FpsCounter {
         }
     }
 
+    /// Returns the most recent rounded frame rate computed for the averaging window.
     pub fn shown(&self) -> u32 {
         self.shown
     }
@@ -180,8 +219,11 @@ impl HudElement for FpsCounter {
 /// What the recording indicator currently shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordStatus {
+    /// No recording is active and no status message is visible.
     Idle,
+    /// Movement recording is active and `ticks` is the current captured tick count.
     Recording {
+        /// Number of movement-recording ticks captured so far.
         ticks: usize,
     },
     /// A status message (for example "REC SAVED") shown for a few seconds.
@@ -198,13 +240,16 @@ pub struct RecordIndicator {
 }
 
 impl RecordIndicator {
+    /// Applies an element layout, including enabled state, anchor, scale, and color.
     pub fn set_layout(&mut self, layout: ElementLayout) {
         self.layout = layout;
     }
 
+    /// Number of seconds a status message remains visible after [`Self::show_message`].
     pub const MESSAGE_SECONDS: f32 = 4.0;
     const PIXEL: f32 = 3.0;
 
+    /// Creates an idle indicator with the built-in top-left layout.
     pub fn new() -> Self {
         Self {
             layout: HudLayout::default_for(layout::RECORD),
@@ -214,16 +259,25 @@ impl RecordIndicator {
         }
     }
 
+    /// Returns the indicator's current idle, recording, or timed-message state.
     pub fn status(&self) -> RecordStatus {
         self.status
     }
 
+    /// Replaces the status with active recording text and the supplied tick count.
+    ///
+    /// Drawing renders `REC {ticks}` beside a red square. Recording is not started or stopped
+    /// by this method; it only updates presentation state.
     pub fn set_recording(&mut self, ticks: usize) {
         self.status = RecordStatus::Recording { ticks };
         self.text.clear();
         let _ = write!(self.text, "REC {ticks}");
     }
 
+    /// Shows a static status message for [`Self::MESSAGE_SECONDS`].
+    ///
+    /// The message is borrowed from a `'static` string and is copied into the indicator's text
+    /// buffer. It returns to [`RecordStatus::Idle`] after elapsed presentation time expires.
     pub fn show_message(&mut self, message: &'static str) {
         self.status = RecordStatus::Message(message);
         self.message_left = Self::MESSAGE_SECONDS;

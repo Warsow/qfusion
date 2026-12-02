@@ -84,14 +84,41 @@ struct PreparedDraw {
     parts: Vec<PreparedPart>,
 }
 
+/// Camera-distance and center offsets derived from an MD3 HUD model's bounds.
+///
+/// The framing is independent of a viewport until [`HudModelFraming::mvp`] receives an
+/// aspect ratio.  It translates and rotates the model so combined bounds fit the fixed
+/// 30-degree HUD-model FOV.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HudModelFraming {
+    /// Forward camera distance from the model origin in world units.
     pub dist_x: f32,
+    /// Y offset that centers the model bounds in the HUD camera Y direction.
     pub center_y: f32,
+    /// Z offset that centers the model bounds in the HUD camera Z direction.
     pub center_z: f32,
 }
 
 impl HudModelFraming {
+    /// Computes framing offsets from an MD3 model's first-frame bounds.
+    ///
+    /// The height is the maximum of Z height and Y height, with a minimum of 8 world
+    /// units.  `dist_x` places the model 0.5 * height / 0.179 forward; `center_y` and
+    /// `center_z` translate the model bounds to around the HUD camera origin.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use qf_math::Vec3;
+    /// use qf_render::overlay::HudModelFraming;
+    ///
+    /// let framing = HudModelFraming::new(
+    ///     Vec3::new(-4.0, -10.0, -20.0),
+    ///     Vec3::new(4.0, 10.0, 20.0),
+    /// );
+    /// assert_eq!([framing.center_y, framing.center_z], [0.0, 0.0]);
+    /// assert!((framing.dist_x - 0.5 * 40.0 / 0.179).abs() < 1e-5);
+    /// ```
     pub fn new(mins: Vec3, maxs: Vec3) -> Self {
         let height_z = (maxs.z - mins.z).max(maxs.y - mins.y).max(8.0);
         Self {
@@ -101,12 +128,23 @@ impl HudModelFraming {
         }
     }
 
+    /// Builds the model-to-HUD-camera matrix.
+    ///
+    /// It first centers the bounds locally, rotates around positive Z by `yaw_degrees`,
+    /// and finally moves forward along positive X by `dist_x`.  The return value is in
+    /// world/model units and is multiplied by the model attachment local transform before
+    /// being passed to the vertex shader.
     pub fn model_matrix(self, yaw_degrees: f32) -> Mat4 {
         Mat4::from_translation(Vec3::new(self.dist_x, 0.0, 0.0))
             * Mat4::from_rotation_z(yaw_degrees.to_radians())
             * Mat4::from_translation(Vec3::new(0.0, self.center_y, self.center_z))
     }
 
+    /// Builds the right-handed HUD view/projection matrix.
+    ///
+    /// The fixed horizontal FOV is 30 degrees.  `aspect` is target width divided by height
+    /// and is clamped to at least 0.01.  The result uses reversed Z with near 1 and far
+    /// 4096 and views along positive X.
     pub fn view_projection(aspect: f32) -> Mat4 {
         let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z);
         let projection = Mat4::perspective_rh_reversed_z(
@@ -118,11 +156,25 @@ impl HudModelFraming {
         projection * view
     }
 
+    /// Builds the complete view-projection-model matrix for this framing.
+    ///
+    /// `yaw_degrees` rotates the model around positive Z and `aspect` is the viewport
+    /// width divided by height.
     pub fn mvp(self, yaw_degrees: f32, aspect: f32) -> Mat4 {
         Self::view_projection(aspect) * self.model_matrix(yaw_degrees)
     }
 }
 
+/// GPU pass for scissored, fullbright MD3 models rendered as HUD canvas elements.
+///
+/// The pass owns shader modules/pipelines, model and texture caches, a sampler, and a
+/// private depth texture matching the configured HUD viewport.  Models are resolved
+/// lazily by VFS path plus optional shader override.  Attached parts are placed from the
+/// base MD3's first-frame tag and the pass renders opaque then blended surfaces.
+///
+/// Construction is device-specific.  Call [`HudModelPass::resize`] before a target size
+/// changes, then [`HudModelPass::render_onto`] with the same target color format and a
+/// compatible command encoder.
 pub struct HudModelPass {
     assets: Arc<AssetManager>,
     format: wgpu::TextureFormat,
@@ -142,6 +194,11 @@ pub struct HudModelPass {
 }
 
 impl HudModelPass {
+    /// Creates GPU resources and an initially 1x1 HUD-model depth target.
+    ///
+    /// `format` must match the target texture format for later model render passes.
+    /// `assets` supplies MD3 models, shaders, and textures.  Pipelines and models are
+    /// allocated lazily during `render_onto`; missing models simply omit that model part.
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -226,6 +283,11 @@ impl HudModelPass {
         }
     }
 
+    /// Replaces the private depth target at pixel dimensions `width` by `height`.
+    ///
+    /// Width or height zero is ignored and preserves the existing 1x1-or-current depth
+    /// target.  Non-zero dimensions create a `DEPTH_FORMAT` render attachment and should
+    /// match the output target view dimensions.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -236,6 +298,15 @@ impl HudModelPass {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Resolves and renders `canvas.models_3d` onto `color`.
+    ///
+    /// Each HUD model rectangle is clipped to the pass target and converted to a viewport
+    /// and integer scissor.  Models outside or smaller than 1 pixel are skipped.  Loaded
+    /// parts use first-frame vertices, optional shader override, combined bounds framing,
+    /// a fixed 30-degree horizontal FOV, and opaque-before-blended surface drawing.
+    ///
+    /// This method opens its own render pass, so it must not be called while the caller
+    /// already has an active pass targeting `color`.  It does not submit `encoder`.
     pub fn render_onto(
         &mut self,
         device: &wgpu::Device,

@@ -1,3 +1,9 @@
+//! Device-free translation from movement, trigger, and pickup events to sounds.
+//!
+//! The helpers in this module do not open an audio device or inspect listener
+//! state.  They choose local or world [`crate::sound::SoundPosition`] requests
+//! and leave playback policy to the client.
+
 use crate::combat::items::{ItemId, ItemKind, Powerup};
 use crate::combat::pickups::PickupEvent;
 use crate::entities::TriggerEvent;
@@ -7,6 +13,12 @@ use qf_math::Vec3;
 use super::types::*;
 
 /// Maps a movement event of the local player to its sound, following `cg_main.cpp`.
+///
+/// Jump, double-jump, and jump-pad events use the same local jump voice; dash
+/// and wall-jump use their own voices.  A wall-jump failure uses the configured
+/// world-independent failure path.  Fall severity is derived from
+/// `PredictedEvent.parameter`: 0 for no positive damage, 1 for values 1-10,
+/// and 2 above 10.
 pub fn sound_for_pmove_event(event: PredictedEvent) -> SoundEvent {
     match event.event {
         PmEvent::Jump | PmEvent::DoubleJump | PmEvent::JumpPad => {
@@ -32,8 +44,11 @@ pub fn sound_for_pmove_event(event: PredictedEvent) -> SoundEvent {
     }
 }
 
-/// Sounds for gameplay triggers. The trigger system (jump pads, teleporters) calls
-/// these when it fires so the client only ever consumes [`SoundEvent`]s.
+/// Returns the local jump voice and world pad sound for a jump pad.
+///
+/// The trigger system calls this at a pad origin so the client receives two
+/// independent [`crate::sound::SoundEvent`] requests: a local body voice
+/// and the positioned pad effect at normal attenuation.
 pub fn jump_pad_sounds(origin: Vec3) -> [SoundEvent; 2] {
     [
         local(SoundName::Player(PlayerSound::Jump), SoundChannel::Body),
@@ -49,6 +64,11 @@ pub fn jump_pad_sounds(origin: Vec3) -> [SoundEvent; 2] {
     ]
 }
 
+/// Builds the entering or exiting teleporter sound at a world origin.
+///
+/// `entering == true` selects the teleporter-in asset; `false` selects the
+/// teleporter-out asset.  Both use normal world attenuation and the legacy
+/// `Auto` channel.
 pub fn teleport_sound(origin: Vec3, entering: bool) -> SoundEvent {
     SoundEvent::Play {
         sound: SoundName::Path(
@@ -68,8 +88,13 @@ pub fn teleport_sound(origin: Vec3, entering: bool) -> SoundEvent {
     }
 }
 
-/// Sounds for a trigger event. `from` is the player's position before the frame ran
-/// and `to` the position after it (they differ for teleporters).
+/// Converts supported [`crate::entities::TriggerEvent`] values to sound requests.
+///
+/// `from` is the player's position before the trigger frame and `to` is the
+/// position after it; they differ for teleports.  Jump pads emit only their
+/// positioned pad sound here because the movement Pmove event supplies the jump
+/// voice.  Teleports emit exit and entering sounds in that order.  Unsupported
+/// trigger variants produce no sound requests.
 pub fn sounds_for_trigger_event(event: &TriggerEvent, from: Vec3, to: Vec3) -> Vec<SoundEvent> {
     match event {
         // The player's jump voice comes from the pmove JumpPad event.
@@ -83,7 +108,12 @@ pub fn sounds_for_trigger_event(event: &TriggerEvent, from: Vec3, to: Vec3) -> V
         _ => Vec::new(),
     }
 }
-/// Maps an item pickup or respawn event to its sound (`gs_items.cpp`).
+/// Maps a [`crate::combat::pickups::PickupEvent`] to one device-free sound.
+///
+/// A local player's pickup is listener-local and uses the `Item` channel.
+/// Another player's pickup is positioned at `origin` with normal attenuation.
+/// Respawns use the idle attenuation class and the generic item respawn path,
+/// with dedicated quad, WarShell, and regeneration respawn paths.
 pub fn sound_for_pickup_event(
     event: &PickupEvent,
     origin: Vec3,

@@ -1,4 +1,11 @@
-//! Legacy Bomb and Defuse HUD drawing.
+//! Legacy fallback drawing for Bomb and Defuse match presentation.
+//!
+//! This module converts [`crate::session::BombHud`] snapshot fields into top-centre match text, a progress bar,
+//! and bottom-left health/armor text. It is used only when no scripted regular HUD program is
+//! available.
+//!
+//! On-screen positions use logical bomb-HUD offsets multiplied by
+//! [`qf_render::canvas::Screen::scale`], and text/rectangles are appended to the supplied canvas.
 
 use crate::session::BombHud;
 use qf_render::canvas::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
@@ -13,6 +20,17 @@ fn warmup_status_text(hud: &BombHud) -> &'static str {
     }
 }
 
+/// Appends the fallback Bomb and Defuse HUD for the current `hud` snapshot.
+///
+/// The score and match state are centred near the top, warmup uses a status prompt instead of
+/// clock/role text, and armed/defused/exploded bomb text uses state-specific warning or success
+/// colours. Positive [`crate::session::BombHud::progress`] appends a 200-pixel-wide progress bar with a clamped
+/// fill from `0.0` to `1.0`. The postmatch winner and spectator mode are reflected directly, and
+/// alive non-spectators receive bottom-left health/armor text; dead players receive `DEAD`.
+///
+/// All vertical top offsets and the 200-pixel progress width are multiplied by
+/// [`qf_render::canvas::Screen::scale`]. The bottom-left vitals anchor is 16 logical pixels from
+/// the left and bottom edges.
 pub fn draw_bomb_hud(hud: &BombHud, screen: &Screen, canvas: &mut Canvas) {
     let pixel = 2.0 * screen.scale;
     let white = [1.0, 1.0, 1.0, 1.0];

@@ -12,8 +12,8 @@ fn static_props_do_not_move() {
 }
 
 #[test]
-fn enemy_iqm_props_remain_fixed_and_authoritative_visibility_is_preserved() {
-    let enemy = DynamicProp::enemy(
+fn player_iqm_props_remain_fixed_and_authoritative_visibility_is_preserved() {
+    let player = DynamicProp::player(
         4,
         qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
         Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN.to_owned()),
@@ -22,33 +22,33 @@ fn enemy_iqm_props_remain_fixed_and_authoritative_visibility_is_preserved() {
         true,
         GridLight::default(),
     );
-    let prop = enemy.as_prop();
+    let prop = player.as_prop();
     assert_eq!(
         prop.skin.as_deref(),
         Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN)
     );
     assert!(prop.visible);
     assert_eq!(prop_matrix(&prop, 0.0), prop_matrix(&prop, 12.0));
-    let mut hidden = enemy.clone();
+    let mut hidden = player.clone();
     hidden.visible = false;
     assert!(!hidden.as_prop().visible);
 }
 
 #[test]
-fn dynamic_enemy_props_sort_by_stable_id() {
+fn dynamic_player_props_sort_by_stable_id() {
     let mut props = vec![
-        DynamicProp::enemy(
+        DynamicProp::player(
             9,
-            "models/enemy.iqm".into(),
+            "models/player.iqm".into(),
             None,
             Vec3::ZERO,
             0.0,
             true,
             GridLight::default(),
         ),
-        DynamicProp::enemy(
+        DynamicProp::player(
             2,
-            "models/enemy.iqm".into(),
+            "models/player.iqm".into(),
             None,
             Vec3::ZERO,
             0.0,

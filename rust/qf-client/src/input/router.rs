@@ -1,4 +1,32 @@
 //! Winit event translation from UI/game context into input state and commands.
+//!
+//! Keyboard routing differs by [`crate::command::InputContext`]: menu context allows only named
+//! global shortcuts, game context adds weapon/keybind and look controls, and editor/console
+//! contexts do not route gameplay character keys here.  Pointer and mouse-wheel functions update
+//! [`crate::input::state::InputState`] but do not perform window grabbing themselves.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::command::ClientCommand;
+//! use qf_client::config::keybinds::Keybinds;
+//! use qf_client::input::{InputState, translate_keyboard_input};
+//! use qf_client::command::InputContext;
+//! use winit::event::ElementState;
+//! use winit::keyboard::{Key, NamedKey};
+//!
+//! let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+//! let commands = translate_keyboard_input(
+//!     &mut state,
+//!     &Keybinds::default(),
+//!     InputContext::Game,
+//!     Some(winit::keyboard::KeyCode::F11),
+//!     &Key::Named(NamedKey::F11),
+//!     ElementState::Pressed,
+//!     false,
+//! );
+//! assert_eq!(commands, vec![ClientCommand::ToggleFullscreen]);
+//! ```
 
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, NamedKey};
@@ -8,32 +36,57 @@ use crate::config::keybinds::Keybinds;
 
 use super::state::{InputState, SENSITIVITY_STEP};
 
+/// Global UI keyboard event representation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiKeyEvent {
+    /// Request exit.
     Quit,
+    /// Toggle fullscreen.
     ToggleFullscreen,
+    /// Open the pause/in-game menu.
     OpenPauseMenu,
+    /// Change sensitivity to the carried value.
     AdjustSensitivity(f32),
+    /// Start or stop recording.
     ToggleRecording,
 }
 
+/// Logical menu navigation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuNavKey {
+    /// Move selection to the previous/upper item.
     Up,
+    /// Move selection to the next/lower item.
     Down,
+    /// Activate the selected item.
     Activate,
+    /// Trigger the menu's back action.
     Back,
 }
 
+/// Logical legacy HUD editor navigation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorNavKey {
+    /// Select the next HUD element.
     Next,
+    /// Select the previous HUD element.
     Previous,
+    /// Save the working layout.
     Save,
+    /// Cancel and restore the original layout.
     Cancel,
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Route one keyboard event into held state and queued client commands.
+///
+/// If `code` is present, its pressed/released state is recorded first.  In menu context, only
+/// F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
+/// are not.  In game context, the method additionally routes Escape, sensitivity `+`/`-`,
+/// weapon digits/wheel-independent weapon keys, and configurable character commands.
+/// Repeated and released key events do not create one-shot commands.
+///
+/// `HudEditor` and `Console` contexts receive no routes from this function.
 pub fn route_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
@@ -97,6 +150,9 @@ pub fn route_keyboard_input(
     }
 }
 
+/// Route a keyboard event and return the resulting commands as an owned vector.
+///
+/// This convenience wrapper uses a local [`CommandQueue`] and drains it before returning.
 pub fn translate_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
@@ -120,6 +176,11 @@ pub fn translate_keyboard_input(
     queue.drain().collect()
 }
 
+/// Route left/right mouse button state while accounting for grab and UI mode.
+///
+/// Left fire is held only while the window is grabbed and no UI is active.  Pressing left
+/// while not grabbed is left to the host window to acquire grab.  Right mouse updates the
+/// special-action held state independently of grab/UI.
 pub fn route_mouse_input(
     state: &mut InputState,
     button: MouseButton,
@@ -142,6 +203,11 @@ pub fn route_mouse_input(
     }
 }
 
+/// Convert a mouse wheel event into one-shot weapon cycle input.
+///
+/// Events are ignored unless the mouse is grabbed and no UI is active.  Line deltas use their
+/// vertical value directly; pixel deltas divide vertical pixels by 40 and round to whole
+/// weapon steps.  Positive wheel lines move the cycle in the negative direction.
 pub fn route_mouse_wheel(state: &mut InputState, delta: MouseScrollDelta, ui_active: bool) {
     if !state.mouse_grabbed || ui_active {
         return;
@@ -153,10 +219,15 @@ pub fn route_mouse_wheel(state: &mut InputState, delta: MouseScrollDelta, ui_act
     state.weapon_input.cycle(-(lines.round() as i32));
 }
 
+/// Store a Winit cursor position, casting doubles to the input state's `f32` screen coordinates.
 pub fn route_cursor_moved(state: &mut InputState, x: f64, y: f64) {
     state.cursor = [x as f32, y as f32];
 }
 
+/// Apply focus state to mouse grab.
+///
+/// A focused window acquires grab only when no UI is active.  Losing focus clears gameplay
+/// inputs and releases grab.
 pub fn route_focused(state: &mut InputState, focused: bool, ui_active: bool) {
     if focused {
         if !ui_active {
@@ -167,6 +238,10 @@ pub fn route_focused(state: &mut InputState, focused: bool, ui_active: bool) {
     }
 }
 
+/// Translate a menu logical key into a menu navigation key.
+///
+/// Enter activates only when Alt is not held, and Escape goes back only when Shift is not
+/// held.  Arrow Up/Down and these modified Enter/Escape cases have no extra action.
 pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey> {
     match logical {
         Key::Named(NamedKey::ArrowUp) => Some(MenuNavKey::Up),
@@ -177,6 +252,11 @@ pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey>
     }
 }
 
+/// Translate a HUD editor logical key into an editor navigation/edit operation.
+///
+/// Tab with Shift selects the previous element; Tab normally selects the next.  Enter saves
+/// and Escape cancels.  Other character editing keys are handled by the app-command adapter,
+/// not this function.
 pub fn editor_key_for(logical: &Key, shift: bool) -> Option<EditorNavKey> {
     match logical {
         Key::Named(NamedKey::Tab) if shift => Some(EditorNavKey::Previous),

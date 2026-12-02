@@ -1,3 +1,15 @@
+//! GPU staging, texture uploads, and backend preference helpers.
+//!
+//! Most buffer uploads are built from a [`wgpu::util::StagingBelt`].  Large
+//! texture arrays are packed into copy-aligned staging memory, with 256-byte
+//! row padding and 64-byte buffer offsets as required by `wgpu`.  Cubemaps and
+//! standalone textures submit copies immediately; [`crate::upload::with_texture_upload_batch`]
+//! can defer many 2-D uploads to one thread-local batch.
+//!
+//! Batched upload functions cache ordinary labeled textures within the active
+//! closure.  Empty labels and the lightmap-atlas label bypass that cache.
+//! Nested texture-upload batches are invalid and trigger an assertion.
+
 #![allow(clippy::field_reassign_with_default, clippy::question_mark)]
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,6 +19,7 @@ use std::hash::{Hash, Hasher};
 use qf_content::image::Rgba8Image;
 use wgpu::util::StagingBelt;
 
+/// Default size of a new [`wgpu::util::StagingBelt`] chunk, in bytes.
 pub const STAGING_CHUNK_SIZE: u64 = 1024 * 1024;
 const TEXTURE_STAGING_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -163,6 +176,15 @@ fn resize_nearest(image: &Rgba8Image, width: u32, height: u32) -> Rgba8Image {
     }
 }
 
+/// Uploads six RGBA8 faces and returns a cube texture view.
+///
+/// The faces are resized with nearest-neighbor sampling to the maximum width
+/// and height found in the input.  The texture has six array layers and one
+/// mip level, uses `Rgba8Unorm`, and is suitable for cube sampling.  The
+/// implementation immediately submits a copy encoder to `queue`.
+///
+/// Callers should provide positive, 4-byte RGBA face dimensions and keep the
+/// faces allocated until queue submission is complete.
 pub fn upload_cubemap(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -332,6 +354,17 @@ fn create_texture(device: &wgpu::Device, label: &str, mips: &[Rgba8Image]) -> wg
     })
 }
 
+/// Uploads a mip chain and returns a 2-D texture view.
+///
+/// The mip chain must be non-empty, contain positive dimensions, and have
+/// exactly `width * height * 4` RGBA bytes for every mip.  Violations currently
+/// panic in the packed-layout validation.  Mips are copied from a tightly
+/// padded staging buffer into an `Rgba8Unorm` texture with `TEXTURE_BINDING`
+/// and `COPY_DST` usage.
+///
+/// When called inside [`with_texture_upload_batch`], ordinary labeled textures
+/// are cached and deferred until the batch guard is dropped.  Otherwise this
+/// function creates and submits a standalone staging encoder immediately.
 pub fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -421,6 +454,17 @@ impl Drop for TextureUploadBatchGuard<'_> {
     }
 }
 
+/// Executes `f` while batching 2-D texture copies on the current thread.
+///
+/// The batch is thread-local and is submitted from a drop guard after `f`
+/// returns.  The guard also unmaps all staging chunks.  Nested calls assert,
+/// and if `f` panics the guard unmaps chunks without submitting the batch.
+/// Calls to [`crate::upload::upload_texture`] made while the batch is active
+/// record their staging writes and copy commands in this thread-local batch.
+///
+/// # Panics
+///
+/// Panics if a texture upload batch is already active on this thread.
 pub fn with_texture_upload_batch<R>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -437,6 +481,11 @@ pub fn with_texture_upload_batch<R>(
     result
 }
 
+/// Returns the preferred `wgpu` backend set for this process and platform.
+///
+/// `WGPU_BACKEND` takes precedence and is parsed through `wgpu`'s environment
+/// support; an invalid value falls back to all backends.  With no override,
+/// Windows prefers Vulkan and other platforms prefer `PRIMARY`.
 pub fn preferred_backends() -> wgpu::Backends {
     if std::env::var_os("WGPU_BACKEND").is_some() {
         return wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
@@ -448,6 +497,12 @@ pub fn preferred_backends() -> wgpu::Backends {
     }
 }
 
+/// Returns backend sets to try, in preference order.
+///
+/// If `WGPU_BACKEND` is set, this returns only
+/// [`crate::upload::preferred_backends`].  Otherwise it
+/// first returns the platform/preference set and then falls back to all
+/// backends.
 pub fn backend_attempts() -> Vec<wgpu::Backends> {
     if std::env::var_os("WGPU_BACKEND").is_some() {
         return vec![preferred_backends()];
@@ -455,10 +510,21 @@ pub fn backend_attempts() -> Vec<wgpu::Backends> {
     vec![preferred_backends(), wgpu::Backends::all()]
 }
 
+/// Creates a staging belt using [`crate::upload::STAGING_CHUNK_SIZE`].
+///
+/// The returned belt owns a copy of `device` internally and allocates chunks
+/// on demand.  It must be recycled with the same encoder/submission pattern
+/// used by `wgpu::util::StagingBelt`.
 pub fn create_staging_belt(device: &wgpu::Device) -> StagingBelt {
     StagingBelt::new(device.clone(), STAGING_CHUNK_SIZE)
 }
 
+/// Copies `data` into a GPU buffer through `belt` and appends a copy command.
+///
+/// An empty `data` slice is a no-op.  Non-empty data is padded through the
+/// next [`wgpu::COPY_BUFFER_ALIGNMENT`] boundary, copied into the mapping,
+/// zero-filled after the real bytes, and uploaded at `offset` in `target`.
+/// `offset` and target size remain caller responsibilities.
 pub fn write_buffer(
     belt: &mut StagingBelt,
     encoder: &mut wgpu::CommandEncoder,

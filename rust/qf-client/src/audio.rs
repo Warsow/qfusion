@@ -1,4 +1,10 @@
 //! Client-side game audio glue.
+//!
+//! [`crate::audio::FrameAudio`] bundles one render/simulation frame of listener, weapon, movement, trigger,
+//! projectile, pickup, and mover data.  [`crate::audio::GameSound`] owns the default audio device and runtime
+//! system, preloads static and speaker/mover sounds, translates simulation events, and forwards
+//! test and explosion sounds.  Construction fails when the default audio device cannot be
+//! started or content initialization cannot proceed.
 
 use std::sync::Arc;
 
@@ -19,21 +25,38 @@ use crate::session::AudioInitData;
 const EXPLOSION_SOUND: &str = SOUND_ROCKET_EXPLOSION;
 const TEST_SOUND: &str = sounds::MENU_OK;
 
+/// One frame of data consumed by [`GameSound::update`].
 pub struct FrameAudio<'a> {
+    /// Listener world-space position `[x, y, z]`.
     pub eye: [f32; 3],
+    /// Listener yaw angle in degrees.
     pub yaw: f32,
+    /// Local session player slot.
     pub local_player: usize,
+    /// Local player's inventory, if it has been created.
     pub inventory: Option<&'a Inventory>,
+    /// Whether the local player is currently holding fire.
     pub fire_held: bool,
+    /// Movement/prediction events produced by this frame's simulation step.
     pub movement: &'a [PredictedEvent],
+    /// Trigger events that may emit positional or mover-related sounds.
     pub triggers: &'a [TriggerEvent],
+    /// Weapon events that may start or stop weapon voices.
     pub weapons: &'a [WeaponEvent],
+    /// Active projectiles used for looping/travel sound state.
     pub projectiles: &'a [Projectile],
+    /// Pickup and direct sound events from this frame.
     pub pickups: &'a [SoundEvent],
+    /// Current mover poses used to update mover sound motion.
     pub movers: &'a [MoverPose],
+    /// Real frame duration in seconds.
     pub dt: f32,
 }
 
+/// Default-device-backed client audio runtime.
+///
+/// The held audio device and system keep the audio callback alive.  The mover and weapon
+/// helpers maintain state between frames; direct simulation sounds are forwarded immediately.
 pub struct GameSound {
     _device: AudioDevice,
     system: AudioSystem<Arc<AssetManager>>,
@@ -43,6 +66,15 @@ pub struct GameSound {
 }
 
 impl GameSound {
+    /// Start default audio and preload a session's static, speaker, mover, and test assets.
+    ///
+    /// Static sound references are preloaded, as are the menu test sound, rocket explosion,
+    /// and teleporter fallback chain.  Initial speaker events are handled immediately after
+    /// construction.  Speaker and mover warnings are reported through tracing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError`] if the default audio device or audio system initialization fails.
     pub fn from_ecs(
         assets: Arc<AssetManager>,
         static_assets: Arc<[AssetReference]>,
@@ -87,6 +119,14 @@ impl GameSound {
         Ok(sound)
     }
 
+    /// Construct audio state from [`crate::session::AudioInitData`].
+    ///
+    /// This clones the session's asset references and mover specifications into the audio
+    /// runtime.  Initial speaker events and warnings are forwarded as in [`Self::from_ecs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError`] if default audio cannot be started or initialized.
     pub fn from_init(init: &AudioInitData) -> Result<Self, AudioError> {
         Self::from_ecs(
             Arc::clone(&init.assets),
@@ -98,6 +138,11 @@ impl GameSound {
         )
     }
 
+    /// Update listener, movers, movement, triggers, weapons, and pickups for one frame.
+    ///
+    /// `dt` is the frame duration in seconds.  The first listener update uses the current eye
+    /// as both the previous and new position.  Runtime reports and dropped/active voice statistics
+    /// are emitted to tracing after the frame.
     pub fn update(&mut self, frame: FrameAudio<'_>) {
         for event in self.movers.update(frame.movers, frame.dt) {
             self.system.handle_event(&event);
@@ -135,6 +180,9 @@ impl GameSound {
         tracing::debug!(target: "qf_client::audio", active_voices = stats.active_voices, dropped_voices = stats.dropped_voices, dropped_commands = stats.dropped_commands, callback_count = stats.callback_count, peak_callback_micros = stats.peak_callback_duration.as_micros(), "audio runtime stats");
     }
 
+    /// Forward a slice of already-converted simulation sound events immediately.
+    ///
+    /// Reports from the audio system are printed after dispatch.
     pub fn handle_sim_sounds(&mut self, events: &[SoundEvent]) {
         for event in events {
             self.system.handle_event(event);
@@ -142,6 +190,9 @@ impl GameSound {
         self.print_reports();
     }
 
+    /// Play the rocket-explosion sound at each world-space origin.
+    ///
+    /// Origins use world coordinates; volume is `1.0` and attenuation is normal.
     pub fn play_explosions(&mut self, origins: &[qf_math::Vec3]) {
         for &origin in origins {
             self.system.handle_event(&SoundEvent::Play {
@@ -157,6 +208,9 @@ impl GameSound {
         self.print_reports();
     }
 
+    /// Play the local menu test sound.
+    ///
+    /// This is the sound referenced by the `B` test-sound key and menu action.
     pub fn play_test_sound(&mut self) {
         self.system.handle_event(&SoundEvent::Play {
             sound: SoundName::Path(TEST_SOUND.into()),

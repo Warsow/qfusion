@@ -329,258 +329,26 @@ fn hud_is_published_once_per_tick() {
 fn weapon_events_route_damage_through_the_script() {
     use qf_sim::combat::{WeaponEvent, WeaponId};
     let mut host = host(1);
-    let id = host.add_player(Team::Alpha).unwrap();
+    let attacker = host.add_player(Team::Alpha).unwrap();
+    let victim = host.add_player(Team::Beta).unwrap();
     host.start_match().unwrap();
     let events = [
         WeaponEvent::Impact {
             weapon: WeaponId::Electrobolt,
             origin: Vec3::ZERO,
             normal: Vec3::Z,
-            victim: Some(id),
+            victim: Some(victim),
         },
         WeaponEvent::Damage {
-            victim: id,
-            attacker: id,
+            victim,
+            attacker,
             weapon: WeaponId::Electrobolt,
             amount: 40.0,
         },
     ];
     host.apply_weapon_events(&events).unwrap();
-    assert!(host.player(id).health < 100.0);
-}
-
-const ENEMY_SCRIPT: &str = r#"
-fn init(g) {
-    g.spawn_enemy(7, [100.0, 20.0, 24.0], 90.0, 100.0);
-}
-fn tick(g) {}
-fn on_enemy_damage(g, id, attacker, amount, remaining) {
-    g.emit("enemy_damage", #{
-        id: id,
-        attacker: attacker,
-        amount: amount,
-        remaining: remaining
-    });
-}
-"#;
-
-#[test]
-fn direct_enemy_damage_updates_the_sim_and_calls_the_enemy_hook() {
-    let mut host = GameHost::new(ENEMY_SCRIPT, Arc::new(Floor), &[], &[], None, 1).unwrap();
-
-    let enemy = &host.enemies()[0];
-    assert_eq!(enemy.model.model, "models/players/viciious/tris.iqm");
-    assert_eq!(
-        enemy.skin.as_deref(),
-        Some("models/players/viciious/default.skin")
-    );
-
-    assert!(host.apply_enemy_damage(7, 25.0).unwrap());
-    assert_eq!(host.enemy_health(7), Some(75.0));
-    assert!(host.enemy_alive(7));
-
-    let event = host
-        .take_events()
-        .into_iter()
-        .find(|event| event.kind == "enemy_damage")
-        .unwrap();
-    assert_eq!(event.int("id"), Some(7));
-    assert_eq!(event.int("attacker"), Some(-1));
-    assert_eq!(event.float("amount"), Some(25.0));
-    assert_eq!(event.float("remaining"), Some(75.0));
-}
-
-#[test]
-fn rhai_direct_enemy_damage_also_calls_the_enemy_hook() {
-    let script = r#"
-    fn init(g) {
-        g.spawn_enemy(7, [100.0, 20.0, 24.0], 90.0, 100.0);
-    }
-    fn tick(g) {
-        if g.now() == 8 {
-            g.apply_enemy_damage(7, 25.0);
-        }
-    }
-    fn on_enemy_damage(g, id, attacker, amount, remaining) {
-        g.emit("enemy_damage", #{
-            id: id,
-            attacker: attacker,
-            amount: amount,
-            remaining: remaining
-        });
-    }
-    "#;
-    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
-
-    host.tick().unwrap();
-    assert_eq!(host.enemy_health(7), Some(75.0));
-    let event = host
-        .take_events()
-        .into_iter()
-        .find(|event| event.kind == "enemy_damage")
-        .unwrap();
-    assert_eq!(event.int("attacker"), Some(-1));
-    assert_eq!(event.float("remaining"), Some(75.0));
-}
-
-#[test]
-fn direct_enemy_damage_callbacks_drain_nested_events_before_next_hook() {
-    let script = r#"
-    fn init(g) {
-        g.spawn_enemy(7, [100.0, 20.0, 24.0], 90.0, 100.0);
-    }
-    fn tick(g) {
-        if g.now() == 8 {
-            g.apply_enemy_damage(7, 25.0);
-            g.emit("after_damage_call", #{});
-        }
-    }
-    fn on_enemy_damage(g, id, attacker, amount, remaining) {
-        g.emit("enemy_damage", #{ remaining: remaining });
-        if remaining == 75.0 {
-            g.apply_enemy_damage(id, 5.0);
-        }
-    }
-    "#;
-    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
-
-    host.tick().unwrap();
-    let events = host.take_events();
-    assert_eq!(events[0].kind, "after_damage_call");
-    let remaining: Vec<_> = events
-        .iter()
-        .filter(|event| event.kind == "enemy_damage")
-        .map(|event| event.float("remaining"))
-        .collect();
-    assert_eq!(remaining, [Some(75.0), Some(70.0)]);
-    assert_eq!(host.enemy_health(7), Some(70.0));
-}
-
-#[test]
-fn zero_health_disables_enemy_damage_but_preserves_the_visual() {
-    let mut host = GameHost::new(ENEMY_SCRIPT, Arc::new(Floor), &[], &[], None, 1).unwrap();
-
-    assert!(host.apply_enemy_damage(7, 100.0).unwrap());
-    assert_eq!(host.enemy_health(7), Some(0.0));
-    assert!(!host.enemy_alive(7));
-    let enemy = &host.enemies()[0];
-    assert_eq!(enemy.id, 7);
-    assert!(enemy.visible);
-    assert!(!enemy.alive);
-
-    assert!(!host.apply_enemy_damage(7, 10.0).unwrap());
-    assert_eq!(host.enemy_health(7), Some(0.0));
-    let hook_events: Vec<_> = host
-        .take_events()
-        .into_iter()
-        .filter(|event| event.kind == "enemy_damage")
-        .collect();
-    assert_eq!(hook_events.len(), 1);
-}
-
-#[test]
-fn enemy_spawn_replace_visibility_clear_and_explicit_model_are_script_owned() {
-    let script = r#"
-    fn init(g) {
-        g.spawn_enemy(1, [10.0, 20.0, 24.0], 0.0, 100.0);
-        g.spawn_enemy_with_model(
-            1,
-            "models/players/test/tris.iqm",
-            "models/players/test/default.skin",
-            [11.0, 21.0, 25.0],
-            45.0,
-            40.0
-        );
-        g.spawn_enemy_with_model(
-            2,
-            "models/players/test/no_skin.iqm",
-            "",
-            [30.0, 30.0, 30.0],
-            0.0,
-            20.0
-        );
-        g.set_enemy_visible(1, false);
-    }
-    fn tick(g) {
-        if g.now() == 8 {
-            g.clear_enemy(1);
-            g.clear_enemy(2);
-        }
-    }
-    "#;
-    let mut host = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1).unwrap();
-
-    let enemies = host.enemies();
-    assert_eq!(enemies.len(), 2);
-    assert_eq!(enemies[0].id, 1);
-    assert_eq!(enemies[0].origin, Vec3::new(11.0, 21.0, 25.0));
-    assert_eq!(enemies[0].yaw_degrees, 45.0);
-    assert_eq!(enemies[0].health, 40.0);
-    assert_eq!(enemies[0].max_health, 40.0);
-    assert_eq!(enemies[0].model.model, "models/players/test/tris.iqm");
-    assert_eq!(
-        enemies[0].skin.as_deref(),
-        Some("models/players/test/default.skin")
-    );
-    assert!(enemies[0].alive);
-    assert!(!enemies[0].visible);
-    assert_eq!(enemies[1].id, 2);
-    assert_eq!(enemies[1].model.model, "models/players/test/no_skin.iqm");
-    assert_eq!(enemies[1].skin, None);
-
-    host.tick().unwrap();
-    assert!(host.enemies().is_empty());
-}
-
-#[test]
-fn weapon_enemy_damage_routes_to_on_enemy_damage_without_player_on_damage() {
-    use qf_sim::combat::{WeaponEvent, WeaponId};
-    let mut host = GameHost::new(ENEMY_SCRIPT, Arc::new(Floor), &[], &[], None, 1).unwrap();
-    let events = [WeaponEvent::EnemyDamage {
-        victim: 7,
-        attacker: 2,
-        weapon: WeaponId::Electrobolt,
-        amount: 30.0,
-    }];
-
-    host.apply_weapon_events(&events).unwrap();
-    let event = host
-        .take_events()
-        .into_iter()
-        .find(|event| event.kind == "enemy_damage")
-        .unwrap();
-    assert_eq!(event.int("id"), Some(7));
-    assert_eq!(event.int("attacker"), Some(2));
-    assert_eq!(event.float("amount"), Some(30.0));
-    assert_eq!(event.float("remaining"), Some(70.0));
-}
-
-#[test]
-fn enemy_api_rejects_invalid_ids_paths_health_and_coordinates() {
-    let scripts = [
-        r#"fn init(g) { g.spawn_enemy(-1, [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(4294967296, [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0, 0.0, 0.0], 0.0, 0.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0, 0.0, 0.0], 0.0, -1.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0/0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0, 0.0, 0.0], 0.0/0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy_with_model(1, "", "", [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy_with_model(1, "models/enemy.bin", "", [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy_with_model(1, "models/enemy.md3", "models/enemy.skin", [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy_with_model(1, "models/enemy.iqm", "models/enemy", [0.0, 0.0, 0.0], 0.0, 100.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0, 0.0, 0.0], 0.0, 100.0); g.apply_enemy_damage(1, 0.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.spawn_enemy(1, [0.0, 0.0, 0.0], 0.0, 100.0); g.apply_enemy_damage(1, -10.0); } fn tick(g) {}"#,
-        r#"fn init(g) { g.enemy_health(99); } fn tick(g) {}"#,
-        r#"fn init(g) { g.clear_enemy(99); } fn tick(g) {}"#,
-        r#"fn init(g) { g.set_enemy_visible(99, true); } fn tick(g) {}"#,
-        r#"fn init(g) { g.apply_enemy_damage(99, 10.0); } fn tick(g) {}"#,
-    ];
-
-    for script in scripts {
-        let error = GameHost::new(script, Arc::new(Floor), &[], &[], None, 1)
-            .expect_err("invalid enemy script should fail");
-        assert!(!error.to_string().is_empty(), "{error}");
-    }
+    assert!(host.player(victim).health < 100.0);
+    assert_eq!(host.player(attacker).health, 100.0);
 }
 
 #[test]

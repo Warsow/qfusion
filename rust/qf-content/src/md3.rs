@@ -1,4 +1,16 @@
 //! MD3 model parser (`IDP3`, version 15). Headless: no GPU types.
+//!
+//! The parser reads fixed-width little-endian model headers and produces CPU
+//! frames, tags, surfaces, triangles, UVs, positions, normals, and shader names.
+//! It validates the identifier, version, frame count, and triangle indices. A
+//! successful model retains the file's MD3 coordinates and frame-major data
+//! layout; callers or their renderers may perform any coordinate conversion.
+//!
+//! # Example
+//! ```rust
+//! use qf_content::md3::{Md3Error, parse};
+//! assert_eq!(parse(b"xxxx").unwrap_err(), Md3Error::BadIdent);
+//! ```
 
 use std::fmt;
 
@@ -12,12 +24,20 @@ const TAG_LEN: usize = 112;
 const SURFACE_HEADER_LEN: usize = 108;
 const XYZ_SCALE: f32 = 1.0 / 64.0;
 
+/// Parse failure for an MD3 `IDP3` model.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Md3Error {
+    /// The 4-byte file identifier is not `IDP3`.
     BadIdent,
+    /// The header reports an MD3 version other than 15.
     BadVersion(i32),
+    /// A fixed header/table field requires bytes that are absent. The payload
+    /// names the structure being read.
     Truncated(&'static str),
+    /// A negative or otherwise invalid count was encountered. The payload names
+    /// the count.
     BadCount(&'static str),
+    /// A triangle vertex index is outside the surface vertex array.
     BadIndex,
 }
 
@@ -35,61 +55,111 @@ impl fmt::Display for Md3Error {
 
 impl std::error::Error for Md3Error {}
 
+/// One animation frame's world-space bounds, origin, radius, and name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Frame {
+    /// Minimum corner of the frame's bounding box.
     pub mins: Vec3,
+    /// Maximum corner of the frame's bounding box.
     pub maxs: Vec3,
+    /// Translation origin stored in the frame.
     pub origin: Vec3,
+    /// Bounding-sphere radius stored in the frame.
     pub radius: f32,
+    /// 16-byte NUL-padded frame name converted to a Rust string.
     pub name: String,
 }
 
-/// Attachment point; `axis` rows are the forward, left and up vectors.
+/// One named attachment point and orientation in an MD3 frame.
+///
+/// `axis` rows are the MD3 forward, left, and up vectors, in that order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Tag {
+    /// Tag name from the fixed 64-byte MD3 field.
     pub name: String,
+    /// Tag origin in the frame.
     pub origin: Vec3,
+    /// Three-row orientation matrix.
     pub axis: Mat3,
 }
 
+/// CPU geometry and material data for one MD3 surface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Surface {
+    /// Surface name.
     pub name: String,
+    /// Shader names referenced by the surface.
     pub shaders: Vec<String>,
+    /// Vertex-index triangles.
     pub triangles: Vec<[u32; 3]>,
+    /// Per-vertex texture coordinates.
     pub uvs: Vec<[f32; 2]>,
-    /// `frames * verts` positions, frame-major.
+    /// Per-frame positions. Storage is frame-major: `frame * num_verts`
+    /// through `(frame + 1) * num_verts`.
     pub positions: Vec<Vec3>,
-    /// Same layout as `positions`.
+    /// Per-frame normals with the same frame-major layout as [`Md3Surface::positions`].
     pub normals: Vec<Vec3>,
+    /// Number of vertices per frame.
     pub num_verts: usize,
 }
 
 impl Md3Surface {
+    /// Returns the position slice for one zero-based frame.
+    ///
+    /// The surface stores `num_verts` positions per frame.
+    ///
+    /// # Panics
+    /// Panics if `frame` would extend beyond `positions` or if public fields
+    /// leave an inconsistent range.
     pub fn frame_positions(&self, frame: usize) -> &[Vec3] {
         &self.positions[frame * self.num_verts..(frame + 1) * self.num_verts]
     }
 
+    /// Returns the normal slice for one zero-based frame.
+    ///
+    /// The surface stores `num_verts` normals per frame.
+    ///
+    /// # Panics
+    /// Panics if `frame` would extend beyond `normals` or if public fields
+    /// leave an inconsistent range.
     pub fn frame_normals(&self, frame: usize) -> &[Vec3] {
         &self.normals[frame * self.num_verts..(frame + 1) * self.num_verts]
     }
 }
 
+/// Parsed CPU representation of a complete MD3 model.
+///
+/// The model owns all decoded strings and vectors. It has no GPU resource or
+/// texture state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Md3Model {
+    /// Model name from the fixed 64-byte header field.
     pub name: String,
+    /// Frames in file order.
     pub frames: Vec<Md3Frame>,
-    /// `frames * tags_per_frame`, frame-major.
+    /// Tags in frame-major storage: `frames * num_tags` entries.
     pub tags: Vec<Md3Tag>,
+    /// Number of tag entries stored in each frame.
     pub num_tags: usize,
+    /// Surfaces in file order.
     pub surfaces: Vec<Md3Surface>,
 }
 
 impl Md3Model {
+    /// Returns tags for one zero-based frame.
+    ///
+    /// # Panics
+    /// Panics if `frame` would extend beyond [`Md3Model::tags`] or if the public
+    /// fields leave an inconsistent range.
     pub fn frame_tags(&self, frame: usize) -> &[Md3Tag] {
         &self.tags[frame * self.num_tags..(frame + 1) * self.num_tags]
     }
 
+    /// Finds a tag in a frame by case-insensitive name.
+    ///
+    /// Returns `None` when no tag name matches. Callers should pass a frame
+    /// index in `0..frames.len()`; an invalid public range may panic through
+    /// [`Md3Model::frame_tags`].
     pub fn tag(&self, frame: usize, name: &str) -> Option<&Md3Tag> {
         self.frame_tags(frame)
             .iter()
@@ -141,6 +211,23 @@ fn decode_normal(packed: u16) -> Vec3 {
     Vec3::new(lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos())
 }
 
+/// Parses a little-endian MD3 `IDP3`, version 15 model.
+///
+/// The parser reads fixed header/frame/tag/surface layouts, converts signed
+/// 16-bit vertex coordinates with 1/64 scaling, swaps MD3 `(x, z, y)` vertex
+/// components to this crate's `Vec3::new(x, y, z)` layout, and decodes packed
+/// latitude/longitude normals. All positions and normals are frame-major and
+/// all returned strings are NUL-terminated or lossily decoded where needed.
+///
+/// The returned [`Md3Model`] owns the decoded CPU data. It does not upload
+/// textures or generate GPU resources. At least one frame is required.
+///
+/// # Errors
+/// Returns [`Md3Error::BadIdent`] for an invalid identifier,
+/// [`Md3Error::BadVersion`] for another version,
+/// [`Md3Error::Truncated`] for absent fixed data,
+/// [`Md3Error::BadCount`] for invalid frame/count/offset values, and
+/// [`Md3Error::BadIndex`] for triangle indices outside a surface's vertex range.
 pub fn parse(data: &[u8]) -> Result<Md3Model, Md3Error> {
     profiling::scope!("md3::parse");
     tracing::debug!(bytes = data.len(), "parsing MD3");

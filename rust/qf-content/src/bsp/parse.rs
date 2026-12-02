@@ -26,6 +26,50 @@ fn cstr(b: &[u8]) -> String {
 }
 
 impl Bsp {
+    /// Decodes a little-endian BSP byte buffer into the public CPU-side representation.
+    ///
+    /// Supported layouts are `IBSP` versions 46 and 47 (17 lump records) and
+    /// `FBSP` version 1 (18 lump records).  The header must contain the complete
+    /// lump table, and every lump range must lie inside the input.  Lump lengths
+    /// used by this implementation must be exact multiples of their record size.
+    ///
+    /// This parser decodes entities, shader refs, planes, nodes, leaves, brushes,
+    /// models, vertices, elements, faces, style-0 lightmaps, light-grid/luminous
+    /// data, and solid Bezier patch collision.  Visibility, fog data, and other
+    /// unsupported lumps are retained by offset/length or reported in
+    /// [`crate::bsp::Bsp::diagnostics`]; they are not converted into public
+    /// geometry structures.
+    ///
+    /// Before returning, the function validates face, model, brush, leaf, and
+    /// node ranges, plane finiteness, the presence of a collision tree when
+    /// collision records exist, and collision-node cycles.
+    ///
+    /// All returned world positions, plane distances, and box bounds use the
+    /// source BSP coordinate system and its units.  There is no automatic scale
+    /// or axis conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::bsp::BspError::Truncated`] for short headers/lump tables,
+    /// [`crate::bsp::BspError::BadMagic`] for an unknown magic,
+    /// [`crate::bsp::BspError::UnsupportedVersion`] or
+    /// [`crate::bsp::BspError::UnsupportedLayout`] for unsupported formats,
+    /// lump range/size errors for malformed lump tables, and structural validation
+    /// errors for corrupt collision or face records.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use qf_content::bsp::{Bsp, BspError};
+    ///
+    /// match Bsp::parse(&[]) {
+    ///     Err(BspError::Truncated { needed, actual }) => {
+    ///         assert_eq!(needed, 8);
+    ///         assert_eq!(actual, 0);
+    ///     }
+    ///     _ => panic!("empty input must report the 8-byte header requirement"),
+    /// }
+    /// ```
     pub fn parse(data: &[u8]) -> Result<Bsp, BspError> {
         profiling::scope!("Bsp::parse");
         tracing::debug!(bytes = data.len(), "parsing BSP");

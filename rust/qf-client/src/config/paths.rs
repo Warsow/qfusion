@@ -1,6 +1,12 @@
+//! Platform-specific locations for persistent QFusion client configuration.
+
 use std::path::PathBuf;
 
-/// User config directory for qfusion.
+/// Resolve the base QFusion configuration directory.
+///
+/// On Windows this uses `%APPDATA%\qfusion`.  On other targets it uses
+/// `$XDG_CONFIG_HOME/qfusion` when `XDG_CONFIG_HOME` is set, then `$HOME/.config/qfusion`.
+/// `None` is returned when the platform-specific environment source is unavailable.
 pub fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
@@ -12,10 +18,16 @@ pub fn config_dir() -> Option<PathBuf> {
     base.map(|base| base.join("qfusion"))
 }
 
+/// Resolve the optional HUD layout file path.
+///
+/// This is `<config_dir>/hud.toml` when [`config_dir`] succeeds, and `None` otherwise.
 pub fn hud_layout_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("hud.toml"))
 }
 
+/// Resolve the optional character-key bindings file path.
+///
+/// This is `<config_dir>/keybinds.toml` when [`config_dir`] succeeds, and `None` otherwise.
 pub fn keybinds_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("keybinds.toml"))
 }

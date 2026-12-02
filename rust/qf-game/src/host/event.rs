@@ -7,8 +7,15 @@ use rhai::{Dynamic, ImmutableString};
 
 use super::api::to_vec3;
 
+/// Error returned when a gametype script cannot compile or execute.
+///
+/// The host wraps Rhai compile, hook, operation-budget, and registered API failures in
+/// this enum. The contained message describes the failing script or host operation.
 #[derive(Debug)]
 pub enum GameError {
+    /// A script compile, hook, operation-budget, or Rhai API error.
+    ///
+    /// The contained string is human-readable text from Rhai or the host wrapper.
     Script(String),
 }
 
@@ -42,11 +49,17 @@ pub(super) fn value_from_dynamic(value: &Dynamic) -> Option<Value> {
 /// Something the script reported to the outside world (client, tests, server).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameEvent {
+    /// Script- or host-defined event category, such as `spawn`, `use`, or `script_fault`.
     pub kind: String,
+    /// Named typed fields attached to the event.
+    ///
+    /// Conversion from Rhai supports integers, floats, booleans, strings, and
+    /// three-component arrays/vectors; unsupported dynamic values are omitted.
     pub fields: BTreeMap<String, Value>,
 }
 
 impl GameEvent {
+    /// Return an integer field if the field exists and contains [`qf_sim::value::Value::Int`].
     pub fn int(&self, key: &str) -> Option<i64> {
         match self.fields.get(key)? {
             Value::Int(value) => Some(*value),
@@ -54,6 +67,7 @@ impl GameEvent {
         }
     }
 
+    /// Return a text field if the field exists and contains [`qf_sim::value::Value::Str`].
     pub fn text(&self, key: &str) -> Option<&str> {
         match self.fields.get(key)? {
             Value::Str(value) => Some(value),
@@ -61,6 +75,10 @@ impl GameEvent {
         }
     }
 
+    /// Return a floating-point field.
+    ///
+    /// Integer fields are converted to `f64`; boolean, text, and vector fields return
+    /// `None`.
     pub fn float(&self, key: &str) -> Option<f64> {
         match self.fields.get(key)? {
             Value::Float(value) => Some(*value),
@@ -69,6 +87,7 @@ impl GameEvent {
         }
     }
 
+    /// Return a three-component vector field if it contains [`qf_sim::value::Value::Vec3`].
     pub fn vec3(&self, key: &str) -> Option<Vec3> {
         match self.fields.get(key)? {
             Value::Vec3(value) => Some(*value),

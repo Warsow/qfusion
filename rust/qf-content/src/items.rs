@@ -1,83 +1,168 @@
-/// Default Qfusion item catalogue, indexed by the network item tags used by HUD scripts.
+//! Default Warsow/QFusion item definitions and network item-tag lookup.
+//!
+//! The catalogue is a static, CPU-only mirror of the game's item metadata:
+//! classnames, HUD names and short names, icons, model paths, display colours,
+//! and aliases. Tags are network-facing integer IDs and are intentionally
+//! independent of VFS mount order.
+
+/// A broad category for an entry in the default item catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
+    /// A weapon or weapon pickup.
     Weapon,
+    /// Ammunition for a weapon.
     Ammo,
+    /// An armor item or armor shard.
     Armor,
+    /// A health pickup.
     Health,
+    /// A timed or effect powerup.
     Powerup,
 }
 
+/// Static metadata for one weapon, ammo, armor, health, or powerup item.
+///
+/// Fields contain both entity-facing and HUD-facing names. `models` and icon
+/// paths are names that other loaders resolve through a [`crate::vfs::Vfs`];
+/// `ItemDef` itself does not load or own those assets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemDef {
+    /// Network/item catalogue tag. The default table stores tags starting at 1.
     pub tag: i32,
+    /// Broad item category.
     pub kind: ItemKind,
+    /// Quake/Warsow entity classname, such as `weapon_rocketlauncher`.
     pub classname: &'static str,
+    /// Canonical display name used by the HUD catalogue.
     pub name: &'static str,
+    /// Compact display name or abbreviation.
     pub short_name: &'static str,
+    /// HUD icon asset stem, if this item has one.
     pub icon: Option<&'static str>,
+    /// HUD icon used to represent a missing weapon, if applicable.
     pub nogun_icon: Option<&'static str>,
+    /// Static model asset stems associated with this item.
     pub models: &'static [&'static str],
+    /// Four RGBA display-colour components; the default catalogue entries use
+    /// values in the inclusive 0.0-1.0 range.
     pub color: [f32; 4],
+    /// Additional HUD names accepted by [`item_by_hud_name`].
     pub aliases: &'static [&'static str],
 }
 
+/// Sentinel meaning that no weapon is selected.
 pub const WEAP_NONE: i32 = 0;
+/// Gunblade weapon tag.
 pub const WEAP_GUNBLADE: i32 = 1;
+/// Machinegun weapon tag.
 pub const WEAP_MACHINEGUN: i32 = 2;
+/// Riotgun/shotgun weapon tag.
 pub const WEAP_RIOTGUN: i32 = 3;
+/// Grenade launcher weapon tag.
 pub const WEAP_GRENADELAUNCHER: i32 = 4;
+/// Rocket launcher weapon tag.
 pub const WEAP_ROCKETLAUNCHER: i32 = 5;
+/// Plasmagun weapon tag.
 pub const WEAP_PLASMAGUN: i32 = 6;
+/// Lasergun weapon tag.
 pub const WEAP_LASERGUN: i32 = 7;
+/// Electrobolt/railgun weapon tag.
 pub const WEAP_ELECTROBOLT: i32 = 8;
+/// Shockwave weapon tag.
 pub const WEAP_SHOCKWAVE: i32 = 9;
+/// Instagun weapon tag.
 pub const WEAP_INSTAGUN: i32 = 10;
+/// Exclusive upper boundary of the weapon-tag range; equals the first ammo tag.
 pub const WEAP_TOTAL: i32 = 11;
+/// Gunblade ammo tag.
 pub const AMMO_GUNBLADE: i32 = 11;
+/// Machinegun/bullet ammo tag.
 pub const AMMO_BULLETS: i32 = 12;
+/// Riotgun/shell ammo tag.
 pub const AMMO_SHELLS: i32 = 13;
+/// Grenade ammo tag.
 pub const AMMO_GRENADES: i32 = 14;
+/// Rocket ammo tag.
 pub const AMMO_ROCKETS: i32 = 15;
+/// Plasma ammo tag.
 pub const AMMO_PLASMA: i32 = 16;
+/// Lasergun ammo tag.
 pub const AMMO_LASERS: i32 = 17;
+/// Electrobolt ammo tag.
 pub const AMMO_BOLTS: i32 = 18;
+/// Shockwave ammo tag.
 pub const AMMO_WAVES: i32 = 19;
+/// Instagun ammo tag.
 pub const AMMO_INSTAS: i32 = 20;
+/// Weak gunblade ammo tag.
 pub const AMMO_WEAK_GUNBLADE: i32 = 21;
+/// Weak machinegun/bullet ammo tag.
 pub const AMMO_WEAK_BULLETS: i32 = 22;
+/// Weak riotgun/shell ammo tag.
 pub const AMMO_WEAK_SHELLS: i32 = 23;
+/// Weak grenade ammo tag.
 pub const AMMO_WEAK_GRENADES: i32 = 24;
+/// Weak rocket ammo tag.
 pub const AMMO_WEAK_ROCKETS: i32 = 25;
+/// Weak plasma ammo tag.
 pub const AMMO_WEAK_PLASMA: i32 = 26;
+/// Weak lasergun ammo tag.
 pub const AMMO_WEAK_LASERS: i32 = 27;
+/// Weak electrobolt ammo tag.
 pub const AMMO_WEAK_BOLTS: i32 = 28;
+/// Weak shockwave ammo tag.
 pub const AMMO_WEAK_WAVES: i32 = 29;
+/// Weak instagun ammo tag.
 pub const AMMO_WEAK_INSTAS: i32 = 30;
+/// Exclusive upper boundary of the ammo range; equals the first armor tag.
 pub const AMMO_TOTAL: i32 = 31;
+/// Green armor tag.
 pub const ARMOR_GA: i32 = 31;
+/// Yellow armor tag.
 pub const ARMOR_YA: i32 = 32;
+/// Red armor tag.
 pub const ARMOR_RA: i32 = 33;
+/// Armor-shard tag.
 pub const ARMOR_SHARD: i32 = 34;
+/// Exclusive upper boundary of the armor range; equals the first health tag.
 pub const ARMOR_TOTAL: i32 = 35;
+/// Small/5-point health tag.
 pub const HEALTH_SMALL: i32 = 35;
+/// Medium/25-point health tag.
 pub const HEALTH_MEDIUM: i32 = 36;
+/// Large/50-point health tag.
 pub const HEALTH_LARGE: i32 = 37;
+/// Mega/100-point health tag.
 pub const HEALTH_MEGA: i32 = 38;
+/// Ultra health tag.
 pub const HEALTH_ULTRA: i32 = 39;
+/// Exclusive upper boundary of the health range; equals the first powerup tag.
 pub const HEALTH_TOTAL: i32 = 40;
+/// Quad damage powerup tag.
 pub const POWERUP_QUAD: i32 = 40;
+/// WarShell powerup tag.
 pub const POWERUP_SHELL: i32 = 41;
+/// Regeneration powerup tag.
 pub const POWERUP_REGEN: i32 = 42;
+/// Exclusive upper boundary of the powerup range.
 pub const POWERUP_TOTAL: i32 = 43;
+/// Weak ammo-pack tag.
 pub const AMMO_PACK_WEAK: i32 = 43;
+/// Strong ammo-pack tag.
 pub const AMMO_PACK_STRONG: i32 = 44;
+/// Standard ammo-pack tag.
 pub const AMMO_PACK: i32 = 45;
+/// Sentinel immediately after the last entry in [`DEFAULT_ITEM_DEFS`].
 pub const ITEMS_TOTAL: i32 = 46;
 
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const EMPTY: &[&str] = &[];
 
+/// The default item catalogue, in ascending network-tag order.
+///
+/// This static table contains 45 entries whose `tag` values run from 1 through
+/// 45. It is shared and read-only; callers must not rely on mutable state in the
+/// catalogue because no mutation API is provided.
 pub static DEFAULT_ITEM_DEFS: [ItemDef; 45] = [
     ItemDef {
         tag: 1,
@@ -630,10 +715,27 @@ pub static DEFAULT_ITEM_DEFS: [ItemDef; 45] = [
     },
 ];
 
+/// Looks up an item by its network tag.
+///
+/// Tags in the default catalogue are 1-based and correspond to array position
+/// `tag - 1`. Sentinels such as [`WEAP_NONE`], out-of-range tags, and negative
+/// tags return `None`. This function does not allocate or consult the VFS.
+///
+/// # Panics
+/// In debug builds, passing `i32::MIN` causes the `tag - 1` index
+/// calculation to overflow. Other ordinary negative or out-of-range values
+/// return `None`.
 pub fn item_by_tag(tag: i32) -> Option<&'static ItemDef> {
     DEFAULT_ITEM_DEFS.get(usize::try_from(tag - 1).ok()?)
 }
 
+/// Looks up an item by a Warsow entity classname.
+///
+/// Matching trims surrounding whitespace, lowercases the input, and ignores
+/// ASCII case for the catalogue scan. The function has legacy aliases for
+/// generic or renamed health and armor entities, such as `item_health`,
+/// `item_health_medium`, `item_armor`, and the green/yellow/red armor names.
+/// An unknown classname returns `None`.
 pub fn item_by_classname(classname: &str) -> Option<&'static ItemDef> {
     let name = classname.trim().to_ascii_lowercase();
     match name.as_str() {
@@ -653,6 +755,14 @@ pub fn item_by_classname(classname: &str) -> Option<&'static ItemDef> {
         .find(|item| item.classname.eq_ignore_ascii_case(&name))
 }
 
+/// Looks up an item using its HUD display name, short name, or catalogue alias.
+///
+/// The input is trimmed, an optional leading `#` and optional case-insensitive
+/// `ITEM_` prefix are removed, underscores become spaces, and repeated
+/// whitespace is collapsed. Matching against [`ItemDef::name`],
+/// [`ItemDef::short_name`], and [`ItemDef::aliases`] is ASCII-case-insensitive.
+/// An unknown normalized name returns `None`. If multiple entries match, the
+/// first entry in [`DEFAULT_ITEM_DEFS`] wins.
 pub fn item_by_hud_name(name: &str) -> Option<&'static ItemDef> {
     let raw = name.trim().trim_start_matches('#');
     let without_prefix = if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("ITEM_") {
@@ -674,6 +784,16 @@ pub fn item_by_hud_name(name: &str) -> Option<&'static ItemDef> {
                 .any(|alias| alias.eq_ignore_ascii_case(&normalized))
     })
 }
+
+/// Maps an armor point count to the corresponding armour catalogue tag.
+///
+/// The thresholds are: counts at or below zero return `0`; values below 50 map
+/// to [`ARMOR_SHARD`], values from 50 through below 100 map to [`ARMOR_GA`],
+/// values from 100 through below 125 map to [`ARMOR_YA`], and 125 or more map
+/// to [`ARMOR_RA`]. The function does not validate or clamp NaN/infinite inputs
+/// beyond normal floating-point comparisons; `f32::NAN` falls through to
+/// [`ARMOR_SHARD`], positive infinity reaches [`ARMOR_RA`], and negative infinity
+/// reaches the zero/sentinel branch.
 pub fn armor_tag_for_count(armor: f32) -> i32 {
     if armor <= 0.0 {
         0

@@ -1,3 +1,10 @@
+//! Stateful translation from weapon and projectile simulation state to
+//! device-free sound events.
+//!
+//! The adapter accumulates loop and cooldown state only.  It never mutates an
+//! inventory or projectile and emits [`crate::sound::SoundEvent`] values for
+//! the caller to pass to an audio client.  Timers use simulation seconds.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::combat::{Inventory, Projectile, WeaponEvent, WeaponId};
@@ -12,7 +19,7 @@ const LASERGUN_IDLE_SECONDS: f32 = 0.085;
 const LASERGUN_HIT_COOLDOWN: f32 = 0.09;
 const NOAMMO_COOLDOWN: f32 = 0.40;
 /// Stateful translator turning weapon events, in-flight projectiles, and local inventory
-/// state into device-free [`SoundEvent`]s without mutating the deterministic simulation.
+/// state into device-free [`crate::sound::SoundEvent`]s without mutating the deterministic simulation.
 #[derive(Debug, Default)]
 pub struct WeaponSounds {
     last_target: Option<WeaponId>,
@@ -164,7 +171,18 @@ impl WeaponSounds {
         }
     }
 
-    /// Advances timers and produces weapon/projectile sound events for the frame.
+    /// Advances weapon sound timers and translates one simulation frame.
+    ///
+    /// `inventory` supplies local weapon-switch and no-ammo state; `fire_held`
+    /// enables empty-click throttling for a selected empty weapon.
+    /// `weapon_events` and `projectiles` are the frame's explicit simulation
+    /// outputs.  `dt` is the frame duration in seconds.  The method mutates only
+    /// its own loop/cooldown tracking and returns `SoundEvent` requests; it does
+    /// not mutate the inventory or projectile values.
+    ///
+    /// The lasergun hum stops after 0.085 seconds without a sustained fire event,
+    /// projectile loops stop when their IDs disappear, and grenade velocity
+    /// changes are used to coalesce bounce effects.
     pub fn update(
         &mut self,
         local_player: usize,
@@ -272,20 +290,12 @@ impl WeaponSounds {
                     &mut riotgun_impact,
                     &mut out,
                 ),
-                WeaponEvent::EnemyImpact { weapon, origin, .. } => {
-                    self.update_impact(weapon, origin, true, &mut riotgun_impact, &mut out)
-                }
                 WeaponEvent::Damage {
                     victim,
                     attacker,
                     amount,
                     ..
                 } if attacker == local_player && victim != local_player && amount > 0.0 => {
-                    hit_damage += amount;
-                }
-                WeaponEvent::EnemyDamage {
-                    attacker, amount, ..
-                } if attacker == local_player && amount > 0.0 => {
                     hit_damage += amount;
                 }
                 _ => {}

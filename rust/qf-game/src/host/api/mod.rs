@@ -4,7 +4,6 @@ use rhai::{Dynamic, Engine, EvalAltResult};
 use super::handles::Game;
 
 pub(super) mod bomb;
-pub(super) mod enemies;
 pub(super) mod math;
 pub(super) mod players;
 pub(super) mod world;
@@ -31,27 +30,6 @@ fn number(value: &Dynamic) -> ScriptResult<f32> {
     Ok(value)
 }
 
-fn positive_number(value: &Dynamic, name: &str) -> ScriptResult<f32> {
-    let value = number(value)?;
-    if value <= 0.0 {
-        return Err(format!("{name} must be positive").into());
-    }
-    Ok(value)
-}
-
-fn enemy_id(value: i64) -> ScriptResult<u32> {
-    u32::try_from(value).map_err(|_| "enemy id must be a non-negative u32".into())
-}
-
-fn enemy_exists(g: &Game, id: u32) -> bool {
-    g.core()
-        .sim
-        .map_mut()
-        .enemies()
-        .iter()
-        .any(|enemy| enemy.id == id)
-}
-
 pub(super) fn to_vec3(array: &rhai::Array) -> ScriptResult<Vec3> {
     if array.len() != 3 {
         return Err("expected a 3-component vector".into());
@@ -76,6 +54,5 @@ pub(super) fn register_api(engine: &mut Engine) {
     world::register_world_api(engine);
     bomb::register_bomb_api(engine);
     players::register_player_api(engine);
-    enemies::register_enemy_api(engine);
     math::register_math_api(engine);
 }

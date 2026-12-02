@@ -45,10 +45,6 @@ pub(crate) struct MoverSoundComp(pub crate::sound::MoverSound);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DynamicModelId(pub u32);
 
-/// Stable script-facing identifier for an authoritative static enemy.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct EnemyId(pub u32);
-
 /// Spawn-time origin and angles (`s.origin`, `s.angles`).
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {

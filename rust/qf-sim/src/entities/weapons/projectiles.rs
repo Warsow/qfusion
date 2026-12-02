@@ -20,7 +20,7 @@ use super::{
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_instant_hit(
     targets: &mut TargetQuery<'_, '_>,
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     owner: usize,
     weapon: WeaponId,
     direction: Vec3,
@@ -38,7 +38,7 @@ pub(super) fn apply_instant_hit(
                 return;
             };
             if def.knockback > 0.0
-                && let Ok((_, _, _, _, _, _, _, knockback)) = targets.get_mut(entity)
+                && let Ok((_, _, _, _, _, _, knockback)) = targets.get_mut(entity)
                 && let Some(mut knockback) = knockback
             {
                 knockback.0 = knockback_delta(knockback.0, direction, def.knockback);
@@ -57,23 +57,6 @@ pub(super) fn apply_instant_hit(
                 victim: Some(victim),
             });
         }
-        Some(target @ CombatTarget::Enemy(victim)) => {
-            if !apply_enemy_damage(targets, target_order, target, def.damage) {
-                return;
-            }
-            events.push(WeaponEvent::EnemyDamage {
-                victim,
-                attacker: owner,
-                weapon,
-                amount: def.damage,
-            });
-            events.push(WeaponEvent::EnemyImpact {
-                weapon,
-                origin: hit.point,
-                normal: hit.normal,
-                victim,
-            });
-        }
         None => events.push(WeaponEvent::Impact {
             weapon,
             origin: hit.point,
@@ -83,34 +66,10 @@ pub(super) fn apply_instant_hit(
     }
 }
 
-fn apply_enemy_damage(
-    targets: &mut TargetQuery<'_, '_>,
-    target_order: &[(u8, u32, Entity)],
-    target: CombatTarget,
-    amount: f32,
-) -> bool {
-    if !amount.is_finite() || amount <= 0.0 || !target_active(target_order, targets, target) {
-        return false;
-    }
-    let Some(entity) = target_of(target_order, target) else {
-        return false;
-    };
-    let Ok((_, _, _, _, mut health, mut alive, mut damageable, _)) = targets.get_mut(entity) else {
-        return false;
-    };
-    health.0 = (health.0 - amount).max(0.0);
-    if health.0 <= 0.0 {
-        health.0 = 0.0;
-        alive.0 = false;
-        damageable.0 = false;
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn splash_on_targets(
     targets: &mut TargetQuery<'_, '_>,
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     world: &dyn crate::movement::pmove::PmoveWorld,
     weapon: WeaponId,
     owner: usize,
@@ -122,15 +81,10 @@ pub(super) fn splash_on_targets(
     if weapon.def().splash_radius <= 0.0 {
         return;
     }
-    for &(kind, id, entity) in target_order {
-        let target = if kind == 0 {
-            CombatTarget::Player(id as usize)
-        } else {
-            CombatTarget::Enemy(id)
-        };
+    for &(slot, entity) in target_order {
+        let target = CombatTarget::Player(usize::from(slot));
         let bounds = {
-            let Ok((_, hitbox, _, _, health, alive, damageable, _)) = targets.get_mut(entity)
-            else {
+            let Ok((_, hitbox, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
                 continue;
             };
             if !alive.0 || !damageable.0 || health.0 <= 0.0 {
@@ -142,36 +96,20 @@ pub(super) fn splash_on_targets(
         else {
             continue;
         };
-        match target {
-            CombatTarget::Player(victim) => {
-                if effect.knockback > 0.0
-                    && let Ok((_, _, _, _, _, _, _, Some(mut knockback))) = targets.get_mut(entity)
-                {
-                    knockback.0 =
-                        knockback_delta(knockback.0, effect.push_direction, effect.knockback);
-                    pending_knockback.0 = true;
-                }
-                if effect.damage > 0.0 {
-                    events.push(WeaponEvent::Damage {
-                        victim,
-                        attacker: owner,
-                        weapon,
-                        amount: effect.damage,
-                    });
-                }
-            }
-            CombatTarget::Enemy(victim) => {
-                if effect.damage > 0.0
-                    && apply_enemy_damage(targets, target_order, target, effect.damage)
-                {
-                    events.push(WeaponEvent::EnemyDamage {
-                        victim,
-                        attacker: owner,
-                        weapon,
-                        amount: effect.damage,
-                    });
-                }
-            }
+        let CombatTarget::Player(victim) = target;
+        if effect.knockback > 0.0
+            && let Ok((_, _, _, _, _, _, Some(mut knockback))) = targets.get_mut(entity)
+        {
+            knockback.0 = knockback_delta(knockback.0, effect.push_direction, effect.knockback);
+            pending_knockback.0 = true;
+        }
+        if effect.damage > 0.0 {
+            events.push(WeaponEvent::Damage {
+                victim,
+                attacker: owner,
+                weapon,
+                amount: effect.damage,
+            });
         }
     }
 }
@@ -179,7 +117,7 @@ pub(super) fn splash_on_targets(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn detonate_on_targets(
     targets: &mut TargetQuery<'_, '_>,
-    target_order: &[(u8, u32, Entity)],
+    target_order: &[(u8, Entity)],
     world: &dyn crate::movement::pmove::PmoveWorld,
     weapon: WeaponId,
     owner: usize,
@@ -228,7 +166,7 @@ pub(in crate::entities) fn step_projectiles(
     mut pending_knockback: ResMut<HasPendingKnockback>,
     mut outbox: ResMut<Outbox>,
     mut shot_order: Local<Vec<(u32, Entity)>>,
-    mut target_order: Local<Vec<(u8, u32, Entity)>>,
+    mut target_order: Local<Vec<(u8, Entity)>>,
     mut active: Local<Vec<TargetBounds>>,
     mut commands: Commands,
     mut shots: ShotQuery,
@@ -240,15 +178,14 @@ pub(in crate::entities) fn step_projectiles(
     profiling::scope!("qf-sim::schedule::projectiles");
     target_order.clear();
     target_order.extend(targets.iter().filter_map(
-        |(entity, _, slot, enemy, health, alive, damageable, _)| {
+        |(entity, _, slot, health, alive, damageable, _)| {
             if !alive.0 || !damageable.0 || health.0 <= 0.0 {
                 return None;
             }
-            slot.map(|slot| (0, u32::from(slot.0), entity))
-                .or_else(|| enemy.map(|enemy| (1, enemy.0, entity)))
+            Some((slot.0, entity))
         },
     ));
-    target_order.sort_unstable_by_key(|&(kind, id, _)| (kind, id));
+    target_order.sort_unstable_by_key(|&(slot, _)| slot);
     shot_order.clear();
     shot_order.extend(shots.iter().map(|(entity, shot)| (shot.0.id, entity)));
     shot_order.sort_unstable_by_key(|&(id, _)| id);

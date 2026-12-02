@@ -1,4 +1,15 @@
 //! Static md3 props (items, weapons, flags): render-only, driven by placements and time.
+//!
+//! Props describe VFS model placements and baked light in world coordinates.  A
+//! [`crate::model::ModelRenderer`] loads MD3/IQM surfaces lazily, caches textures and pipelines, and
+//! writes model and lighting data to dynamic instance uniforms.  Static props are loaded
+//! when the renderer is constructed; dynamic props can be replaced in order by stable
+//! entity ID and become the extra instances following static props.
+//!
+//! Map entity positions, orientations, and attachment tag matrices remain in world units.
+//! Animated props spin 90 degrees per second and bob vertically by 3 units at 0.5 Hz.
+//! Drawing is split into opaque and blended passes, and entity visibility can be changed
+//! without rebuilding model resources.
 
 pub mod mesh;
 use mesh::{
@@ -23,21 +34,41 @@ const BOB_HZ: f32 = 0.5;
 #[cfg(test)]
 const MIN_ITEM_AMBIENT: f32 = 0.1;
 
+/// A render-only model instance associated with a mutable or entity-driven prop.
+///
+/// `stable_id` controls deterministic sorting before dynamic instances are placed.
+/// `model` and optional `skin` are VFS paths, `origin` is world space, and `yaw_degrees`
+/// is a positive-Z rotation in degrees.  Attachment tags are resolved when the
+/// instance is placed.
 #[derive(Clone, Debug)]
 pub struct DynamicProp {
+    /// Stable sorting key used when replacing the dynamic-prop list.
     pub stable_id: u32,
+    /// VFS path of the MD3/IQM static model.
     pub model: String,
+    /// Optional skin path passed to static-model loading.
     pub skin: Option<String>,
+    /// Optional `(parent model, tag name)` attachment in parent-model frame.
     pub attach_to_tag: Option<(String, &'static str)>,
+    /// World-space prop origin.
     pub origin: Vec3,
+    /// Initial yaw around positive Z in degrees.
     pub yaw_degrees: f32,
+    /// Whether the prop uses the shared item spin/bob transform.
     pub animated: bool,
+    /// Initial or current draw visibility.
     pub visible: bool,
+    /// Baked and/or sampled light used by the model instance.
     pub light: GridLight,
 }
 
 impl DynamicProp {
-    pub fn enemy(
+    /// Constructs a non-attached, non-animated player model instance.
+    ///
+    /// Player props do not spin or bob. Attachments can be represented through
+    /// [`Prop::attach_to_tag`] but this convenience constructor intentionally leaves
+    /// attachment unset.
+    pub fn player(
         stable_id: u32,
         model: String,
         skin: Option<String>,
@@ -74,19 +105,28 @@ impl DynamicProp {
     }
 }
 
-/// A prop to draw: an md3 at a position.
+/// A static or dynamic MD3/IQM prop placement.
+///
+/// `entity` identifies a simulation entity lump for visibility changes; `usize::MAX`
+/// denotes a prop not backed by an entity.  `origin` is world space and `yaw_degrees`
+/// is around positive Z.  Animated placements use shared item spin/bob behavior.
 #[derive(Clone, Debug)]
 pub struct Prop {
+    /// VFS path of the MD3/IQM static model.
     pub model: String,
+    /// Optional skin path.
     pub skin: Option<String>,
     /// Optional `(parent_model, tag_name)` attachment in parent model space.
     pub attach_to_tag: Option<(String, &'static str)>,
     /// Position of the entity in the map's entity lump (usize::MAX when not from a lump).
     pub entity: usize,
+    /// World-space origin used as the translation of the model.
     pub origin: Vec3,
+    /// Initial yaw around positive Z in degrees.
     pub yaw_degrees: f32,
     /// Items spin and bob; flags and indicators stand still.
     pub animated: bool,
+    /// Whether this prop is currently emitted in the opaque or blended draw pass.
     pub visible: bool,
     /// Baked light at the prop, from the map's light grid.
     pub light: GridLight,
@@ -94,6 +134,11 @@ pub struct Prop {
 
 #[cfg(test)]
 impl Prop {
+    /// Constructs a test-only prop from a registered entity classname.
+    ///
+    /// The returned prop uses the model from `models_for_classname`, zero skin, an optional
+    /// attachment tag, and default light.  It is not available in
+    /// normal library builds.
     pub fn for_classname(classname: &str, origin: [f32; 3], yaw_degrees: f32) -> Option<Self> {
         let wm = models_for_classname(classname).into_iter().next()?;
         Some(Self {
@@ -110,12 +155,19 @@ impl Prop {
     }
 }
 
-/// Samples baked light for a prop at `origin`, applying the legacy `RF_MINLIGHT` floor.
+/// Samples baked light for a prop at a world-space `origin`.
+///
+/// The implementation delegates to the map renderer and applies the legacy
+/// `RF_MINLIGHT` floor used for placed entities.
 pub fn sample_prop_light(grid: &LightGrid, origin: Vec3) -> GridLight {
     crate::map::sample_prop_light(grid, origin)
 }
 
-/// Props from map-entity asset requirements registered in the simulation ECS.
+/// Converts map-entity asset requirements into render props.
+///
+/// Requirements without an origin are skipped.  Every declared model attachment in a
+/// requirement is emitted with the requirement's lump index, angle (yaw), visibility,
+/// and a light-grid sample.  The result is suitable for [`crate::model::ModelRenderer::new`].
 pub fn props_from_asset_requirements(
     requirements: &[qf_sim::entities::EntityAssetRequirements],
     grid: &LightGrid,
@@ -153,6 +205,18 @@ struct PlacedProp {
     local: Mat4,
 }
 
+/// GPU renderer for static, entity, attached, and dynamic MD3/IQM props.
+///
+/// The renderer owns model/pipeline caches, view and instance uniform buffers, textures,
+/// and sampler state.  Static props occupy instance slots first; dynamic props follow
+/// and are replaced by [`crate::model::ModelRenderer::set_dynamic_props`].  Visibility changes only
+/// affect draw filtering and do not require buffer rebuilding.
+///
+/// Call [`crate::model::ModelRenderer::prepare`] after updating the view/time/dynamic lights and before
+/// issuing [`crate::model::ModelRenderer::draw_opaque`] or
+/// [`crate::model::ModelRenderer::draw_blended`].  The pass
+/// must use [`crate::world::DEPTH_FORMAT`] and the color format supplied to
+/// [`crate::model::ModelRenderer::new`].
 pub struct ModelRenderer {
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
@@ -181,6 +245,15 @@ pub struct ModelRenderer {
 }
 
 impl ModelRenderer {
+    /// Builds the prop renderer, loading all static placements and their first-frame data.
+    ///
+    /// `format` is the render-target color format.  `content` resolves models, skins,
+    /// textures, and shaders.  Static `props` determine initial instance count and visibility.
+    /// Missing models print a loader error and leave the corresponding prop non-drawable;
+    /// missing textures are replaced with checker images by the surface builder.
+    ///
+    /// The instance buffer capacity starts at `props.len().max(1)` and grows to the next
+    /// power of two when dynamic props require more slots.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -327,6 +400,12 @@ impl ModelRenderer {
         renderer
     }
 
+    /// Preloads registered MD3/IQM model assets into this renderer's model cache.
+    ///
+    /// Only assets with `AssetKind::Model` are considered.  Already cached paths are
+    /// reused, and unreadable assets are recorded with the same loader fallback behavior
+    /// as [`crate::model::ModelRenderer::new`].  This method creates GPU resources and should be called
+    /// with the renderer's owning device and queue.
     pub fn preload_models(
         &mut self,
         device: &wgpu::Device,
@@ -430,6 +509,12 @@ impl ModelRenderer {
         PlacedProp { model, prop, local }
     }
 
+    /// Replaces the dynamic-prop list and marks instance data dirty.
+    ///
+    /// Dynamic props are sorted by `stable_id` for deterministic placement, resolved
+    /// against `content`, and appended after static props in the instance buffer.
+    /// Existing static props and visibility entries are unchanged.  A call can increase
+    /// instance capacity but does not upload data until [`crate::model::ModelRenderer::prepare`].
     pub fn set_dynamic_props(
         &mut self,
         device: &wgpu::Device,
@@ -494,16 +579,31 @@ impl ModelRenderer {
         self.instance_capacity = capacity;
     }
 
+    /// Sets visibility for every static prop whose lump `entity` matches `entity`.
+    ///
+    /// Dynamic props are not matched because their placement entity is
+    /// `usize::MAX` and they are controlled by their own `visible` field.
     pub fn set_entity_visible(&mut self, entity: usize, visible: bool) {
         update_entity_visibility(&self.props, &mut self.visible, &[(entity, visible)]);
     }
 
+    /// Applies multiple `(entity, visible)` visibility changes in order.
+    ///
+    /// Each change updates all matching static props.  The method is a convenience
+    /// wrapper around [`crate::model::ModelRenderer::set_entity_visible`] and has no GPU upload side effect.
     pub fn set_entities_visible(&mut self, changes: &[(usize, bool)]) {
         for &(entity, visible) in changes {
             self.set_entity_visible(entity, visible);
         }
     }
 
+    /// Uploads one frame of view, instance, and dynamic-light data.
+    ///
+    /// `mvp` is the world-to-clip matrix, `eye` is the world-space camera position,
+    /// `time` is used for animated spin/bob transforms, and `dynamic_lights` are packed
+    /// into the view uniform.  The method uploads with `belt`/`encoder` and does not begin
+    /// or submit a render pass.  Only changed view/lights and the bounded animated/dynamic
+    /// instance range are written.
     pub fn prepare(
         &mut self,
         belt: &mut wgpu::util::StagingBelt,
@@ -569,11 +669,20 @@ impl ModelRenderer {
         self.dynamic_dirty = false;
     }
 
+    /// Draws visible opaque static and dynamic props.
+    ///
+    /// Call after [`crate::model::ModelRenderer::prepare`] inside a compatible reversed-Z render pass.
+    /// Surfaces using alpha or explicit blending are left for
+    /// [`crate::model::ModelRenderer::draw_blended`].
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
         profiling::scope!("render::models_draw_opaque");
         self.draw_layer(pass, false);
     }
 
+    /// Draws visible blended/alpha static and dynamic prop surfaces.
+    ///
+    /// Call after the opaque pass.  The pass must use the view and instance bind layouts
+    /// built by [`crate::model::ModelRenderer::new`] and a compatible color/depth target.
     pub fn draw_blended(&self, pass: &mut wgpu::RenderPass<'_>) {
         profiling::scope!("render::models_draw_blended");
         self.draw_layer(pass, true);

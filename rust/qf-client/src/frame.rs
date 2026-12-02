@@ -1,3 +1,11 @@
+//! One-redraw orchestration for simulation catch-up, audio, effects, HUD, and rendering.
+//!
+//! The inherent `App::redraw` method in this module combines wall-clock frame elapsed time
+//! with the active session's fixed-tick catch-up, synchronizes client view state, builds
+//! dynamic props and laser/effect state, updates the HUD, and submits a scene/frame to the
+//! renderer.  It exits the event loop on simulation failure or after an optional trace frame
+//! limit.
+
 use std::time::Instant;
 
 use qf_math::{Vec3, ViewAngles};
@@ -15,6 +23,19 @@ use crate::hud::runtime::HudKeyState;
 use crate::session::ClientSession;
 
 impl App {
+    /// Process one Winit redraw and request another if the loop remains active.
+    ///
+    /// This method:
+    /// - processes queued commands;
+    /// - creates a frame `Duration` from the previous redraw instant;
+    /// - builds movement and weapon input and catches the session up;
+    /// - forwards explosion, movement, trigger, weapon, and pickup events to audio/effects;
+    /// - synchronizes the client view and HUD frame;
+    /// - updates dynamic props and lasergun beam state;
+    /// - builds the HUD/UI canvas and submits a renderer scene; and
+    /// - increments the redraw trace count and exits at `trace_frames`, if configured.
+    ///
+    /// Simulation errors are logged and request event-loop exit rather than returned to the caller.
     pub(crate) fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         profiling::scope!("client::redraw");
         if !self.commands.is_empty() {
@@ -120,20 +141,9 @@ impl App {
                 });
             }
         }
-        for enemy in &snapshot.enemies {
-            dynamic_props.push(DynamicProp::enemy(
-                enemy.id,
-                enemy.model.model.clone(),
-                enemy.skin.clone(),
-                enemy.origin,
-                enemy.yaw_degrees,
-                enemy.visible,
-                self.map.sample_prop_light(enemy.origin),
-            ));
-        }
         for player in &snapshot.players {
             if !player.is_local && player.alive && snapshot.chase_target != Some(player.slot) {
-                dynamic_props.push(DynamicProp::enemy(
+                dynamic_props.push(DynamicProp::player(
                     0x4000_0000 | player.slot as u32,
                     qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
                     Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN.to_owned()),

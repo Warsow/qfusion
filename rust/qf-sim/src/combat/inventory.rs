@@ -1,8 +1,28 @@
 //! Player weapon inventory and the weapon switching state machine.
 //!
-//! Pure state: no globals, no time source. The owner advances it with
-//! [`Inventory::tick`] once per fixed simulation tick and drives it with
-//! [`Inventory::request_select`]; firing (PR 2) reuses the same state and timer.
+//! Pure weapon-inventory state: no globals, no wall clock, and no audio or
+//! rendering dependencies.  The owner advances it with [`Inventory::tick`] once
+//! per fixed simulation tick and may submit explicit selection or cycle input
+//! through [`Inventory::request_select`] and [`Inventory::cycle`].
+//! Durations in this module are milliseconds.
+//!
+//! # Runnable example
+//!
+//! ```
+//! use qf_sim::combat::{Inventory, WeaponState, WeaponId};
+//!
+//! let mut inventory = Inventory::default();
+//! inventory.give_weapon(WeaponId::Gunblade, 0);
+//! inventory.tick(WeaponId::Gunblade.def().switch_up_ms);
+//! assert_eq!(inventory.state(), WeaponState::Ready);
+//! assert!(inventory.can_fire());
+//!
+//! inventory.give_weapon(WeaponId::RocketLauncher, 5);
+//! assert!(inventory.request_select(WeaponId::RocketLauncher));
+//! assert_eq!(inventory.state(), WeaponState::SwitchingDown);
+//! assert_eq!(inventory.selected(), Some(WeaponId::Gunblade));
+//! assert_eq!(inventory.pending(), Some(WeaponId::RocketLauncher));
+//! ```
 
 use super::items::{POWERUP_COUNT, Powerup};
 use super::weapons::{WEAPON_COUNT, WeaponId};
@@ -21,15 +41,27 @@ pub const BEST_WEAPON_ORDER: [WeaponId; WEAPON_COUNT] = [
     WeaponId::Gunblade,
 ];
 
+/// Current phase of the selected weapon's firing or switching state machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WeaponState {
+    /// The selected weapon can accept a shot.
     Ready,
+    /// A shot is in the weapon's post-shot refire interval.
     Firing,
+    /// Reload state in the public enum; this implementation has no reload timer
+    /// because ammunition is consumed or granted directly by inventory methods.
     Reloading,
+    /// The selected weapon is in its switch-up interval and is not yet ready.
     SwitchingUp,
+    /// The currently held weapon is lowering before the pending weapon rises.
     SwitchingDown,
 }
 
+/// Weapon ownership, ammunition, timed powerups, and the weapon transition
+/// state for one player.
+///
+/// Fixed arrays are indexed by [`WeaponId::index`].  The state machine uses
+/// millisecond timers and is advanced explicitly by [`Inventory::tick`].
 #[derive(Clone, Debug, PartialEq, bevy_ecs::component::Component)]
 pub struct Inventory {
     pub(crate) owned: [bool; WEAPON_COUNT],
@@ -58,18 +90,25 @@ impl Default for Inventory {
 }
 
 impl Inventory {
+    /// Removes every weapon, ammo count, powerup, selection, and timer.
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 
+    /// Returns whether ammo checks and expenditure are bypassed.
     pub fn infinite_ammo(&self) -> bool {
         self.infinite_ammo
     }
 
+    /// Enables or disables free ammunition.
+    ///
+    /// This flag does not add ownership or a selected weapon.  It only makes
+    /// [`Inventory::has_ammo`] and [`Inventory::spend_shot`] treat shots as free.
     pub fn set_infinite_ammo(&mut self, enabled: bool) {
         self.infinite_ammo = enabled;
     }
 
+    /// Returns whether `weapon` is owned.
     pub fn owns(&self, weapon: WeaponId) -> bool {
         self.owned[weapon.index()]
     }
@@ -82,6 +121,7 @@ impl Inventory {
             .map(|weapon| (weapon, self.ammo(weapon)))
     }
 
+    /// Returns the exact stored ammo count for `weapon`.
     pub fn ammo(&self, weapon: WeaponId) -> u32 {
         self.ammo[weapon.index()]
     }
@@ -148,26 +188,32 @@ impl Inventory {
         true
     }
 
+    /// Returns the integer seconds currently stored for `powerup`.
     pub fn powerup_seconds(&self, powerup: Powerup) -> u32 {
         self.powerups[powerup.index()]
     }
 
+    /// Adds `seconds` to a timed powerup's remaining duration.
     pub fn add_powerup(&mut self, powerup: Powerup, seconds: u32) {
         self.powerups[powerup.index()] += seconds;
     }
 
+    /// Returns the weapon currently raised, or `None` if no weapon is selected.
     pub fn selected(&self) -> Option<WeaponId> {
         self.selected
     }
 
+    /// Returns the weapon requested during a switch, if a switch is pending.
     pub fn pending(&self) -> Option<WeaponId> {
         self.pending
     }
 
+    /// Returns the current weapon state.
     pub fn state(&self) -> WeaponState {
         self.state
     }
 
+    /// Returns the remaining milliseconds in the current non-ready state.
     pub fn state_remaining_ms(&self) -> u32 {
         self.state_ms
     }

@@ -1,4 +1,18 @@
-/// Reads one entry (e.g. `maps/wbomb1.bsp`) out of a pk3 (zip) archive in memory.
+/// Reads one named entry from a PK3/ZIP archive into memory.
+///
+/// `pk3` is a filesystem path to a PK3/ZIP file.  `entry` is the exact archive
+/// name, such as `maps/wbomb1.bsp`; archive-name matching is the ZIP library's
+/// exact-name lookup and does not apply filesystem or game-name case folding.
+///
+/// The returned bytes are fully decompressed and do not retain a streaming
+/// handle.  The function returns a string for file-open, archive-open,
+/// entry lookup, allocation/read, or decompression failures; it does not parse
+/// or validate the entry as a BSP.
+///
+/// # Errors
+///
+/// Returns a human-readable string if the file cannot be opened, the archive
+/// cannot be initialized, `entry` is absent, or the entry cannot be read.
 pub fn read_pk3_entry(pk3: &std::path::Path, entry: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let file = std::fs::File::open(pk3).map_err(|e| e.to_string())?;
@@ -9,7 +23,21 @@ pub fn read_pk3_entry(pk3: &std::path::Path, entry: &str) -> Result<Vec<u8>, Str
     Ok(buf)
 }
 
-/// Reads a requested BSP entry, or automatically selects the sole `maps/*.bsp`.
+/// Reads a requested BSP entry, or selects the sole `maps/*.bsp` entry.
+///
+/// If `entry` is `Some(name)`, that exact ZIP entry name is opened.  If it is
+/// `None`, archive file names are filtered case-insensitively for a prefix
+/// `maps/` and suffix `.bsp`.  Exactly one match is required.  No match and
+/// multiple matches are separate string-error cases.
+///
+/// On success, returns `(archive_entry_name, decompressed_bytes)`.  The bytes
+/// have not yet been passed to [`crate::bsp::Bsp::parse`].
+///
+/// # Errors
+///
+/// Returns a human-readable string for file-open/archive-open failures,
+/// missing or ambiguous automatic entries, exact-entry lookup failures, and
+/// decompression/read failures.
 pub fn read_pk3_bsp(
     pk3: &std::path::Path,
     entry: Option<&str>,

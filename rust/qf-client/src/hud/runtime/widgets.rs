@@ -1,4 +1,14 @@
+//! Shared weapon and rendering helpers used by the HUD runtime and frame
+//! presentation.
+//!
+//! Functions in this module append to a [`qf_render::canvas::Canvas`] or resolve environment data
+//! into the input types expected by canvas and minimap renderers. Coordinates,
+//! widths, heights, offsets, icon sizes, and text positions are in viewport
+//! pixels unless a function explicitly says otherwise. RGBA arrays use channels
+//! in the `0.0..=1.0` range. World positions for minimap and teammate rendering
+//! remain world-space values.
 #![allow(clippy::too_many_arguments)]
+
 use qf_content::hud::constants::{TEAM_ALPHA, TEAM_BETA, TEAM_PLAYERS, TEAM_SPECTATOR};
 use qf_content::items;
 use qf_sim::combat::WeaponId;
@@ -10,15 +20,36 @@ use qf_render::canvas::{Canvas, FontSpec, HudAlign, HudBlend};
 
 use super::env::{HudEnv, tag_to_weapon_id, weapon_id_to_tag};
 
+/// One weapon entry derived from the latest
+/// [`WeaponSnapshot`](crate::hud::weapon::WeaponSnapshot) and item database.
+///
+/// The entry carries both the script-facing item tag and the typed weapon
+/// identifier, plus ammunition and ownership/selection state used by weapon
+/// list, icon, and ammo renderers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeaponSlot {
+    /// Weapon identifier represented by this slot.
     pub weapon: WeaponId,
+    /// Warsow-style item tag for this weapon.
     pub tag: i32,
+    /// Strong ammunition count in the latest weapon snapshot.
+    ///
+    /// This is `0` for an unowned slot or a slot with no ammunition entry.
     pub ammo: u32,
+    /// Whether the weapon snapshot contains this weapon.
     pub owned: bool,
+    /// Whether this weapon is the snapshot's selected weapon.
     pub selected: bool,
 }
 
+/// Builds the ordered list of weapons owned or carrying ammunition in `env`.
+///
+/// Slots follow [`qf_sim::combat::WeaponId::ALL`] order. A weapon is included when the
+/// environment's latest [`WeaponSnapshot`](crate::hud::weapon::WeaponSnapshot)
+/// owns it or reports a positive ammunition count; the method does not add
+/// every weapon with a zero-valued entry. `owned` and `selected` describe the
+/// snapshot, while `tag` is converted with
+/// [`crate::hud::runtime::env::weapon_id_to_tag`].
 pub fn weapon_list(env: &HudEnv) -> Vec<WeaponSlot> {
     let snapshot = env.weapon_snapshot.as_ref();
     let slots: Vec<_> = WeaponId::ALL
@@ -45,6 +76,13 @@ pub fn weapon_list(env: &HudEnv) -> Vec<WeaponSlot> {
     slots
 }
 
+/// Resolves the shader to draw for a weapon slot.
+///
+/// Unowned slots use the item definition's `nogun_icon`. An owned Gunblade with
+/// positive ammunition uses the blast icon, and an owned, charging Instagun
+/// uses its charge-stage icon (`_0`, `_1`, or `_2`). Other owned weapons use
+/// the normal item icon. Returns `None` if the item tag or appropriate icon is
+/// unavailable.
 pub fn weapon_icon(env: &HudEnv, slot: &WeaponSlot) -> Option<&'static str> {
     if !slot.owned {
         return items::item_by_tag(slot.tag).and_then(|item| item.nogun_icon);
@@ -63,6 +101,12 @@ pub fn weapon_icon(env: &HudEnv, slot: &WeaponSlot) -> Option<&'static str> {
     items::item_by_tag(slot.tag).and_then(|item| item.icon)
 }
 
+/// Resolves the icon shader for the weapon selected in `env`.
+///
+/// The selected item's tag is converted to a `WeaponId`. If no matching slot is
+/// present in the weapon snapshot, a synthetic owned and selected slot is used
+/// with `env.ammo` for ammunition and `env.weapon_item` for the tag. Returns
+/// `None` if the tag is unknown or no icon can be resolved.
 pub fn active_weapon_icon(env: &HudEnv) -> Option<&'static str> {
     let weapon = tag_to_weapon_id(env.weapon_item)?;
     let slot = weapon_list(env)
@@ -78,6 +122,10 @@ pub fn active_weapon_icon(env: &HudEnv) -> Option<&'static str> {
     weapon_icon(env, &slot)
 }
 
+/// Returns the HUD team RGBA color for an integer team identifier.
+///
+/// Alpha and Beta use `env.toggles.team_colors` entries `0` and `1`. Players
+/// are white, spectators are a medium gray, and unrecognized values are white.
 pub fn team_color(env: &HudEnv, team: i32) -> [f32; 4] {
     match team {
         TEAM_ALPHA => env.toggles.team_colors[0],
@@ -88,6 +136,13 @@ pub fn team_color(env: &HudEnv, team: i32) -> [f32; 4] {
     }
 }
 
+/// Adds a sub-picture draw command with alpha blending and the environment's
+/// team palette.
+///
+/// `x`, `y`, `w`, and `h` are viewport-pixel positions and dimensions.
+/// `uv` is `[s1, t1, s2, t2]`; `rotation` is in degrees. `color` is an RGBA
+/// multiplier. The environment's two team colors are supplied to the canvas for
+/// shader/team tint handling.
 pub fn draw_pic(
     canvas: &mut Canvas,
     env: &HudEnv,
@@ -114,6 +169,14 @@ pub fn draw_pic(
     );
 }
 
+/// Appends the resolved crosshair rectangles to `canvas`.
+///
+/// `center` is in viewport pixels. The shape is sanitized before use, then
+/// thickness, length, and gap are scaled from the 600-pixel reference height
+/// and rounded with minimum values of one pixel. Cross and dot styles append
+/// separate dark outlines and foreground rectangles. This function does not
+/// inspect [`crate::hud::runtime::env::HudEnv::hide_crosshair`]; callers decide
+/// whether to hide it.
 pub fn draw_crosshair(canvas: &mut Canvas, env: &HudEnv, center: [f32; 2]) {
     use crate::hud::crosshair::CrosshairStyle;
     use qf_render::canvas::Rect;
@@ -170,6 +233,13 @@ pub fn draw_crosshair(canvas: &mut Canvas, env: &HudEnv, center: [f32; 2]) {
     }
 }
 
+/// Adds a minimap command populated from the environment's current state.
+///
+/// `x`, `y`, `w`, and `h` are viewport-pixel placement values. `align`,
+/// `font_family`, name/item flags, and `color` control minimap presentation.
+/// Player, item, and custom-icon lists are converted from `env`, and minimap
+/// world bounds, dimensions, team colors, and texture availability are passed
+/// through to the shared world-overlay renderer.
 pub fn draw_minimap_for_env(
     canvas: &mut Canvas,
     env: &HudEnv,
@@ -221,6 +291,11 @@ pub fn draw_minimap_for_env(
     );
 }
 
+/// Adds teammate-location overlays using the environment's view and team state.
+///
+/// Alpha-team environments use the first configured team color and Beta-team
+/// environments use the second. Spectators and unknown teams use the Alpha
+/// entry too. The forward vector and all view dimensions come from `env`.
 pub fn draw_team_locations(canvas: &mut Canvas, env: &HudEnv) {
     let team = env.toggles.team_colors[if env.team == TEAM_BETA { 1 } else { 0 }];
     draw_teammates(
@@ -236,6 +311,14 @@ pub fn draw_team_locations(canvas: &mut Canvas, env: &HudEnv) {
     );
 }
 
+/// Adds one styled-text command using a font, alignment, viewport position, and
+/// RGBA color.
+///
+/// `x` and `y` are viewport-pixel cursor positions. When
+/// `parse_color_tokens` is true, engine-style color tokens in `text` are parsed;
+/// otherwise the text is drawn literally. `max_width` is forwarded directly;
+/// this helper currently passes `None`, so callers may use it where wrapping or
+/// clipping is not needed.
 pub fn draw_text(
     canvas: &mut Canvas,
     font: FontSpec,
@@ -258,6 +341,10 @@ pub fn draw_text(
     );
 }
 
+/// Creates an occluded, carrier-marked teammate marker at `origin`.
+///
+/// The returned marker is positioned in world coordinates and has
+/// `is_carrier == true` and `occluded == true`.
 pub fn carrier_marker(origin: qf_math::Vec3) -> TeammateMarker {
     TeammateMarker {
         origin,

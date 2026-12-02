@@ -8,26 +8,69 @@
 /// Largest atlas edge we pack to; matches the default wgpu texture limit.
 pub const MAX_ATLAS_SIZE: usize = 8192;
 
+/// CPU-side RGBA lightmap atlas and per-block UV transforms.
+///
+/// Deluxe-map blocks may be detected and omitted; [`Self::rects`] records
+/// which source blocks have a usable atlas region.
 #[derive(Debug, Clone, Default)]
 pub struct LightmapAtlas {
+    /// Pixel width of the RGBA atlas.  Zero for an empty or misaligned lump.
     pub width: u32,
+    /// Pixel height of the RGBA atlas.  Zero for an empty or misaligned lump.
     pub height: u32,
-    /// RGBA8, row-major; empty when the map has no usable lightmaps.
+    /// Atlas pixels in RGBA8 row-major order.
+    ///
+    /// Empty for an empty or byte-misaligned lump. Otherwise rows are packed
+    /// from the top-left and unfilled atlas texels remain opaque white.
     pub rgba: Vec<u8>,
+    /// Whether alternating lump blocks were detected as color/deluxe pairs.
+    ///
+    /// Deluxe-map blocks are skipped during color packing and their rects remain
+    /// `None`; this flag does not add a separate deluxe atlas image.
     pub deluxe: bool,
     /// Per lump block: `[scale_x, scale_y, offset_x, offset_y]` mapping block-local
     /// coordinates into atlas coordinates, or `None` for unusable blocks.
     pub rects: Vec<Option<[f32; 4]>>,
+    /// Number of wanted packed lightmap slots that exceeded the atlas capacity.
+    ///
+    /// Capacity is limited to a square texture edge of
+    /// [`crate::bsp::lightmap::MAX_ATLAS_SIZE`] and
+    /// the corresponding dropped block's `rects` entry remains `None`.
     pub dropped_blocks: usize,
 }
 
 impl LightmapAtlas {
+    /// Returns `true` if the atlas contains no packed RGBA pixel data.
     pub fn is_empty(&self) -> bool {
         self.rgba.is_empty()
     }
 
-    /// Builds the atlas from the lighting lump. `face_blocks` are the lightmap block numbers
-    /// referenced by faces (negative = none), used to detect deluxemaps.
+    /// Builds a square-grid RGBA atlas from a raw lighting lump.
+    ///
+    /// `block` is the block edge in texels: 128 for IBSP and 512 for FBSP.
+    /// `data` must contain complete 3-byte RGB texels for each square block.
+    /// `block` must be positive and no larger than
+    /// [`crate::bsp::lightmap::MAX_ATLAS_SIZE`]; the
+    /// implementation does not return an error for invalid packing sizes.
+    /// `face_blocks` contains face `lm_texnum` values; negative values mean no
+    /// lightmap and are ignored for deluxe detection.
+    ///
+    /// Even/color and odd/deluxe pairs are inferred when the lump has at
+    /// least two blocks, an even block count, face references are negative or
+    /// even when nonnegative, and, for a two-block lump, the second block
+    /// contains nonzero pixels. The resulting atlas holds only even/color
+    /// blocks in that case.
+    ///
+    /// The function returns an empty/default atlas for `data.is_empty()` or a
+    /// length not divisible by `block * block * 3`.  Packed dimensions are
+    /// constrained by [`crate::bsp::lightmap::MAX_ATLAS_SIZE`], and blocks beyond capacity contribute
+    /// to `dropped_blocks` and remain unmapped.
+    ///
+    /// # Panics
+    ///
+    /// A block larger than [`crate::bsp::lightmap::MAX_ATLAS_SIZE`] can panic
+    /// when the input contains complete blocks. Computing the block size can
+    /// also overflow for extremely large values.
     pub fn build(data: &[u8], block: usize, face_blocks: impl Iterator<Item = i32>) -> Self {
         let block_bytes = block * block * 3;
         if data.is_empty() || !data.len().is_multiple_of(block_bytes) {
@@ -82,7 +125,22 @@ impl LightmapAtlas {
         }
     }
 
-    /// Maps block-local lightmap coordinates into the atlas; `[-1, -1]` marks "no lightmap".
+    /// Maps block-local UV coordinates into normalized atlas UV coordinates.
+    ///
+    /// `uv` values are the coordinates stored in the face/vertex record and are
+    /// multiplied by the block's normalized atlas scale.  A negative block,
+    /// unknown block, dropped block, or deluxe block returns `[-1.0, -1.0]`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use qf_content::bsp::LightmapAtlas;
+    ///
+    /// let data = vec![255u8; 2 * 2 * 3];
+    /// let atlas = LightmapAtlas::build(&data, 2, [0].into_iter());
+    /// assert_eq!(atlas.map_uv(0, [0.5, 0.5]), [0.5, 0.5]);
+    /// assert_eq!(atlas.map_uv(-1, [0.5, 0.5]), [-1.0, -1.0]);
+    /// ```
     pub fn map_uv(&self, block: i32, uv: [f32; 2]) -> [f32; 2] {
         let rect = usize::try_from(block)
             .ok()

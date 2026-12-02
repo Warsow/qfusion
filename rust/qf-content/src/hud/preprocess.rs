@@ -1,3 +1,27 @@
+//! HUD script loading, include expansion, and name normalization.
+//!
+//! The public loader accepts an ordinary HUD name or a VFS path and normalizes
+//! it below `huds/`.  [`crate::hud::load_hud_script`] reads the root through
+//! [`crate::vfs::Vfs`], lexes
+//! each included file, replaces `include` lines, and then calls the parser.
+//! [`crate::hud::parse_hud_script`] is the include-free equivalent for text already held by
+//! Rust code.
+//!
+//! Include lookup first tries `huds/<name>.hud` and then
+//! `huds/inc/<name>.hud`.  Backslashes are accepted and normalized to `/`.
+//! Missing includes, include cycles, read failures for included files, and
+//! include depths above 16 are warnings in [`crate::hud::HudProgram::warnings`]
+//! and do not make the root load fail.  Reading the required root script is
+//! fatal: [`crate::hud::HudError::NotFound`] is returned for a missing root and
+//! [`crate::hud::HudError::Io`] wraps other VFS read errors.
+//!
+//! The lexer tracks 1-based line numbers, ignores `//` and `/* ... */`
+//! comments.  LF and CRLF advance the 1-based line counter on `\n`; a lone
+//! `\r` is skipped rather than emitted as a newline.  Quoted text removes
+//! its quotes and honors the following-character escape form of `\x`;
+//! backslash escapes outside quotes are also recognized by the lexer.  Parser
+//! diagnostics are formatted as `source:line: message`.
+
 use std::fmt;
 
 use crate::hud::ast::HudProgram;
@@ -5,9 +29,18 @@ use crate::hud::lexer::{HudToken, HudTokenKind, lex};
 use crate::hud::parser::parse_program;
 use crate::vfs::Vfs;
 
+/// A fatal error while loading the root of a HUD script.
+///
+/// Problems encountered after the root is opened, including missing includes
+/// and include cycles, are reported through
+/// [`crate::hud::HudProgram::warnings`] instead.  `HudError` is also an
+/// `std::error::Error` with a human-readable [`std::fmt::Display`] value.
 #[derive(Debug)]
 pub enum HudError {
+    /// The normalized root HUD path could not be found in the VFS.
     NotFound(String),
+    /// Reading or opening the root script failed, or a VFS zip operation failed;
+    /// the string contains the loader's implementation-facing error text.
     Io(String),
 }
 
@@ -31,6 +64,18 @@ fn stem(name: &str) -> String {
         .to_string()
 }
 
+/// Converts a HUD script name to the canonical VFS path used by the loader.
+///
+/// This function replaces `\` with `/`, removes leading `/` characters, removes
+/// an existing `huds/` prefix, appends `.hud` when the name does not already
+/// end with that suffix case-insensitively, and finally prefixes `huds/`.
+///
+/// # Examples
+/// ```rust
+/// use qf_content::hud::normalize_hud_name;
+/// assert_eq!(normalize_hud_name("classic"), "huds/classic.hud");
+/// assert_eq!(normalize_hud_name(r"huds\classic.HUD"), "huds/classic.HUD");
+/// ```
 pub fn normalize_hud_name(name: &str) -> String {
     let mut value = name.replace('\\', "/").trim_start_matches('/').to_string();
     if let Some(rest) = value.strip_prefix("huds/") {
@@ -142,6 +187,22 @@ fn expand_file(
     Ok(expanded)
 }
 
+/// Loads and parses a HUD script from a [`crate::vfs::Vfs`].
+///
+/// `name` is normalized with [`crate::hud::normalize_hud_name`].  The root file is required:
+/// a missing root returns [`crate::hud::HudError::NotFound`] and a VFS I/O or archive error
+/// returns [`crate::hud::HudError::Io`].  Includes are expanded recursively before parsing;
+/// missing included files, cycles, excessive depth, and included-file read
+/// failures are appended to `HudProgram::warnings` rather than returned as
+/// fatal errors.
+///
+/// A cycle is detected case-insensitively by normalized path.  Expansion stops
+/// before opening a file once the active include chain reaches 16 entries.
+/// Included text keeps that file's 1-based lexer line numbers, but parser source
+/// labels use the normalized root path in the returned program.
+///
+/// The result collects a deduplicated list of asset names from supported
+/// statement fields in source and included text.
 pub fn load_hud_script(vfs: &Vfs, name: &str) -> Result<HudProgram, HudError> {
     let path = normalize_hud_name(name);
     let mut warnings = Vec::new();
@@ -150,11 +211,48 @@ pub fn load_hud_script(vfs: &Vfs, name: &str) -> Result<HudProgram, HudError> {
     Ok(parse_program(&tokens, stem(name), path, warnings))
 }
 
-/// Parses a self-contained HUD string. Useful for loaders with their own VFS and tests.
+/// Parses a self-contained HUD string without VFS include expansion.
+///
+/// This entry point is useful for loaders that already own their text and for
+/// deterministic parser tools.  `name` is converted to a script stem for
+/// [`crate::hud::HudProgram::name`], while `name` itself is retained as
+/// [`crate::hud::HudProgram::source`].  Lines and comments are lexed as part of parsing,
+/// but `include` directives are not resolved here.
+///
+/// Unknown commands and malformed or unknown numeric names produce warnings
+/// and safe fallbacks instead of returning an error.  The returned AST remains
+/// unevaluated until expressions are evaluated with a
+/// [`crate::hud::HudStatProvider`].
+///
+/// # Example
+/// ```rust
+/// use qf_content::hud::{HudStmt, parse_hud_script};
+///
+/// let program = parse_hud_script(
+///     "demo.hud",
+///     "setCursor 10, 20\ndrawString \"ready\"\n",
+/// );
+/// assert!(program.warnings.is_empty());
+/// assert_eq!(program.name, "demo");
+/// assert!(matches!(&program.statements[0], HudStmt::SetCursor(_, _)));
+/// assert!(matches!(
+///     &program.statements[1],
+///     HudStmt::DrawString(text) if text == "ready"
+/// ));
+/// ```
 pub fn parse_hud_script(name: &str, text: &str) -> HudProgram {
     parse_program(&lex(text), stem(name), name.to_string(), Vec::new())
 }
 
+/// Lists top-level HUD script stems visible in the VFS `huds/` directory.
+///
+/// Names with a final `.hud` suffix are retained, nested paths below `huds/`
+/// are excluded, and duplicate stems are removed after sorting.  The returned
+/// strings are stems rather than full VFS paths, so `huds/classic.hud` becomes
+/// `"classic"`.
+///
+/// Listing is case-sensitive for the `.hud` suffix and only reports immediate
+/// children; nested files such as `huds/inc/base.hud` are not returned.
 pub fn list_hud_scripts(vfs: &Vfs) -> Vec<String> {
     let mut names: Vec<String> = vfs
         .list("huds/")

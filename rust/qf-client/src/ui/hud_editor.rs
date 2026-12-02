@@ -1,7 +1,22 @@
 //! HUD layout editor: select elements, drag them (snapping to the nearest anchor), toggle,
 //! scale and recolour. Pure state and drawing; the client feeds pointer/keys and applies the
-//! resulting [`HudLayout`], so nothing here touches gameplay.
-// Elements are listed by name; sizes are approximations of each element's on-screen box.
+//! resulting [`crate::hud::layout::HudLayout`], so nothing here touches gameplay.
+//! Elements are listed by name; sizes are approximations of each element's on-screen box.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::hud::layout::HudLayout;
+//! use qf_client::ui::hud_editor::{EditorKey, EditorOutcome, HudEditor};
+//!
+//! let mut editor = HudEditor::new(&HudLayout::default());
+//! assert_eq!(editor.layout(), &HudLayout::default());
+//! assert_eq!(editor.key(EditorKey::Next), EditorOutcome::None);
+//! assert_eq!(
+//!     editor.key(EditorKey::Save),
+//!     EditorOutcome::Save(editor.layout().clone())
+//! );
+//! ```
 #![allow(dead_code)]
 
 use super::menu::Bounds;
@@ -10,6 +25,10 @@ use crate::hud::layout::{self, ElementLayout, HudLayout};
 use crate::hud::weapon::WeaponHud;
 use qf_render::canvas::{Anchor, Canvas, HAnchor, Rect, Screen, VAnchor, text_size};
 
+/// Editor element names, in keyboard selection order and reverse draw priority.
+///
+/// The names are the legacy HUD layout keys for UPS, FPS, recording, weapons, ammo, and
+/// crosshair.
 pub const ELEMENTS: [&str; 6] = [
     layout::UPS,
     layout::FPS,
@@ -19,6 +38,7 @@ pub const ELEMENTS: [&str; 6] = [
     layout::CROSSHAIR,
 ];
 
+/// Scale increment/decrement applied to a selected element.
 pub const SCALE_STEP: f32 = 0.25;
 /// Step in logical pixels for crosshair size, thickness and gap.
 pub const SHAPE_STEP: f32 = 1.0;
@@ -35,39 +55,64 @@ pub const COLORS: [Option<[f32; 4]>; 8] = [
     Some([1.0, 0.6, 0.15, 1.0]),
 ];
 
+/// Logical key or editing action supported by [`crate::ui::hud_editor::HudEditor`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditorKey {
+    /// Select the next element.
     Next,
+    /// Select the previous element.
     Prev,
+    /// Toggle the selected element.
     Toggle,
+    /// Increase the selected element scale.
     ScaleUp,
+    /// Decrease the selected element scale.
     ScaleDown,
+    /// Cycle the selected element to the next color override.
     NextColor,
+    /// Cycle the selected element to the previous color override.
     PrevColor,
+    /// Reset only the selected element (and crosshair shape if selected).
     Reset,
+    /// Reset every layout element and crosshair shape.
     ResetAll,
     /// Crosshair shape keys; only apply while the crosshair is selected.
+    /// Change to the next crosshair style.
     Style,
+    /// Increase crosshair size.
     SizeUp,
+    /// Decrease crosshair size.
     SizeDown,
+    /// Increase crosshair thickness.
     ThicknessUp,
+    /// Decrease crosshair thickness.
     ThicknessDown,
+    /// Increase crosshair gap.
     GapUp,
+    /// Decrease crosshair gap.
     GapDown,
+    /// Save the working layout.
     Save,
+    /// Cancel and return the original layout.
     Cancel,
 }
 
+/// Result of applying pointer or keyboard input in the HUD editor.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorOutcome {
+    /// No state change or save/cancel action.
     None,
     /// The layout changed and should be previewed.
     Changed,
     /// Save this layout and leave the editor.
     Save(HudLayout),
+    /// Cancel edits and restore the original layout.
     Cancel,
 }
 
+/// Return the short editor label for a legacy HUD element name.
+///
+/// Unknown names return `"?"`.
 pub fn label(name: &str) -> &'static str {
     match name {
         layout::UPS => "UPS",
@@ -80,7 +125,10 @@ pub fn label(name: &str) -> &'static str {
     }
 }
 
-/// Approximate size in pixels of an element's box.
+/// Approximate an editor element's bounding-box size in screen pixels.
+///
+/// The result combines layout and display scaling with element-specific text, weapon, ammo,
+/// or crosshair dimensions.  Unknown names receive a generic placeholder size.
 pub fn element_size(
     name: &str,
     layout_scale: f32,
@@ -109,7 +157,8 @@ pub fn element_size(
 }
 
 /// Anchor and margin (logical pixels) that put a box of `size` with top-left `top_left` at that
-/// spot, snapping to the nearest screen third. Inverse of [`Anchor::place`].
+/// spot, snapping to the nearest screen third. Inverse of
+/// [`qf_render::canvas::Anchor::place`].
 pub fn snap_anchor(screen: &Screen, size: [f32; 2], top_left: [f32; 2]) -> Anchor {
     let scale = screen.scale.max(0.01);
     let cx = top_left[0] + size[0] * 0.5;
@@ -145,6 +194,10 @@ pub fn snap_anchor(screen: &Screen, size: [f32; 2], top_left: [f32; 2]) -> Ancho
     }
 }
 
+/// Working HUD layout editor retaining the original layout for cancellation.
+///
+/// The editor keeps a clone of the layout for Save/Cancel semantics and tracks pointer dragging
+/// separately from the layout.  Crosshair cannot be dragged by pointer.
 pub struct HudEditor {
     original: HudLayout,
     working: HudLayout,
@@ -154,6 +207,7 @@ pub struct HudEditor {
 }
 
 impl HudEditor {
+    /// Create an editor with independent working and original layout clones.
     pub fn new(layout: &HudLayout) -> Self {
         Self {
             original: layout.clone(),
@@ -163,22 +217,27 @@ impl HudEditor {
         }
     }
 
+    /// Borrow the working layout, including previewed edits.
     pub fn layout(&self) -> &HudLayout {
         &self.working
     }
 
+    /// Borrow the original layout retained for cancellation.
     pub fn original(&self) -> &HudLayout {
         &self.original
     }
 
+    /// Return the name of the currently selected element.
     pub fn selected(&self) -> &'static str {
         ELEMENTS[self.selected]
     }
 
+    /// Return whether a movable element is currently being dragged.
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
     }
 
+    /// Calculate the approximate on-screen bounds of a named element.
     pub fn bounds(&self, name: &str, screen: &Screen) -> Bounds {
         let layout = self.working.get(name);
         let size = element_size(name, layout.scale, screen.scale, &self.working.crosshair);
@@ -192,12 +251,16 @@ impl HudEditor {
     }
 
     /// Topmost (last drawn) element under `cursor`.
+    /// Return the topmost (last-drawn) element containing `cursor`, if any.
     pub fn element_at(&self, screen: &Screen, cursor: [f32; 2]) -> Option<usize> {
         (0..ELEMENTS.len())
             .rev()
             .find(|&i| self.bounds(ELEMENTS[i], screen).contains(cursor))
     }
 
+    /// Select and, for movable elements, begin dragging at `cursor`.
+    ///
+    /// Crosshair is selectable but cannot be dragged.
     pub fn pointer_down(&mut self, screen: &Screen, cursor: [f32; 2]) {
         if let Some(i) = self.element_at(screen, cursor) {
             self.selected = i;
@@ -208,6 +271,9 @@ impl HudEditor {
         }
     }
 
+    /// Move the dragged element to `cursor`, snapping it to the nearest screen thirds.
+    ///
+    /// Returns [`EditorOutcome::None`] when no drag is active.
     pub fn pointer_move(&mut self, screen: &Screen, cursor: [f32; 2]) -> EditorOutcome {
         let Some(offset) = self.drag else {
             return EditorOutcome::None;
@@ -220,6 +286,7 @@ impl HudEditor {
         EditorOutcome::Changed
     }
 
+    /// End pointer dragging without modifying the layout further.
     pub fn pointer_up(&mut self) {
         self.drag = None;
     }
@@ -251,6 +318,10 @@ impl HudEditor {
         EditorOutcome::Changed
     }
 
+    /// Apply one logical key to the working layout.
+    ///
+    /// Navigation, reset, save/cancel, element toggles/scales/colors, and crosshair shape edits
+    /// return the corresponding preview/save/cancel/none outcome.
     pub fn key(&mut self, key: EditorKey) -> EditorOutcome {
         let count = ELEMENTS.len();
         match key {
@@ -295,6 +366,7 @@ impl HudEditor {
         }
     }
 
+    /// Draw the editor overlay, element bounds, labels, and keyboard help onto `canvas`.
     pub fn draw(&self, screen: &Screen, canvas: &mut Canvas) {
         let pixel = 3.0 * screen.scale;
         canvas.rects.push(Rect {

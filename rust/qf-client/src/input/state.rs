@@ -1,4 +1,23 @@
 //! Consolidated client look and gameplay input state.
+//!
+//! [`crate::input::state::InputState`] is frame-local client state: it owns held physical keys, mouse grab and cursor
+//! state, accumulated mouse motion, the camera angles, and pending weapon input.  Its
+//! [`crate::input::state::InputState::step_frame_input`] method creates a [`qf_sim::movement::walk::WalkCommand`] for
+//! simulation catch-up while preserving mouse/arrow look between simulation ticks.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::input::InputState;
+//! use std::time::Duration;
+//! use winit::event::ElementState;
+//! use winit::keyboard::KeyCode;
+//!
+//! let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+//! state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+//! let command = state.step_frame_input(Duration::ZERO, 0, true, true);
+//! assert_eq!(command.forward, 1.0);
+//! ```
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -9,27 +28,51 @@ use winit::keyboard::KeyCode;
 
 use super::weapon::WeaponInput;
 
+/// Mouse-count conversion to yaw/pitch degrees.
 pub const DEGREES_PER_COUNT: f32 = 0.022;
+
+/// Sensitivity adjustment made by `+`/`=` and `-`/`_`.
 pub const SENSITIVITY_STEP: f32 = 0.5;
+
+/// Lowest supported mouse-look sensitivity.
 pub const MIN_SENSITIVITY: f32 = 0.5;
+
+/// Default sensitivity used when construction callers do not provide another value.
 pub const DEFAULT_SENSITIVITY: f32 = 3.0;
+
+/// Maximum absolute pitch angle, in degrees.
 pub const MAX_PITCH: f32 = 89.0;
 
+/// Held keyboard and mouse state plus current look and camera settings.
 #[derive(Debug)]
 pub struct InputState {
+    /// Current pitch, yaw, roll in degrees; mouse and arrow updates accumulate here.
     pub view_angles: [f32; 3],
+    /// Physical Winit key codes currently held.
     pub pressed_keys: HashSet<KeyCode>,
+    /// Whether the right mouse button is currently held.
     pub right_mouse_down: bool,
+    /// Held fire and pending one-shot weapon selection/cycle state.
     pub weapon_input: WeaponInput,
+    /// Positive mouse-look sensitivity multiplier.
     pub sensitivity: f32,
+    /// Horizontal camera field of view in degrees.
     pub fov: f32,
+    /// Whether mouse grab was successfully installed.
     pub mouse_grabbed: bool,
+    /// Latest cursor position in screen coordinates.
     pub cursor: [f32; 2],
+    /// Discard the next mouse-motion delta, used after grab changes.
     pub skip_next_motion: bool,
+    /// Accumulated mouse motion `(x, y)` awaiting the next frame step.
     pub mouse_delta: [f64; 2],
 }
 
 impl InputState {
+    /// Create input state with initial view angles, sensitivity, and horizontal FOV.
+    ///
+    /// All held keys, weapon input, mouse grab, cursor, and pending mouse motion start in the
+    /// released/zero state.
     pub fn new(view_angles: [f32; 3], sensitivity: f32, fov: f32) -> Self {
         Self {
             view_angles,
@@ -45,6 +88,7 @@ impl InputState {
         }
     }
 
+    /// Insert or remove a physical key code from [`Self::pressed_keys`].
     pub fn update_physical_key(&mut self, code: KeyCode, element_state: ElementState) {
         if element_state == ElementState::Pressed {
             self.pressed_keys.insert(code);
@@ -53,26 +97,36 @@ impl InputState {
         }
     }
 
+    /// Return `-1`, `0`, or `1` for a positive/negative physical-key axis pair.
+    ///
+    /// The positive key contributes `1` and the negative key contributes `-1`.
     pub fn key_axis(&self, positive: KeyCode, negative: KeyCode) -> f32 {
         let positive = f32::from(self.pressed_keys.contains(&positive));
         let negative = f32::from(self.pressed_keys.contains(&negative));
         positive - negative
     }
 
+    /// Return whether either left or right Alt is held.
     pub fn alt_held(&self) -> bool {
         self.pressed_keys.contains(&KeyCode::AltLeft)
             || self.pressed_keys.contains(&KeyCode::AltRight)
     }
 
+    /// Return whether either left or right Shift is held.
     pub fn shift_held(&self) -> bool {
         self.pressed_keys.contains(&KeyCode::ShiftLeft)
             || self.pressed_keys.contains(&KeyCode::ShiftRight)
     }
 
+    /// Return whether Tab is held and the scoreboard should be shown.
     pub fn scoreboard_held(&self) -> bool {
         self.pressed_keys.contains(&KeyCode::Tab)
     }
 
+    /// Accumulate a Winit mouse-motion delta when mouse grab is active.
+    ///
+    /// Motion is ignored while ungrabbed or when [`Self::skip_next_motion`] is set.  The
+    /// accumulated values are consumed by [`Self::step_frame_input`].
     pub fn on_mouse_motion(&mut self, delta: (f64, f64)) {
         if !self.mouse_grabbed {
             return;
@@ -84,6 +138,11 @@ impl InputState {
         self.mouse_delta[1] += delta.1;
     }
 
+    /// Change grab state and reset gameplay-sensitive pending input.
+    ///
+    /// Releasing the grab clears weapon fire/selection/cycle and pending mouse motion.  Every
+    /// grab-state change sets [`Self::skip_next_motion`] to the new grabbed value, avoiding
+    /// large cursor jumps after the host acquires or releases grab.
     pub fn set_grab_state(&mut self, grabbed: bool) {
         self.mouse_grabbed = grabbed;
         if !grabbed {
@@ -93,6 +152,7 @@ impl InputState {
         self.mouse_delta = [0.0; 2];
     }
 
+    /// Clear held gameplay keys, right mouse, weapon input, and mouse delta.
     pub fn clear_gameplay_inputs(&mut self) {
         self.pressed_keys.clear();
         self.right_mouse_down = false;
@@ -100,16 +160,34 @@ impl InputState {
         self.mouse_delta = [0.0; 2];
     }
 
+    /// Clear gameplay inputs and release mouse grab after a window focus loss.
     pub fn on_focus_lost(&mut self) {
         self.clear_gameplay_inputs();
         self.set_grab_state(false);
     }
 
+    /// Adjust sensitivity by `delta`, enforcing [`MIN_SENSITIVITY`] as the lower bound.
+    ///
+    /// The method returns the effective sensitivity.  There is no upper clamp.
     pub fn adjust_sensitivity(&mut self, delta: f32) -> f32 {
         self.sensitivity = (self.sensitivity + delta).max(MIN_SENSITIVITY);
         self.sensitivity
     }
 
+    /// Produce one simulation [`WalkCommand`] and advance client view state for a frame.
+    ///
+    /// Arrow-key look uses 90 degrees per second; mouse look converts accumulated counts using
+    /// [`DEGREES_PER_COUNT`], [`Self::sensitivity`], and the zoomed-FOV sensitivity scale while
+    /// `zoom_time` is positive.  Pitch is clamped to [`MAX_PITCH`].  Walking vertical input is
+    /// limited to Space/Crouch, while free-fly vertical input combines Space/C and R/F and is
+    /// clamped to `-1..=1`.
+    ///
+    /// Forward/right movement is zero when `in_game` is false, and vertical movement is also
+    /// zero in that mode.  Accumulated mouse motion is consumed on this call; held-key movement
+    /// axes are recomputed from `pressed_keys` when the next call is made.
+    ///
+    /// `elapsed` should be the real elapsed frame duration.  `zoom_time` is positive during
+    /// the zoom transition and uses the zoomed FOV ratio for mouse sensitivity.
     pub fn step_frame_input(
         &mut self,
         elapsed: Duration,
@@ -159,6 +237,10 @@ impl InputState {
         command
     }
 
+    /// Merge a simulation view with client look state after a simulation step.
+    ///
+    /// Explicit teleports or gametype respawns (`rewritten`) replace the client view with
+    /// `sim_angles`; otherwise normal frame/tick catch-up keeps the client-owned view.
     pub fn sync_view_after_step(&mut self, sim_angles: [f32; 3], rewritten: bool) {
         self.view_angles = view_after_frame(self.view_angles, sim_angles, rewritten);
     }
@@ -166,6 +248,8 @@ impl InputState {
 
 /// The simulation only owns a view during ticks.  Client-owned mouse and arrow deltas survive
 /// frames without ticks; teleports and gametype respawns explicitly rewrite the client view.
+///
+/// Returns `simulation` only when `rewritten` is true; otherwise it returns `client`.
 pub fn view_after_frame(client: [f32; 3], simulation: [f32; 3], rewritten: bool) -> [f32; 3] {
     if rewritten { simulation } else { client }
 }

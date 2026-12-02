@@ -472,8 +472,9 @@ defuse, and explosion events.
 - **No remote server browser, update, or intro flow:** `qf-client` remains a
   local launch path. There is no network session, connection/loading screen,
   remote server discovery, or base update/intro gate.
-- **Enemy population is incomplete:** `--enemy` is stationary and is not the
-  base AI bot population.
+- **Bot population is not implemented:** `--enemy` is an ordinary player slot
+  with neutral input, normal movement/collision/knockback, and no AI controller;
+  it does not navigate or fire by itself.
 - **Carrier presentation is incomplete:** there is no Rust player backpack
   model and authoritative snapshots do not include a player-list
   `is_carrier` flag.

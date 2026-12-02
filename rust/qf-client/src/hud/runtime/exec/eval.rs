@@ -1,3 +1,13 @@
+//! Parsed-HUD statement evaluator and execution entry points.
+//!
+//! [`crate::hud::runtime::exec::HudExecutor`] does not return an error and does
+//! not execute a script environment of its own. It consumes a parsed
+//! [`qf_content::hud::HudProgram`] and a snapshot-like
+//! [`crate::hud::runtime::env::HudEnv`], evaluates numeric expressions through
+//! [`qf_content::hud::HudStatProvider`], and appends supported draw operations to
+//! a [`qf_render::canvas::Canvas`]. The script is conditional,
+//! stateful only through the executor's cursor state, and has no control flow
+//! beyond nested `if`/`ifnot` blocks.
 #![allow(
     clippy::assign_op_pattern,
     clippy::collapsible_if,
@@ -13,25 +23,81 @@ use qf_render::canvas::{Canvas, FontStyle, HudAlign};
 use super::super::env::HudEnv;
 use super::super::widgets::{self};
 use super::cursor::{CursorState, ScaleMode, anchor_h, anchor_v, format_number};
+/// Stateful interpreter for a parsed Warsow-style HUD program.
+///
+/// The stateful portion is [`crate::hud::runtime::exec::CursorState`]: every call to
+/// [`crate::hud::runtime::exec::HudExecutor::execute`] resets it before processing statements. The
+/// environment and canvas are borrowed for an execution; the environment is
+/// read, and supported draw statements append commands or model entries.
 #[derive(Default)]
 pub struct HudExecutor {
+    /// Current cursor, size, alignment, color, font, rotation, and custom-icon
+    /// state used by the statements being executed.
     pub state: CursorState,
 }
 
 impl HudExecutor {
+    /// Creates an executor with [`crate::hud::runtime::exec::CursorState::default`].
+    ///
+    /// The fresh state is enough to execute an ordinary HUD program. Calling
+    /// [`crate::hud::runtime::exec::HudExecutor::execute`] later resets it again before the new program
+    /// starts.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Executes `program` using `env` and appends any supported rendering commands
+    /// to `canvas`.
+    ///
+    /// The executor resets [`crate::hud::runtime::exec::CursorState`] to its defaults before the first
+    /// statement. A nested `if`/`ifnot` body executes in the same state, so cursor
+    /// and style changes inside it remain observable after the block. Numeric
+    /// expressions are evaluated against `env`; integer statements truncate their
+    /// evaluated `f32` with a Rust `as i32` conversion. `execute` does not clear
+    /// `canvas`, return an error, or roll back already-appended commands.
+    ///
+    /// Precache, touch-action, and other statements that have no presentation
+    /// implementation are ignored for rendering. Parsing diagnostics belong to
+    /// the [`qf_content::hud::HudProgram`] returned by the HUD parser and are not re-emitted here.
     pub fn execute(&mut self, program: &HudProgram, env: &HudEnv, canvas: &mut Canvas) {
         self.state = CursorState::default();
         self.execute_body(&program.statements, env, canvas);
     }
 
+    /// Parses no input and executes an already-parsed `program` with fresh state.
+    ///
+    /// This is a convenience for a one-shot execution: it creates a new
+    /// [`crate::hud::runtime::exec::HudExecutor`], calls
+    /// [`crate::hud::runtime::exec::HudExecutor::execute`], and leaves `canvas`
+    /// as the accumulated rendering result. Existing canvas contents are retained.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use qf_client::hud::runtime::{HudEnv, HudExecutor};
+    /// use qf_content::hud::parse_hud_script;
+    /// use qf_render::canvas::Canvas;
+    ///
+    /// let program = parse_hud_script(
+    ///     "example",
+    ///     "setCursor 10 20\nsetSize 32 32\ndrawPicByName cursor",
+    /// );
+    /// assert!(program.warnings.is_empty());
+    /// let env = HudEnv::new(800.0, 600.0);
+    /// let mut canvas = Canvas::default();
+    ///
+    /// HudExecutor::execute_program(&program, &env, &mut canvas);
+    ///
+    /// assert_eq!(canvas.commands.len(), 1);
+    /// ```
     pub fn execute_program(program: &HudProgram, env: &HudEnv, canvas: &mut Canvas) {
         HudExecutor::new().execute(program, env, canvas);
     }
 
+    /// Executes a slice of statements sequentially with shared executor state.
+    ///
+    /// Nested `if` and `ifnot` bodies call this method recursively, so style,
+    /// cursor, and alignment changes persist after a conditional body.
     pub(super) fn execute_body(
         &mut self,
         statements: &[HudStmt],
@@ -43,14 +109,23 @@ impl HudExecutor {
         }
     }
 
+    /// Evaluates a numeric expression against `env`.
     pub(super) fn value(&self, expression: &NumExpr, env: &HudEnv) -> f32 {
         expression.eval(env)
     }
 
+    /// Evaluates `expression` and converts the result to `i32`.
+    ///
+    /// The conversion uses a Rust `as i32` cast, truncating a finite fractional
+    /// value and saturating out-of-range floating-point values as Rust defines.
     pub(super) fn int_value(&self, expression: &NumExpr, env: &HudEnv) -> i32 {
         self.value(expression, env) as i32
     }
 
+    /// Computes the top-left origin of the current cursor box after alignment.
+    ///
+    /// The result applies [`crate::hud::runtime::exec::CursorState::align`] to `cursor_x`, `cursor_y`,
+    /// `width`, and `height`.
     pub(super) fn box_origin(&self) -> [f32; 2] {
         self.state.align.place(
             self.state.cursor_x,
@@ -60,6 +135,10 @@ impl HudExecutor {
         )
     }
 
+    /// Adds an aligned picture command for `shader` to `canvas`.
+    ///
+    /// The current box origin and size, UV rectangle, rotation, and RGBA state
+    /// supply the picture inputs.
     pub(super) fn aligned_pic(
         &self,
         shader: &str,
@@ -83,6 +162,11 @@ impl HudExecutor {
         );
     }
 
+    /// Adds an aligned styled-text command for `text` to `canvas`.
+    ///
+    /// The text uses the current font and alignment, cursor position, supplied
+    /// color, and the `parse` color-token setting. This helper does not apply a
+    /// maximum text width.
     pub(super) fn aligned_text(
         &self,
         canvas: &mut Canvas,
@@ -103,6 +187,12 @@ impl HudExecutor {
         );
     }
 
+    /// Dispatches one parsed HUD statement and updates state or appends rendering
+    /// commands as its implementation defines.
+    ///
+    /// Conditions evaluate numeric expressions and treat any nonzero integer
+    /// result as true. The executor ignores unsupported presentation-only
+    /// statements such as precache and touch-action commands.
     pub(super) fn execute_statement(
         &mut self,
         statement: &HudStmt,

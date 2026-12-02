@@ -1,3 +1,19 @@
+//! Tracing and optional Chrome/Profiling telemetry initialization.
+//!
+//! [`crate::telemetry::TraceOptions::from_args`] separates trace-only flags from normal CLI parsing and recognizes
+//! `QF_TRACE` as a default trace output path.  [`crate::telemetry::Telemetry::init`] installs a global tracing
+//! subscriber for console output and, in profile builds, an optional Chrome trace file.
+//! [`crate::telemetry::parse_frame_limit`] validates positive integer frame limits shared with CLI parsing.
+//!
+//! # Example
+//!
+//! ```
+//! use qf_client::telemetry::parse_frame_limit;
+//!
+//! assert_eq!(parse_frame_limit("240").unwrap(), 240);
+//! assert!(parse_frame_limit("0").is_err());
+//! ```
+
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -11,9 +27,12 @@ const TRACE_FILTER: &str = "info,qf_client::gpu=debug,qf_render::gpu=debug,qf_cl
 #[cfg(any(feature = "profile", test))]
 const TRACE_FILTER_WITH_WGPU: &str = "info,qf_client::gpu=debug,qf_render::gpu=debug,qf_client::audio=debug,wgpu_core=info,wgpu_hal=info,naga=warn,winit=warn";
 
+/// Trace output and optional frame limit parsed from process arguments and `QF_TRACE`.
 #[derive(Clone, Debug, Default)]
 pub struct TraceOptions {
+    /// Chrome trace file path, from `--trace`, `--trace=...`, or `QF_TRACE`.
     pub path: Option<PathBuf>,
+    /// Positive redraw limit from `--trace-frames`, if present.
     pub frames: Option<u64>,
 }
 
@@ -36,6 +55,17 @@ struct TraceCli {
 }
 
 impl TraceOptions {
+    /// Parse trace options without consuming normal CLI options.
+    ///
+    /// `QF_TRACE` supplies the initial path.  A later `--trace` or `--trace=...` replaces it.
+    /// `--trace-frames`/`--trace-frames=...` supplies a positive frame limit.  Frames require a
+    /// path from either `--trace` or `QF_TRACE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing-value or malformed `--trace-frames` strings, a frame-limit-without-path
+    /// error, invalid clap errors, a profile-build requirement, or invalid custom trace filters
+    /// encountered later during [`Telemetry::init`].
     pub fn from_args() -> Result<Self, String> {
         let mut options = Self {
             path: std::env::var_os("QF_TRACE").map(PathBuf::from),
@@ -87,12 +117,28 @@ impl TraceOptions {
     }
 }
 
+/// Initialized global tracing subscriber and optional Chrome trace flush guard.
+///
+/// In profile builds with a trace path, dropping this value flushes the Chrome trace guard.
+/// In non-profile builds there is no trace flush guard and `--trace` is rejected during
+/// [`TraceOptions::from_args`].
 pub struct Telemetry {
     #[cfg(feature = "profile")]
     _flush_guard: Option<tracing_chrome::FlushGuard>,
 }
 
 impl Telemetry {
+    /// Install the global console and optional Chrome tracing subscriber.
+    ///
+    /// `RUST_LOG` replaces the default console filter.  Otherwise warnings/errors are defaulted
+    /// for WGPU/NAGA while info and shader-specific environment overrides are applied.  Profile
+    /// builds with a trace path create parent directories, open the file, and install a Chrome
+    /// layer filtered by `QF_TRACE_FILTER` or the built-in GPU/audio filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid `RUST_LOG` or profile trace-filter strings, trace-directory creation or
+    /// file creation errors, or failure to install the global tracing subscriber.
     pub fn init(_options: &TraceOptions) -> Result<Self, String> {
         let filter = console_filter()?;
         #[cfg(feature = "profile")]
@@ -185,6 +231,14 @@ fn console_event(metadata: &Metadata<'_>) -> bool {
     metadata.fields().field("tracy.frame_mark").is_none()
 }
 
+/// Parse a positive redraw frame limit.
+///
+/// The value must be an unsigned 64-bit integer greater than zero.  Zero, negative, empty,
+/// and non-numeric values return `"--trace-frames requires a positive integer"`.
+///
+/// # Errors
+///
+/// Returns the fixed CLI validation string for every invalid value.
 pub fn parse_frame_limit(value: &str) -> Result<u64, String> {
     value
         .parse::<u64>()

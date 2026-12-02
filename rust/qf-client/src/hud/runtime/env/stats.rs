@@ -1,3 +1,13 @@
+//! Virtual image/config registries and HUD-stat conversion helpers.
+//!
+//! [`crate::hud::runtime::env::stats::VirtualImages`] maps integer indices to
+//! shader paths for `DrawPicByIndex`, while
+//! [`crate::hud::runtime::env::stats::VirtualConfigStrings`] stores team names,
+//! alive-count strings, location names, and other script-facing text.
+//! [`HudStatProvider`](qf_content::hud::HudStatProvider) maps
+//! [`HudStat`] values to the environment snapshot,
+//! including stat overrides stored by
+//! [`crate::hud::runtime::env::HudEnv`].
 use std::collections::HashMap;
 
 use qf_content::hud::constants::*;
@@ -10,15 +20,34 @@ use qf_sim::combat::items::ItemId as SimItemId;
 use super::HudEnv;
 use super::tracker::{HudTracker, ItemTimer};
 
+/// Virtual image index for no image.
 pub const IMG_NONE: i32 = 0;
+/// Virtual image index for the bomb-carrying player icon.
 pub const IMG_BOMB_CARRYING: i32 = 1;
+/// Virtual image index for the dropped-bomb icon.
 pub const IMG_BOMB_DROP: i32 = 2;
+/// Virtual image index for the bomb-carrier team icon.
 pub const IMG_BOMB_CARRIER_TEAM: i32 = 3;
+/// Virtual image index for the ready/vote icon.
 pub const IMG_READY: i32 = 4;
+/// Virtual image index for the first capture area, site A.
 pub const IMG_SITE_A: i32 = 5;
+/// Virtual image index for the site D capture area.
+///
+/// Site B and C use `IMG_SITE_A + 1` and `IMG_SITE_A + 2` in the default
+/// registry.
 pub const IMG_SITE_D: i32 = 8;
+/// Virtual image index for the Alpha flag icon.
 pub const IMG_FLAG_ALPHA: i32 = 9;
+/// Virtual image index for the Beta flag icon.
 pub const IMG_FLAG_BETA: i32 = 10;
+/// Mutable integer-indexed registry of HUD image shader paths.
+///
+/// [`crate::hud::runtime::env::stats::VirtualImages::new`] populates bomb,
+/// capture, flag, and ready paths. Additional indices may be reserved with
+/// [`crate::hud::runtime::env::stats::VirtualImages::register_image`], or
+/// assigned explicitly with
+/// [`crate::hud::runtime::env::stats::VirtualImages::insert`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VirtualImages {
     paths: HashMap<i32, String>,
@@ -26,6 +55,12 @@ pub struct VirtualImages {
 }
 
 impl VirtualImages {
+    /// Creates the default registry and initializes the next dynamic index.
+    ///
+    /// Known virtual indices from `IMG_BOMB_CARRYING` through `IMG_FLAG_BETA`
+    /// are preloaded. The next index produced by
+    /// [`crate::hud::runtime::env::stats::VirtualImages::register_image`] is
+    /// `IMG_FLAG_BETA + 1` (`11`).
     pub fn new() -> Self {
         let mut images = Self::default();
         for (index, path) in [
@@ -46,10 +81,31 @@ impl VirtualImages {
         images
     }
 
+    /// Looks up a shader path for `index`.
+    ///
+    /// Returns `None` for indices with no registered entry.
     pub fn get(&self, index: i32) -> Option<&str> {
         self.paths.get(&index).map(String::as_str)
     }
 
+    /// Appends a shader path at the next available dynamic index.
+    ///
+    /// The initial value after
+    /// [`crate::hud::runtime::env::stats::VirtualImages::new`] is `11`; each call
+    /// inserts the path and increments the returned index's successor. Explicit
+    /// inserts with
+    /// [`crate::hud::runtime::env::stats::VirtualImages::insert`] may raise the
+    /// next available index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use qf_client::hud::runtime::env::stats::VirtualImages;
+    ///
+    /// let mut images = VirtualImages::new();
+    /// let index = images.register_image("gfx/custom/status");
+    /// assert_eq!(images.get(index), Some("gfx/custom/status"));
+    /// ```
     pub fn register_image(&mut self, path: impl Into<String>) -> i32 {
         let index = self.next_index;
         self.next_index += 1;
@@ -57,18 +113,34 @@ impl VirtualImages {
         index
     }
 
+    /// Assigns `path` to an explicit virtual image `index`.
+    ///
+    /// This replaces an existing entry. The next index used by
+    /// [`crate::hud::runtime::env::stats::VirtualImages::register_image`] is
+    /// raised to `index + 1` only when
+    /// needed, so lower or already-used indices do not move it backwards.
     pub fn insert(&mut self, index: i32, path: impl Into<String>) {
         self.paths.insert(index, path.into());
         self.next_index = self.next_index.max(index + 1);
     }
 }
 
+/// Mutable integer-indexed registry of HUD config-string text.
+///
+/// [`crate::hud::runtime::env::stats::VirtualConfigStrings::new`] initializes
+/// spectator/player/Alpha/Beta names and config-string slots `100..=103`.
+/// Missing indices return an empty string from
+/// [`crate::hud::runtime::env::stats::VirtualConfigStrings::get`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VirtualConfigStrings {
     entries: HashMap<i32, String>,
 }
 
 impl VirtualConfigStrings {
+    /// Creates the default team names and empty message/location slots.
+    ///
+    /// Config-string indexes `20..=23` contain spectator, players, Alpha, and
+    /// Beta names. Indexes `100..=103` start empty.
     pub fn new() -> Self {
         Self {
             entries: HashMap::from([
@@ -84,20 +156,36 @@ impl VirtualConfigStrings {
         }
     }
 
+    /// Looks up text for `index`.
+    ///
+    /// Unregistered indexes produce `""` rather than an `Option`; callers do not
+    /// need to handle a missing entry separately.
     pub fn get(&self, index: i32) -> &str {
         self.entries.get(&index).map(String::as_str).unwrap_or("")
     }
 
+    /// Sets the text at `index`, replacing any existing value.
     pub fn set(&mut self, index: i32, value: impl Into<String>) {
         self.entries.insert(index, value.into());
     }
 
+    /// Registers a location name under `location_id`.
+    ///
+    /// This is a direct alias for
+    /// [`crate::hud::runtime::env::stats::VirtualConfigStrings::set`].
     pub fn register_location(&mut self, location_id: i32, name: impl Into<String>) {
         self.set(location_id, name);
     }
 }
 
 impl HudStatProvider for HudEnv {
+    /// Resolves a HUD expression stat for this environment.
+    ///
+    /// Values inserted with
+    /// [`crate::hud::runtime::env::HudEnv::set_stat`] take precedence over every
+    /// built-in field. Otherwise booleans become `1.0` or `0.0`, item-timer slots
+    /// missing from the tracker produce `0.0`, and the remaining values come
+    /// from match, weapon, movement, presentation, or virtual-image fields.
     fn stat(&self, stat: HudStat) -> f32 {
         if let Some(value) = self.stats.get(&stat) {
             return *value;
@@ -261,6 +349,11 @@ impl HudStatProvider for HudEnv {
     }
 }
 
+/// Returns the weapon-specific low-ammunition threshold for `weapon_tag`.
+///
+/// Gunblade, no weapon, and Instagun have threshold `0`; machine gun and laser
+/// gun have `50`; plasma gun has `30`; riot gun, grenade launcher, rocket
+/// launcher, electrobolt, and shockwave have `5`; unknown tags have `0`.
 pub fn weapon_low_ammo_threshold(weapon_tag: i32) -> i32 {
     match weapon_tag {
         items::WEAP_GUNBLADE | items::WEAP_NONE | items::WEAP_INSTAGUN => 0,
@@ -282,21 +375,38 @@ fn item_timer_value(
     tracker.item_timers.get(index).map(select).unwrap_or(0.0)
 }
 
+/// Converts a [`qf_sim::combat::WeaponId`] to the Warsow-style weapon item tag.
+///
+/// The conversion is `weapon.index() + WEAP_GUNBLADE`, where the Gunblade tag
+/// is the first weapon tag.
 pub fn weapon_id_to_tag(weapon: WeaponId) -> i32 {
     weapon.index() as i32 + WEAP_GUNBLADE
 }
 
+/// Converts a Warsow-style weapon item tag back to a `WeaponId`.
+///
+/// Tags below `WEAP_GUNBLADE` and offsets outside
+/// [`qf_sim::combat::WeaponId::ALL`] return `None`.
 pub fn tag_to_weapon_id(tag: i32) -> Option<WeaponId> {
     let index = usize::try_from(tag - WEAP_GUNBLADE).ok()?;
     WeaponId::ALL.get(index).copied()
 }
 
+/// Converts a simulation item identifier to the matching Warsow item tag.
+///
+/// The item classname is resolved against the item database. Unknown classes
+/// and simulation items with no matching item definition return `0`.
 pub fn item_id_to_tag(item: SimItemId) -> i32 {
     items::item_by_classname(item.def().classname)
         .map(|def| def.tag)
         .unwrap_or(0)
 }
 
+/// Computes a unit forward vector for the supplied view Euler angles.
+///
+/// `angles` are passed to [`qf_math::ViewAngles::from_array`] and use
+/// `[pitch, yaw, roll]` in degrees. The returned vector follows the math-layer
+/// forward convention.
 pub fn view_forward(angles: [f32; 3]) -> Vec3 {
     ViewAngles::from_array(angles).forward()
 }

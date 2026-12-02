@@ -3,12 +3,18 @@
 pub struct Gametype {
     /// Matched case-insensitively against `gametype` / `not_gametype` lists.
     pub name: String,
+    /// Whether entities and objective systems use team-based rules.
     pub team_based: bool,
+    /// Maximum players per team; zero means no fixed team limit.
     pub max_players_in_team: i32,
+    /// Whether normal pickup spawning is enabled for this gametype.
     pub spawn_pickups: bool,
 }
 
 impl Gametype {
+    /// Creates a team-based freeplay configuration with unlimited team size.
+    ///
+    /// It enables normal pickup spawning and selects the `"freeplay"` gametype name.
     pub fn freeplay() -> Self {
         Self {
             name: "freeplay".into(),
@@ -17,6 +23,8 @@ impl Gametype {
             spawn_pickups: true,
         }
     }
+
+    /// Creates a non-team free-for-all configuration that spawns pickups.
     pub fn free_for_all() -> Self {
         Self {
             name: "dm".into(),

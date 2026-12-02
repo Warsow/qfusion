@@ -74,10 +74,10 @@ fn muzzle_uses_current_view_height() {
 }
 
 #[test]
-fn penetrating_sweep_hits_players_then_enemies_in_input_order() {
+fn penetrating_sweep_hits_player_targets_in_input_order() {
     let targets = [
         target(CombatTarget::Player(2), Vec3::new(500.0, 0.0, 0.0)),
-        target(CombatTarget::Enemy(9), Vec3::new(300.0, 0.0, 0.0)),
+        target(CombatTarget::Player(9), Vec3::new(300.0, 0.0, 0.0)),
     ];
     let (_, hits) = sweep_penetrating_targets(
         &targets,
@@ -87,7 +87,7 @@ fn penetrating_sweep_hits_players_then_enemies_in_input_order() {
         Vec3::new(900.0, 0.0, 0.0),
         0.0,
     );
-    assert_eq!(hits[0].victim, Some(CombatTarget::Enemy(9)));
+    assert_eq!(hits[0].victim, Some(CombatTarget::Player(9)));
     assert_eq!(hits[1].victim, Some(CombatTarget::Player(2)));
 }
 
@@ -212,7 +212,7 @@ fn projectile_timeout_and_direct_hits_detonate() {
         age_ms: 0,
     };
     let hit = TargetBounds {
-        target: CombatTarget::Enemy(7),
+        target: CombatTarget::Player(7),
         bounds: Bounds::at(
             Vec3::new(0.4, 0.0, 0.0),
             Vec3::splat(-0.5),
@@ -222,7 +222,7 @@ fn projectile_timeout_and_direct_hits_detonate() {
     assert!(matches!(
         step_projectile(&mut direct, &[hit], &Wall, 8),
         ProjectileStepOutcome::Detonate {
-            victim: Some(CombatTarget::Enemy(7)),
+            victim: Some(CombatTarget::Player(7)),
             ..
         }
     ));
@@ -259,7 +259,7 @@ fn splash_preserves_distance_falloff_los_self_ratio_and_knockback() {
 #[test]
 fn hitscan_stops_at_world_geometry_and_occludes_targets() {
     let hit = sweep_targets(
-        &[target(CombatTarget::Enemy(9), Vec3::new(1100.0, 0.0, 0.0))],
+        &[target(CombatTarget::Player(9), Vec3::new(1100.0, 0.0, 0.0))],
         &Wall,
         CombatTarget::Player(0),
         Vec3::new(500.0, 0.0, 22.0),
@@ -269,13 +269,13 @@ fn hitscan_stops_at_world_geometry_and_occludes_targets() {
     assert_eq!(hit.point.x, 1000.0);
 
     let before_wall = sweep_targets(
-        &[target(CombatTarget::Enemy(8), Vec3::new(900.0, 0.0, 0.0))],
+        &[target(CombatTarget::Player(8), Vec3::new(900.0, 0.0, 0.0))],
         &Wall,
         CombatTarget::Player(0),
         Vec3::new(500.0, 0.0, 22.0),
         Vec3::new(1500.0, 0.0, 22.0),
     );
-    assert_eq!(before_wall.victim, Some(CombatTarget::Enemy(8)));
+    assert_eq!(before_wall.victim, Some(CombatTarget::Player(8)));
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn splash_can_skip_the_direct_victim_and_respects_los() {
             RocketLauncher,
             0,
             Vec3::new(900.0, 0.0, 0.0),
-            CombatTarget::Enemy(1),
+            CombatTarget::Player(1),
             None,
         ),
         None
@@ -328,8 +328,8 @@ fn splash_can_skip_the_direct_victim_and_respects_los() {
             RocketLauncher,
             0,
             Vec3::new(1090.0, 0.0, 0.0),
-            CombatTarget::Enemy(1),
-            Some(CombatTarget::Enemy(1)),
+            CombatTarget::Player(1),
+            Some(CombatTarget::Player(1)),
         ),
         None
     );

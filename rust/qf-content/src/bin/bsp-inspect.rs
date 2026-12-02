@@ -1,3 +1,13 @@
+//! Command-line inspector for individual BSP files and BSP entries in PK3 archives.
+//!
+//! Usage:
+//! `bsp-inspect <map.bsp | pack.pk3> [--entry maps/example.bsp] [--obj out.obj]`
+//!
+//! A plain `.bsp` input is read directly. A `.pk3` input requires `--entry` and
+//! reads that archive member before parsing it. The command prints BSP header,
+//! lump, entity, collision, mesh, and diagnostic summaries. Supplying `--obj`
+//! exports model zero's generated world mesh to Wavefront OBJ.
+
 use qf_content::bsp::{Bsp, read_pk3_entry};
 use std::path::PathBuf;
 

@@ -1,4 +1,12 @@
 //! Offscreen rendering of the world to a PNG (`--screenshot`), without a window.
+//!
+//! These functions create a headless [`crate::context::GpuContext`], render at
+//! least a 1 x 1 RGBA8 target, copy the result into a mapped CPU buffer, remove
+//! GPU row padding, and pass the pixels to the image encoder.  They require a
+//! usable `wgpu` adapter even though no native surface is opened.  World eye
+//! positions and view angles use the same Z-up conventions as
+//! [`crate::camera::CameraView`]; output dimensions and horizontal field of view
+//! are the values supplied by each public screenshot function.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,12 +30,46 @@ use crate::scene::{SceneFrame, SceneRenderer};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Simulation snapshot data needed to reproduce the scene for a HUD screenshot.
+///
+/// Unlike [`crate::headless::screenshot`], which derives map entities for a gametype internally,
+/// [`crate::headless::screenshot_with_hud`] uses these exact mover poses and asset requirements.
+///
+/// # Example
+/// ```
+/// use std::sync::Arc;
+/// use qf_content::assets::AssetReference;
+/// use qf_render::headless::ScreenshotWorld;
+///
+/// let world = ScreenshotWorld {
+///     mover_poses: Vec::new(),
+///     entity_assets: Vec::new(),
+///     static_assets: Arc::<[AssetReference]>::from(Vec::new()),
+/// };
+/// assert!(world.mover_poses.is_empty());
+/// ```
 pub struct ScreenshotWorld {
+    /// Mover/submodel poses to build and animate in the screenshot scene.
     pub mover_poses: Vec<MoverPose>,
+    /// Entity model and asset requirements retained from the simulation snapshot.
     pub entity_assets: Vec<EntityAssetRequirements>,
+    /// Static model asset references to preload for the scene.
     pub static_assets: Arc<[AssetReference]>,
 }
 
+/// Renders a world-only PNG at the requested pixel size.
+///
+/// `eye` is a Z-up world position and `view_angles` are `(pitch, yaw, roll)`
+/// degrees.  `size.0` and `size.1` are clamped to at least one pixel.  The
+/// function has no zoom state, projectiles, effects snapshot, or HUD.  With
+/// `freeplay == true` it derives free-for-all map entities; otherwise it derives
+/// bomb-mode map entities.  `dynamic_lights` are copied into the frame.
+///
+/// # Errors
+///
+/// Returns an error if no headless GPU adapter/device is available, scene
+/// resources cannot be created, GPU readback cannot be mapped, or the PNG path
+/// cannot be written.
 #[allow(clippy::too_many_arguments)]
 pub fn screenshot(
     path: &Path,
@@ -65,6 +107,17 @@ pub fn screenshot(
     )
 }
 
+/// Renders an exact snapshot plus a [`crate::canvas::Canvas`] HUD into a PNG.
+///
+/// `world` supplies mover poses and asset requirements instead of deriving map
+/// entities.  The canvas is rendered after the world pass.  The output format
+/// is RGBA8 and the dimensions are clamped to at least 1 x 1.  The camera uses
+/// the supplied eye, view angles, and horizontal FOV with no zoom.
+///
+/// # Errors
+///
+/// Returns an error for missing/incompatible GPU resources, scene/HUD setup,
+/// readback failure, or image output failure.
 #[allow(clippy::too_many_arguments)]
 pub fn screenshot_with_hud(
     path: &Path,

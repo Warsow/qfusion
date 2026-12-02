@@ -16,6 +16,15 @@ use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
 use crate::value::Value;
 
 impl MapEntities {
+    /// Inserts or replaces the walking state for `slot`.
+    ///
+    /// Slot numbers are 0 through 63; assigning an existing slot replaces its
+    /// ECS player components while preserving components that already exist.
+    /// The schedule is warmed after insertion so later passes need no lazy setup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` is greater than or equal to 64.
     pub fn set_player(&mut self, slot: u8, player: WalkPlayer) {
         players::spawn(&mut self.world, slot, player);
         schedule::warmup(&mut self.world);
@@ -58,7 +67,9 @@ impl MapEntities {
         }
     }
 
-    /// Weapon inventory of the player of `slot`.
+    /// Returns the weapon inventory of `slot` mutably.
+    ///
+    /// `None` means no player is registered for the slot.
     pub fn inventory_mut(&mut self, slot: u8) -> Option<&mut Inventory> {
         let entity = players::entity_of(&mut self.world, slot)?;
         self.world
@@ -66,11 +77,15 @@ impl MapEntities {
             .map(|inventory| inventory.into_inner())
     }
 
+    /// Returns the weapon inventory of `slot`, or `None` if the slot is empty.
     pub fn inventory(&self, slot: u8) -> Option<&Inventory> {
         let entity = players::roster_entity(&self.world, usize::from(slot))?;
         self.world.get::<Inventory>(entity)
     }
 
+    /// Returns the authoritative health and armor of `slot`.
+    ///
+    /// Armor is a separate float and is not derived from health.
     pub fn player_health_armor(&self, slot: u8) -> Option<(f32, f32)> {
         let entity = players::roster_entity(&self.world, usize::from(slot))?;
         let health = self.world.get::<Health>(entity)?.0;
@@ -111,8 +126,11 @@ impl MapEntities {
         }
     }
 
-    /// Replaces the authoritative ECS player pose, used by the legacy adapter and
-    /// spawn/teleport APIs until the client stops copying host motion.
+    /// Replaces the authoritative player pose and view angles for `slot`.
+    ///
+    /// Origin and velocity are written only for alive players. View angles are
+    /// always updated, and the ECS hitbox is synchronized immediately for
+    /// subsequent collision and teleport logic.
     pub fn set_player_motion(
         &mut self,
         slot: u8,
@@ -148,12 +166,14 @@ impl MapEntities {
         }
     }
 
+    /// Reports whether `slot` is configured for noclip free flight.
     pub fn noclip(&self, slot: u8) -> bool {
         players::roster_entity(&self.world, usize::from(slot))
             .and_then(|entity| self.world.get::<players::Noclip>(entity))
             .is_some_and(|n| n.0)
     }
 
+    /// Removes and returns weapon events accumulated since the prior call.
     pub fn take_weapon_events(&mut self) -> Vec<WeaponEvent> {
         weapons::take_events(&mut self.world)
     }
@@ -168,7 +188,7 @@ impl MapEntities {
         weapons::projectile_views(&self.world)
     }
 
-    /// Slots of all players, ascending.
+    /// Slots of all registered players, in ascending engine-slot order.
     pub fn player_slots(&self) -> Vec<u8> {
         players::in_slot_order_ro(&self.world)
             .into_iter()
@@ -176,7 +196,10 @@ impl MapEntities {
             .collect()
     }
 
-    /// Movement state of the player of `slot`.
+    /// Returns the movement state and view of `slot`.
+    ///
+    /// The returned value is the authoritative `pmove` state held in the ECS
+    /// player entity, including ground and touched entity information.
     pub fn player(&self, slot: u8) -> Option<&WalkPlayer> {
         let entity = players::roster_entity(&self.world, usize::from(slot))?;
         self.world.get::<players::Walker>(entity).map(|w| &w.0)
@@ -188,8 +211,12 @@ impl MapEntities {
         self.world.get::<players::LastTick>(entity)?.0.as_ref()
     }
 
-    /// One fixed tick of the schedule for every player entity: usercmd movement with
-    /// trigger touching in slot order, then the movers (carrying every walking player).
+    /// Runs one fixed tick of player movement, weapons, touches and movers.
+    ///
+    /// Walking players are processed in ascending slot order. Trigger touches
+    /// happen during `pmove`, while the scheduled mover pass carries or crushes
+    /// walking players afterward. The result is the first movement
+    /// [`StepError`]; successful completion means no player step failed.
     pub fn tick_players(
         &mut self,
         collision: &dyn PmoveWorld,
@@ -212,7 +239,11 @@ impl MapEntities {
         }
     }
 
-    /// of the pmove result): walking into a solid button presses it.
+    /// Reports player-touched entity IDs from an external `pmove` adapter.
+    ///
+    /// Negative IDs and IDs outside the lump range are ignored. Non-negative
+    /// IDs identify stable mover lump numbers; walking into a solid button
+    /// therefore invokes mover touch logic for that lump.
     pub fn player_touched(&mut self, entities: &[i32], time_ms: i64) {
         for &entity in entities {
             if let Ok(lump) = usize::try_from(entity) {
@@ -221,19 +252,30 @@ impl MapEntities {
         }
     }
 
-    /// Applies player damage through the authoritative ECS health and armor state.
+    /// Applies positive damage to `slot` through health and armor state.
+    ///
+    /// Returns `Some(true)` when the damage kills the player, `Some(false)`
+    /// when it leaves the player alive or does no damage, and `None` when the
+    /// slot is absent.
     pub fn apply_player_damage(&mut self, slot: usize, amount: f32) -> Option<bool> {
         players::with_player_mut(&mut self.world, slot, |player| player.take_damage(amount))
     }
 
-    /// Damages a shootable door or button (`health` key). Returns whether the
-    /// entity is a shootable mover. Weapons are not simulated, so callers
-    /// provide the damage.
+    /// Applies caller-provided damage to a shootable mover with a `health` key.
+    ///
+    /// Returns whether the lump entity identifies a shootable door or button.
+    /// Weapon simulation is separate; this method does not select a weapon or
+    /// calculate splash, and `damage` is an integer for the mover API.
     pub fn damage_mover(&mut self, entity: usize, damage: i32, time_ms: i64) -> bool {
         movers::shoot(&mut self.world, entity, damage, time_ms)
     }
 
-    /// Binds the entities to a world and a level time for one movement tick.
+    /// Creates a standalone [`crate::movement::pmove::PmoveTouch`] adapter for the legacy movement loop.
+    ///
+    /// The returned adapter lets `pmove` touch this entity world at the same
+    /// point as the scheduled player pass. It updates the supplied
+    /// [`PmoveState`] and appends trigger/predicted events to the caller's
+    /// event vector.
     pub fn player_touch<'a, M: BrushModels>(
         &'a mut self,
         models: &'a M,
@@ -270,10 +312,20 @@ impl MapEntities {
         schedule::take_predicted(&mut self.world, predicted);
     }
 
+    /// Initializes sparse roster resources for callers that add players directly.
+    ///
+    /// This is also called as needed by `add_roster_player` and is retained as
+    /// an explicit setup method for engine adapters.
     pub fn init_roster(&mut self) {
         players::init_resources(&mut self.world);
     }
 
+    /// Returns alive players on `team` whose origins are within a bomb-centered
+    /// radius and have line of sight through static and mover geometry.
+    ///
+    /// Team values use [`crate::combat::player::Team::index`] ordering: 0 for
+    /// Alpha, 1 for Beta and 2 for Spectator. A line trace at the returned
+    /// radius must not be blocked by solid collision.
     pub fn players_near_bomb(
         &self,
         collision: &dyn PmoveWorld,
@@ -326,20 +378,39 @@ impl MapEntities {
             .collect()
     }
 
+    /// Counts registered roster slots; sparse gaps are not counted.
     pub fn player_count(&self) -> usize {
         players::player_count(&self.world)
     }
 
+    /// Adds a roster-only player on `team` and returns its stable slot.
+    ///
+    /// Roster insertion chooses the lowest unoccupied slot from 0 through 63.
+    /// The new entry is alive only if the caller later updates its gametype
+    /// state; Alpha and Beta entries created here start dead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all 64 player slots are occupied.
     pub fn add_roster_player(&mut self, team: crate::combat::player::Team) -> usize {
         let slot = players::add_roster_player(&mut self.world, team);
         schedule::warmup(&mut self.world);
         slot
     }
 
+    /// Returns a copy of the public player view for `slot`.
+    ///
+    /// The inventory and stats are cloned, so presentation changes do not mutate
+    /// ECS state. `None` means the slot has no registered player.
     pub fn get_player(&self, slot: usize) -> Option<PlayerView> {
         players::get_player(&self.world, slot)
     }
 
+    /// Provides temporary mutable access to the public view of `slot`.
+    ///
+    /// The closure may update team, health, armor, pose, inventory or stats.
+    /// Changes are written back to ECS components, including noclip and
+    /// damageability derived from team and alive state. `None` means no slot.
     pub fn with_player_mut<R>(
         &mut self,
         slot: usize,
@@ -348,10 +419,17 @@ impl MapEntities {
         players::with_player_mut(&mut self.world, slot, f)
     }
 
+    /// Reports whether movement input is locked by the gametype.
+    ///
+    /// If roster resources are absent, this reports `false`.
     pub fn movement_locked(&self) -> bool {
         players::movement_locked(&self.world).unwrap_or(false)
     }
 
+    /// Locks or unlocks player movement input for the ECS schedule.
+    ///
+    /// This changes the gametype-facing movement resource without changing
+    /// player positions or noclip state.
     pub fn set_movement_locked(&mut self, locked: bool) {
         if !self.world.contains_resource::<players::MovementLock>() {
             self.init_roster();
@@ -359,14 +437,19 @@ impl MapEntities {
         self.world.resource_mut::<players::MovementLock>().0 = locked;
     }
 
+    /// Publishes a complete set of free-form HUD values for `slot`.
+    ///
+    /// Values replace the slot's previous map; gametype code owns the key names.
     pub fn publish_hud(&mut self, slot: usize, values: BTreeMap<String, Value>) {
         players::publish_hud(&mut self.world, slot, values);
     }
 
+    /// Removes HUD values for every player slot.
     pub fn clear_hud(&mut self) {
         players::clear_hud(&mut self.world);
     }
 
+    /// Returns the HUD value map for `slot`, or `None` if it has no published values.
     pub fn hud(&self, slot: usize) -> Option<&BTreeMap<String, Value>> {
         players::hud(&self.world, slot)
     }

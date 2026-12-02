@@ -1,21 +1,40 @@
+//! Typed asset references and stock catalogue construction.
+
 use super::paths;
 
+/// Kind of a named content asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AssetKind {
+    /// A static 3D model or source model.
     Model,
+    /// A legacy mesh-to-material skin map.
     Skin,
+    /// A shader script name or shader-library entry.
     Shader,
+    /// A sound stem or resolved sound asset.
     Sound,
 }
 
+/// One named asset and whether absence is tolerated.
+///
+/// `path` is a VFS-style asset name, not an absolute host-system path.
+/// `optional` is catalogue metadata; loaders still decide how to handle a
+/// missing reference.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AssetReference {
+    /// Asset category used to select loading behavior.
     pub kind: AssetKind,
+    /// VFS-style asset name or stem.
     pub path: String,
+    /// Whether the catalogue marks this asset as optional.
     pub optional: bool,
 }
 
 impl AssetReference {
+    /// Creates a required asset reference.
+    ///
+    /// The kind and path are retained exactly; `optional` is set to `false`.
+    /// `path` accepts any `Into<String>` value.
     pub fn required(kind: AssetKind, path: impl Into<String>) -> Self {
         Self {
             kind,
@@ -24,6 +43,11 @@ impl AssetReference {
         }
     }
 
+    /// Creates an optional asset reference.
+    ///
+    /// The kind and path are retained exactly; `optional` is set to `true`.
+    /// This flag describes catalogue intent and does not suppress loader errors
+    /// unless callers handle the missing asset explicitly.
     pub fn optional(kind: AssetKind, path: impl Into<String>) -> Self {
         Self {
             kind,
@@ -33,13 +57,48 @@ impl AssetReference {
     }
 }
 
+/// Model placement metadata for an entity or item.
+///
+/// A reference can name a primary model or an attached barrel/flag model.
+/// `attach_to_tag` stores the primary model path and the attachment tag name;
+/// `animated` indicates that the placement uses an animated/transformable item
+/// representation rather than a fixed stationary placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityModelReference {
+    /// VFS-style MD3 model path.
     pub model: String,
+    /// Optional `(parent_model, tag_name)` attachment pair.
     pub attach_to_tag: Option<(String, &'static str)>,
+    /// Whether the model is for an animated item representation.
     pub animated: bool,
 }
 
+/// Builds the sorted, deduplicated set of stock asset references.
+///
+/// The result includes required models, the required default player skin,
+/// stock shaders and built-in sounds, player footstep/jump sounds for
+/// `padpork`, and built-in sound variant arrays. The Shockwave projectile
+/// model is the only stock model marked optional. References are sorted by
+/// `(kind, path, optional)` as defined by [`AssetReference`]'s derived order,
+/// and duplicate `(kind, path, optional)` values are removed.
+///
+/// This function only constructs metadata; it does not access the VFS or load
+/// images, models, skins, or sounds.
+///
+/// # Example
+/// ```rust
+/// use qf_content::assets::{
+///     AssetKind, stock_asset_references,
+/// };
+/// use qf_content::assets::paths::models;
+///
+/// let refs = stock_asset_references();
+/// assert!(refs.iter().any(|reference|
+///     reference.kind == AssetKind::Model
+///         && reference.path == models::DEFAULT_PLAYER_MODEL
+///         && !reference.optional
+/// ));
+/// ```
 pub fn stock_asset_references() -> Vec<AssetReference> {
     let mut references = Vec::new();
     let models = [

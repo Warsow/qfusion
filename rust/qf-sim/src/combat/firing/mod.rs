@@ -1,4 +1,10 @@
-//! Pure stateless weapon-firing kernels.
+//! Stateless weapon firing, projectile, trace, and splash kernels.
+//!
+//! This submodule separates combat rules from ECS/entity storage.  Callers
+//! provide inventories, player input, target snapshots, and a Pmove world, and
+//! receive weapon events or deterministic outcomes.  Public IDs and spatial
+//! values use game units; weapon and switch durations use milliseconds.
+//! Projectiles receive millisecond fixed steps, and spread RNG is explicit.
 
 mod ballistics;
 mod splash;

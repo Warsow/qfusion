@@ -375,20 +375,20 @@ mod tests {
     }
 
     #[test]
-    fn enemy_impacts_play_impact_and_hit_confirmation_sounds() {
+    fn player_impacts_play_impact_and_hit_confirmation_sounds() {
         let mut sounds = WeaponSounds::default();
         let events = sounds.update(
             0,
             None,
             false,
             &[
-                WeaponEvent::EnemyImpact {
+                WeaponEvent::Impact {
                     weapon: WeaponId::Electrobolt,
                     origin: Vec3::new(300.0, 0.0, 40.0),
                     normal: -Vec3::X,
-                    victim: 7,
+                    victim: Some(7),
                 },
-                WeaponEvent::EnemyDamage {
+                WeaponEvent::Damage {
                     victim: 7,
                     attacker: 0,
                     weapon: WeaponId::Electrobolt,

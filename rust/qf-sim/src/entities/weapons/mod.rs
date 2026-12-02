@@ -11,7 +11,7 @@ use qf_content::assets::paths::{models, sounds};
 use crate::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::combat::weapons::WeaponId;
 
-use super::components::{Alive, Damageable, EnemyId, Health, Hitbox, Knockback, Slot};
+use super::components::{Alive, Damageable, Health, Hitbox, Knockback, Slot};
 
 pub(super) use fire::step_weapon_state_and_fire;
 pub(super) use projectiles::{apply_knockback, step_projectiles};
@@ -49,11 +49,16 @@ impl ShotAssets {
     }
 }
 
+/// Presentation snapshot of an in-flight projectile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectileView {
+    /// Deterministic projectile state and spawn ID.
     pub projectile: Projectile,
+    /// Primary presentation model path.
     pub model: &'static str,
+    /// Whether the primary model is optional for presentation.
     pub optional_model: bool,
+    /// Optional looping flight sound path.
     pub loop_sound: Option<&'static str>,
 }
 
@@ -72,16 +77,15 @@ pub(super) struct HasPendingKnockback(pub bool);
 pub(super) type TargetQueryData = (
     Entity,
     &'static Hitbox,
-    Option<&'static Slot>,
-    Option<&'static EnemyId>,
+    &'static Slot,
     &'static mut Health,
     &'static mut Alive,
     &'static mut Damageable,
     Option<&'static mut Knockback>,
 );
-pub(super) type TargetQueryFilter = Or<(With<Slot>, With<EnemyId>)>;
+pub(super) type TargetQueryFilter = With<Slot>;
 pub(super) type ShotQueryData = (Entity, &'static mut Shot);
-pub(super) type ShotQueryFilter = (Without<Slot>, Without<EnemyId>);
+pub(super) type ShotQueryFilter = Without<Slot>;
 pub(super) type ShotQuery<'w, 's> = Query<'w, 's, ShotQueryData, ShotQueryFilter>;
 pub(super) type TargetQuery<'w, 's> = Query<'w, 's, TargetQueryData, TargetQueryFilter>;
 

@@ -1,12 +1,33 @@
 #![allow(clippy::collapsible_if)]
 //! HUD presentation modules and the unified HUD controller.
+//!
+//! This module separates client-side presentation from simulation state.
+//! [`crate::hud::HudController`] consumes a [`crate::session::SessionSnapshot`] and per-frame
+//! timing/input data, keeps transient HUD state, and appends rendering commands to a
+//! [`qf_render::canvas::Canvas`]. It is not responsible for changing the simulation or game rules.
+//!
+//! Screen drawing uses pixel coordinates with the origin at the top-left: `x` increases to the
+//! right and `y` increases downward. [`qf_render::canvas::Screen`] supplies the drawable width,
+//! height, and DPI scale. Layout margins are logical pixels multiplied by that scale, while world
+//! overlays additionally use world-space positions and view-projection matrices.
+//!
+//! A Warsow-compatible HUD program may provide the main rendering data; the local fallback
+//! elements in [`crate::hud::HudController`] are used when no program is available. HUD layout
+//! and optional per-element colour/scale settings are owned by [`crate::hud::HudLayout`].
 
+/// Bomb-match status and warmup fallback drawing.
 pub mod bomb;
+/// Lightweight frame and recording counters for the fallback HUD.
 pub mod counters;
+/// Crosshair geometry, styles, and fallback drawing.
 pub mod crosshair;
+/// Persisted per-element HUD layout and configuration.
 pub mod layout;
+/// Scripted HUD execution and runtime environment state.
 pub mod runtime;
+/// Current weapon and ammo snapshot and fallback weapon drawing.
 pub mod weapon;
+/// Minimap and world-to-screen overlay helpers.
 pub mod world_overlays;
 
 pub use counters::*;
@@ -37,6 +58,12 @@ fn sync_help_text(env: &mut HudEnv, step_output: Option<&SessionStepOutput>, now
     }
 }
 
+/// Loads a named Warsow-compatible HUD program and precaches its declared images.
+///
+/// The asset load and image precache operations are presentation-time work. This function
+/// returns `None` when `name` is unavailable or cannot be loaded, and its caller normally falls
+/// back to another named HUD. Successful loads are logged at info level and failures at warning
+/// level.
 pub fn load_hud_program(assets: &AssetManager, name: &str) -> Option<HudProgram> {
     match assets.load_hud(name) {
         Ok(program) => {
@@ -54,33 +81,64 @@ pub fn load_hud_program(assets: &AssetManager, name: &str) -> Option<HudProgram>
 }
 
 #[derive(Clone, Debug)]
+/// Per-frame input and presentation parameters used to advance a [`crate::hud::HudController`].
+///
+/// This context is not simulation state. `now_secs` and `dt` control timers and refresh windows,
+/// while the view fields and cursor data describe the current rendering viewport and input
+/// frame. Values remain valid only for the call that receives this context.
 pub struct HudFrameContext {
+    /// Presentation timestamp, in seconds, used by transient events and trackers.
     pub now_secs: f32,
+    /// Elapsed time since the previous frame, in seconds.
     pub dt: f32,
+    /// Camera/view angles in the convention accepted by the view-projection code.
     pub view_angles: [f32; 3],
+    /// Viewport aspect ratio, normally `width / height`.
     pub aspect: f32,
+    /// Horizontal field of view passed to the view-projection matrix.
     pub fov_x: f32,
+    /// HUD key state for that frame.
     pub keys: HudKeyState,
+    /// Whether the scoreboard is currently active.
     pub scoreboard: bool,
+    /// Whether a menu or other UI is consuming input and hiding interactive HUD drawing.
     pub ui_active: bool,
+    /// Cursor position in screen coordinates, where `[0, 0]` is the top-left of the viewport.
     pub cursor: [f32; 2],
 }
 
+/// Coordinates layout, runtime state, scripted programs, fallback elements, and frame rendering.
+///
+/// The controller owns presentation state only: it mirrors parts of
+/// [`crate::session::SessionSnapshot`] into [`crate::hud::runtime::HudEnv`] and maintains local counters and fallback rendering data.
+/// [`HudController::sync_frame`] advances that state from the latest game snapshot, and
+/// [`HudController::build_canvas`] produces the final [`qf_render::canvas::Canvas`] commands.
 pub struct HudController {
+    /// Persisted and in-memory layout/settings for HUD elements and presets.
     pub layout: HudLayout,
+    /// HUD program names discovered from the asset manager.
     pub available_huds: Vec<String>,
+    /// The active regular-game HUD program, if loading succeeded.
     pub regular_hud: Option<HudProgram>,
+    /// The active spectator HUD program, if loading succeeded.
     pub spec_hud: Option<HudProgram>,
+    /// Script/runtime state exposed to Warsow-compatible HUD programs.
     pub env: HudEnv,
+    /// Units-per-second fallback counter.
     pub ups: UpsCounter,
+    /// Frames-per-second fallback counter.
     pub fps: FpsCounter,
+    /// Movement-recording fallback indicator.
     pub record: RecordIndicator,
+    /// Weapon-bar and ammo fallback renderer.
     pub weapon_hud: WeaponHud,
+    /// Crosshair fallback renderer.
     pub crosshair: Crosshair,
     fallback_spectator_label: Option<String>,
     fallback_free_fly: bool,
     last_selected_weapon: Option<WeaponId>,
     minimap_sites: Vec<HudMiniMapIcon>,
+    /// Rendering commands accumulated for the most recently built frame.
     pub canvas: Canvas,
 }
 
@@ -146,6 +204,12 @@ fn sync_spectator_presentation(
 }
 
 impl HudController {
+    /// Creates a controller for `map`, loading layout settings and selecting HUD programs.
+    ///
+    /// If `hud_override` is non-empty, it replaces the configured regular HUD name. The regular
+    /// HUD is loaded with the adem/default fallbacks, and the spectator HUD is loaded from the
+    /// configured spectator preset. Map bounds, minimap images, and minimap sites are copied into
+    /// the runtime environment, and the fallback elements receive their initial layouts.
     pub fn new(assets: &AssetManager, map: &LoadedMap, hud_override: Option<&str>) -> Self {
         let mut layout = match hud_layout_path() {
             Some(path) => {
@@ -216,6 +280,10 @@ impl HudController {
         }
     }
 
+    /// Applies a layout to the fallback elements, crosshair, and runtime toggles.
+    ///
+    /// The supplied layout is also cloned into [`Self::layout`], so subsequent preset, toggle,
+    /// save, and reload operations use the same settings.
     pub fn apply_layout(&mut self, layout: &HudLayout) {
         self.ups.set_layout(layout.get(layout::UPS));
         self.fps.set_layout(layout.get(layout::FPS));
@@ -226,6 +294,10 @@ impl HudController {
         self.layout = layout.clone();
     }
 
+    /// Persists the current layout to the platform HUD configuration path.
+    ///
+    /// File creation and serialization errors are logged; this method does not return or expose
+    /// an error to the caller. If no layout path is available, it leaves the layout unchanged.
     pub fn save_layout(&self) {
         if let Some(path) = hud_layout_path() {
             if let Err(error) = self.layout.save(&path) {
@@ -234,6 +306,10 @@ impl HudController {
         }
     }
 
+    /// Reloads the regular and spectator HUD programs and refreshes discovered preset names.
+    ///
+    /// Loading the regular preset has the same adem/default fallback behavior as
+    /// [`Self::new`]. Runtime HUD toggles are rebuilt from the current layout.
     pub fn reload_huds(&mut self, assets: &AssetManager) {
         self.available_huds = assets.list_huds();
         self.regular_hud = load_hud_program(assets, &self.layout.hud)
@@ -243,6 +319,11 @@ impl HudController {
         self.env.toggles = self.layout.to_hud_toggles();
     }
 
+    /// Cycles the regular HUD preset to the next discovered name.
+    ///
+    /// Names are sorted with adem/classic/default/default_touch/spec ahead of all other names.
+    /// With no discovered HUDs this method is a no-op; otherwise it reloads the selected program
+    /// through [`Self::reload_huds`].
     pub fn cycle_preset(&mut self, assets: &AssetManager) {
         let mut names = self.available_huds.clone();
         names.sort_by_key(|name| {
@@ -261,35 +342,50 @@ impl HudController {
         self.reload_huds(assets);
     }
 
+    /// Cycles the units-per-second display mode through the layout's four supported values.
     pub fn cycle_speed_mode(&mut self) {
         self.layout.show_speed = (self.layout.show_speed + 1) % 4;
         self.env.toggles = self.layout.to_hud_toggles();
     }
+    /// Toggles the fallback frames-per-second counter and runtime HUD toggle.
     pub fn toggle_fps(&mut self) {
         self.layout.show_fps = !self.layout.show_fps;
         self.env.toggles = self.layout.to_hud_toggles();
     }
+    /// Toggles the minimap between disabled and the first enabled mode.
     pub fn toggle_minimap(&mut self) {
         self.layout.show_minimap = if self.layout.show_minimap == 0 { 1 } else { 0 };
         self.env.toggles = self.layout.to_hud_toggles();
     }
+    /// Toggles drawing of pressed keys in the runtime HUD environment.
     pub fn toggle_keys(&mut self) {
         self.layout.show_pressed_keys = !self.layout.show_pressed_keys;
         self.env.toggles = self.layout.to_hud_toggles();
     }
+    /// Toggles the strafe/acceleration HUD presentation.
     pub fn toggle_strafe(&mut self) {
         self.layout.show_strafe = !self.layout.show_strafe;
         self.env.toggles = self.layout.to_hud_toggles();
     }
+    /// Toggles item-timer presentation.
     pub fn toggle_timers(&mut self) {
         self.layout.show_item_timers = !self.layout.show_item_timers;
         self.env.toggles = self.layout.to_hud_toggles();
     }
 
+    /// Advances the crosshair style to [`crosshair::CrosshairStyle::next`].
+    ///
+    /// [`crosshair::CrosshairStyle`] is linked here so that both fallback and scripted rendering see the
+    /// selected shape through the layout and runtime crosshair data.
     pub fn cycle_crosshair_style(&mut self) {
         self.layout.crosshair.style = self.layout.crosshair.style.next();
         self.apply_layout(&self.layout.clone());
     }
+    /// Cycles the crosshair through the built-in RGBA colour palette.
+    ///
+    /// The current layout colour is used to select the following palette entry. If the current
+    /// colour is not in the palette, it starts from the first entry. The layout remains in RGB
+    /// components plus an alpha component.
     pub fn cycle_crosshair_color(&mut self) {
         let palette = [
             [0.3, 1.0, 0.3, 1.0],
@@ -314,6 +410,12 @@ impl HudController {
         self.apply_layout(&self.layout.clone());
     }
 
+    /// Mirrors the latest session snapshot and step events into the HUD runtime state.
+    ///
+    /// This advances fallback speed/FPS/record counters, updates screen/view and spectator fields,
+    /// populates player and minimap data, applies bomb and weapon snapshots, and records pickup,
+    /// kill, and obituary presentation events. The method does not mutate the simulation or demo
+    /// state; `step_output` may be absent between frames or when no events occurred.
     pub fn sync_frame(
         &mut self,
         map: &LoadedMap,
@@ -539,6 +641,14 @@ impl HudController {
         }
     }
 
+    /// Clears and rebuilds the frame's canvas, then returns a borrow of it.
+    ///
+    /// A spectator uses the spectator HUD program when available and otherwise the regular
+    /// program. Scripted programs are executed directly into the canvas. If no program is
+    /// available, this method builds the fallback counters, weapon HUD, crosshair, bomb HUD,
+    /// and spectator label. `draw_overlays` is always invoked last, allowing callers to append
+    /// world/player/minimap overlay commands. Screen sizes and positions use the supplied
+    /// [`qf_render::canvas::Screen`]; the canvas is cleared before every call.
     pub fn build_canvas<'a>(
         &'a mut self,
         screen: &Screen,

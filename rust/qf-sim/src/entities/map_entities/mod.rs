@@ -17,10 +17,16 @@ use crate::combat::{DamageCause, DamageRequest};
 use crate::movement::pmove::PmoveWorld;
 
 mod assets_audio;
-mod enemies_api;
 mod objectives_api;
 mod players_api;
 
+/// Device-free simulation world for map entities, movers, objectives and players.
+///
+/// Construction parses and instantiates supported lump entities into a private
+/// `bevy_ecs` world. The public API exposes only simulation values and events;
+/// it does not expose ECS entities or require a rendering or windowing system.
+/// Use [`Self::spawn`] for the default free-for-all gametype or
+/// [`Self::spawn_for_gametype`] to apply gametype entity filters.
 pub struct MapEntities {
     pub(super) world: World,
     pub(super) warnings: Vec<SpawnWarning>,
@@ -39,6 +45,11 @@ impl fmt::Debug for MapEntities {
 }
 
 impl MapEntities {
+    /// Spawns supported map entities using the default free-for-all gametype.
+    ///
+    /// `models` supplies inline-BSP model bounds, touch volumes and traces. Lump
+    /// positions become stable IDs in the returned simulation. Unsupported
+    /// classnames are counted in [`Self::unsupported_classnames`].
     pub fn spawn<M: BrushModels + ?Sized>(entities: &[Entity], models: &M) -> Self {
         Self::spawn_for_gametype(entities, models, &Gametype::free_for_all())
     }
@@ -59,22 +70,36 @@ impl MapEntities {
         }
     }
 
+    /// Returns the current level gravity in legacy world units per second squared.
+    ///
+    /// This value is initialized from the lump's `worldspawn` entity or
+    /// [`crate::entities::DEFAULT_LEVEL_GRAVITY`] and is not a wall-clock setting.
     pub fn level_gravity(&self) -> f32 {
         self.world.resource::<Level>().gravity
     }
 
-    /// Fixed ticks of level time seen by the entities so far.
+    /// Returns fixed-tick index derived from level time.
+    ///
+    /// Each 8 ms fixed tick increments the index once. Negative level times
+    /// are clamped to tick zero by the ECS level resource.
     pub fn tick(&self) -> u64 {
         self.world.resource::<Level>().tick
     }
 
-    /// Sets the match seed that [`Self::rng_stream`] derives from.
+    /// Sets the match seed used by tick/purpose streams and resets scripted RNG.
+    ///
+    /// [`Self::rng_stream`] derives a substream from this seed; changing the seed
+    /// therefore affects subsequent draws from both the stream API and script RNG.
     pub fn set_seed(&mut self, seed: u64) {
         self.world.resource_mut::<components::SimRng>().seed = seed;
         self.world.insert_resource(components::ScriptRng::new(seed));
     }
 
-    /// Advances the scripted gametype RNG held in the ECS world.
+    /// Advances the scripted gametype RNG and returns an integer in `0..count`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count` is zero.
     pub fn script_rng_below(&mut self, count: usize) -> usize {
         self.world
             .resource_mut::<components::ScriptRng>()
@@ -96,6 +121,11 @@ impl MapEntities {
         hash::state_hash(&self.world)
     }
 
+    /// Counts unsupported or uninstantiated classnames found while spawning.
+    ///
+    /// Keys are classname strings and values count matching lump entries that
+    /// were not instantiated.
+    /// The map is keyed lexicographically and does not affect replay state.
     pub fn unsupported_classnames(&self) -> &BTreeMap<String, usize> {
         &self.unsupported
     }
@@ -148,6 +178,10 @@ impl MapEntities {
             .filter(|&entity| self.world.get::<LumpIndex>(entity).is_some())
     }
 
+    /// Builds a finite, positive damage request for a live, playing player.
+    ///
+    /// Spectators and missing, dead or non-finite-damage targets are rejected.
+    /// This only validates and describes the request; it does not mutate health.
     pub fn player_damage_request(
         &self,
         victim: usize,
@@ -166,6 +200,12 @@ impl MapEntities {
         )
     }
 
+    /// Converts entity trigger events that imply damage into player damage requests.
+    ///
+    /// Lethal trigger and telefrag events calculate an amount sufficient to
+    /// overcome the victim's current health and armor. Mover crush events use
+    /// the reported integer damage and are not lethal unless the caller applies
+    /// separate rules. Non-damage events and unknown occupants return no requests.
     pub fn damage_requests(&self, event: &TriggerEvent) -> Vec<DamageRequest> {
         let (victim, amount, cause, lethal) = match event {
             TriggerEvent::Hurt {
@@ -274,14 +314,25 @@ impl MapEntities {
         out.extend(sounds.into_iter().map(crate::sim::SimEvent::Sound));
     }
 
+    /// Removes and returns map-trigger events accumulated since the prior drain.
+    ///
+    /// Returned events retain their lump entity IDs and deterministic payloads.
+    /// Calling again before another simulation pass returns an empty vector.
     pub fn drain_events(&mut self) -> Vec<TriggerEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().events)
     }
 
+    /// Removes and returns pickup events and their world-space origins.
+    ///
+    /// Pickup event payloads are simulator-owned; the presentation origin is
+    /// copied so callers can create device-facing effects without ECS access.
     pub fn drain_pickup_events(&mut self) -> Vec<(crate::combat::pickups::PickupEvent, Vec3)> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().pickups)
     }
 
+    /// Removes and returns deterministic sound events accumulated by this world.
+    ///
+    /// Draining prevents the same event from being emitted twice.
     pub fn drain_sound_events(&mut self) -> Vec<crate::sound::SoundEvent> {
         std::mem::take(&mut self.world.resource_mut::<components::Outbox>().sounds)
     }

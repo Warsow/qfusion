@@ -1,11 +1,12 @@
-//! Turns fire, number keys and wheel steps into the engine's per-tick [`PlayerInput`].
+//! Turns fire, number keys and wheel steps into the engine's per-tick [`qf_sim::combat::PlayerInput`].
 //!
-//! Fire is level-triggered (held). Select and cycle are one-shot: [`WeaponInput::take`]
+//! Fire is level-triggered (held). Select and cycle are one-shot: [`crate::input::weapon::WeaponInput::take`]
 //! hands them over once and clears them, so a keypress that lands between ticks is not lost
 //! and is not applied twice.
 
 use qf_sim::combat::{PlayerInput, WeaponId};
 
+/// Held and pending weapon input for the next simulation tick.
 #[derive(Debug, Default)]
 pub struct WeaponInput {
     fire: bool,
@@ -14,15 +15,30 @@ pub struct WeaponInput {
 }
 
 impl WeaponInput {
+    /// Set the level-triggered fire state.
+    ///
+    /// This remains true across ticks until [`Self::clear`] or another `false` call.
     pub fn set_fire(&mut self, held: bool) {
         self.fire = held;
     }
 
+    /// Return whether fire is currently held.
     pub fn is_firing(&self) -> bool {
         self.fire
     }
 
     /// `1`..`9` select the weapons in `WeaponId::ALL` order and `0` the tenth.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use qf_client::input::WeaponInput;
+    /// use qf_sim::combat::WeaponId;
+    ///
+    /// assert_eq!(WeaponInput::weapon_for_digit('1'), Some(WeaponId::Gunblade));
+    /// assert_eq!(WeaponInput::weapon_for_digit('0'), Some(WeaponId::Instagun));
+    /// assert_eq!(WeaponInput::weapon_for_digit('x'), None);
+    /// ```
     pub fn weapon_for_digit(digit: char) -> Option<WeaponId> {
         let index = match digit {
             '1'..='9' => digit as usize - '1' as usize,
@@ -32,7 +48,10 @@ impl WeaponInput {
         WeaponId::ALL.get(index).copied()
     }
 
-    /// Returns whether `typed` was a weapon key.
+    /// Queue a single-character weapon selection if `typed` is `0` through `9`.
+    ///
+    /// The method returns `true` for a recognized weapon digit and sets `select`, clearing any
+    /// pending cycle.  Other strings return `false` and leave weapon state unchanged.
     pub fn select_key(&mut self, typed: &str) -> bool {
         let mut chars = typed.chars();
         let weapon = match (chars.next(), chars.next()) {

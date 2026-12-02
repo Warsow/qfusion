@@ -8,17 +8,30 @@ use super::pmove::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID, MASK_WATER, PmTrace, Pmo
 ///
 /// Patch faces are collidable; inline submodels are not (movers wrap this in
 /// `entities::MoverWorld`), and every hit reports entity 0 (the world).
+/// Coordinates and box bounds are engine world units. The adapter does not
+/// maintain per-frame state or touch entity maps; it performs a single BSP
+/// trace or point contents query for each [`PmoveWorld`] call.
 pub struct BspWorld<'a> {
     bsp: &'a Bsp,
 }
 
 impl<'a> BspWorld<'a> {
+    /// Creates a static world adapter around `bsp`.
+    ///
+    /// The adapter uses BSP world model 0 and borrows the BSP for as long as
+    /// `BspWorld` exists. It is read-only and can be shared by successive
+    /// deterministic movement ticks.
     pub fn new(bsp: &'a Bsp) -> Self {
         Self { bsp }
     }
 }
 
 impl PmoveWorld for BspWorld<'_> {
+    /// Traces world model 0 with the supplied axis-aligned box and content mask.
+    ///
+    /// A BSP trace error is converted to [`PmTrace::miss`] at `end`; for a valid
+    /// trace, the fraction, endpoint, plane, surface flags, contents, and solid
+    /// flags are copied, and a hit reports world entity `0`.
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, contents_mask: u32) -> PmTrace {
         let Ok(trace) = self.bsp.trace(
             start.to_array(),
@@ -42,6 +55,10 @@ impl PmoveWorld for BspWorld<'_> {
         }
     }
 
+    /// Returns canonical liquid and solid/player-clip content bits at `point`.
+    ///
+    /// It performs separate zero-box BSP samples for water and solid/player-clip
+    /// groups, so ordinary open air contributes no bits.
     fn point_contents(&self, point: Vec3) -> u32 {
         let pt = point.to_array();
         let inside = |mask: u32| {

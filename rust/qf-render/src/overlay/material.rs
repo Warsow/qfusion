@@ -1,3 +1,13 @@
+//! Resolves HUD shader stages into concrete images, colors, blends, and UVs.
+//!
+//! [`crate::overlay::material::HudMaterialCache`] is CPU-side resolution state for HUD pictures and text textures.
+//! It loads white/image stages, evaluates shader RGB/alpha and UV modifiers at `time`,
+//! caches only resolved asset failures, and produces [`crate::overlay::material::ResolvedHudStage`]
+//! values that [`crate::overlay::HudPass`] uploads as textures and batches as draw calls.
+//!
+//! There are no persistent GPU resources in this module.  Resolution returns one entry
+//! per drawable shader stage; the HUD pass decides texture upload, samplers, and batching.
+
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -18,22 +28,39 @@ const OPAQUE: Blend = Blend {
     dst: BlendFactor::Zero,
 };
 
+/// One resolved image stage ready for HUD texture upload and quad batching.
+///
+/// The value is CPU-only until [`crate::overlay::HudPass`] uploads `image`, selects or
+/// creates a texture bind group, and batches `blend`/`uv`/`color` with matching stages.
+/// `cache_key` is stable across frames and is used to reuse an uploaded texture.
 #[derive(Clone, Debug)]
 pub struct ResolvedHudStage {
+    /// Decoded RGBA pixels for this stage.
     pub image: Arc<Rgba8Image>,
+    /// Stable cache key used by the HUD pass to reuse one uploaded texture.
     pub cache_key: String,
+    /// RGBA color result after vertex, RGB-gen, and alpha-gen evaluation.
     pub color: [f32; 4],
+    /// Source/destination blend pair used for this stage.
     pub blend: Blend,
+    /// Whether the stage should use the clamp-to-edge sampler.
     pub clamp: bool,
+    /// Four UV corners in top-left, top-right, bottom-right, bottom-left order.
     pub uv: [[f32; 2]; 4],
 }
 
+/// CPU cache for resolving HUD shader names and failed image loads.
+///
+/// It owns the shared [`AssetManager`] and remembers failed image names once so repeated
+/// HUD frames log no more than one warning for each name.  GPU textures are owned by
+/// [`crate::overlay::HudPass`], not this cache.
 pub struct HudMaterialCache {
     assets: Arc<AssetManager>,
     failed: HashSet<String>,
 }
 
 impl HudMaterialCache {
+    /// Creates an empty resolver backed by shared HUD assets.
     pub fn new(assets: Arc<AssetManager>) -> Self {
         Self {
             assets,
@@ -41,10 +68,22 @@ impl HudMaterialCache {
         }
     }
 
+    /// Returns the shared asset manager used for shaders and images.
     pub fn assets(&self) -> &AssetManager {
         &self.assets
     }
 
+    /// Resolves a HUD material name into drawable shader stages.
+    ///
+    /// `uv` is `[u1, v1, u2, v2]` and `vertex` is `[r, g, b, a]` input for shader
+    /// RGB/alpha generators.  `team_colors` supplies optional team 0/team 1 colors;
+    /// `time` evaluates waves and animated frames, and `requested_blend` is the fallback
+    /// blend for names that are not scripted or for recognized white images.
+    ///
+    /// White names are returned as a solid 1x1 image when no shader script is present.
+    /// Raw image names are returned once with the requested blend and clamped UVs.
+    /// Scripted lightmap stages are skipped; animated stages choose a frame with
+    /// `time * fps` modulo the frame count.  Missing images yield no stage.
     pub fn resolve(
         &mut self,
         name: &str,
@@ -142,10 +181,34 @@ fn is_white(name: &str) -> bool {
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
+/// Converts a UV rectangle into four clockwise/counterclockwise-independent corner points.
+///
+/// The order is top-left, top-right, bottom-right, bottom-left.  These coordinates are
+/// used by both the HUD batcher and its shader texture-coordinate modifiers.
+///
+/// # Example
+///
+/// ```
+/// use qf_render::overlay::material::uv_corners;
+///
+/// assert_eq!(
+///     uv_corners([0.25, 0.5, 0.75, 1.0]),
+///     [[0.25, 0.5], [0.75, 0.5], [0.75, 1.0], [0.25, 1.0]],
+/// );
+/// ```
 pub fn uv_corners([u1, v1, u2, v2]: [f32; 4]) -> [[f32; 2]; 4] {
     [[u1, v1], [u2, v1], [u2, v2], [u1, v2]]
 }
 
+/// Applies a shader stage's texture-coordinate modifiers to four UV corners.
+///
+/// Modifiers run in list order.  Scroll is additive in shader UV units, scale and
+/// transform are direct coordinate transforms, rotate is around `(0.5, 0.5)`, stretch
+/// uses the reciprocal waveform value around center, and turbulence adds a sinusoidal
+/// horizontal offset.
+///
+/// `time` is in seconds.  UV coordinates are ordinary `[u, v]` shader values and are not
+/// normalized or clamped by this function.
 pub fn eval_uv(stage: &Stage, mut uv: [[f32; 2]; 4], time: f32) -> [[f32; 2]; 4] {
     for modifier in &stage.tc_mods {
         uv = match modifier {

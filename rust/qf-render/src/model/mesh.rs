@@ -1,4 +1,15 @@
 //! MD3/IQM GPU surface and skin loading helpers.
+//!
+//! This module converts static model surfaces into GPU vertex/index buffers and chooses
+//! equivalent opaque, alpha-test, blended, lit, and unlit pipelines.
+//! [`crate::model::strip_extension`] is used for shader names,
+//! [`crate::model::surface_looks`] resolves a shader into render stages, and
+//! [`crate::model::tag_matrix`] converts an MD3 tag into a world/attachment matrix.
+//!
+//! MD3 frame 0 supplies model vertices/normals in model-local coordinates.  IQM baked
+//! surfaces supply one static vertex set.  Missing images use checker fallbacks and are
+//! logged.  Pipelines are cached by blend/alpha/depth/lighting keys, while textures are
+//! cached by normalized lowercase path.
 
 use crate::world::Content;
 use crate::world::{DEPTH_FORMAT, blend_factor, upload_texture};
@@ -64,6 +75,20 @@ pub(crate) struct Model {
     pub(crate) surfaces: Vec<Surface>,
 }
 
+/// Removes the final extension from a virtual path or shader name.
+///
+/// A dot is considered an extension separator only when it occurs after the final `/`
+/// or `\\`.  Paths with dots in a directory component keep their directory dots:
+/// `models/a.b/c` remains unchanged.
+///
+/// # Example
+///
+/// ```
+/// use qf_render::model::strip_extension;
+///
+/// assert_eq!(strip_extension("models/a/b.tga"), "models/a/b");
+/// assert_eq!(strip_extension("models/a.b/c"), "models/a.b/c");
+/// ```
 pub fn strip_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(dot) if !name[dot..].contains(['/', '\\']) => &name[..dot],
@@ -71,17 +96,35 @@ pub fn strip_extension(name: &str) -> &str {
     }
 }
 
+/// Resolved render properties for one drawable model surface stage.
+///
+/// This is the intermediate description shared by MD3 and IQM surface builders.  It
+/// combines the image path, blend/alpha/depth state, lighting mode, and constant RGBA
+/// tint without yet allocating a wgpu texture or pipeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLook {
+    /// Texture/image VFS path for this stage.
     pub image: String,
+    /// Optional source/destination blend pair.  `None` is an opaque stage.
     pub blend: Option<Blend>,
+    /// Whether the shader declares an alpha-test function.
     pub alpha_test: bool,
+    /// Whether opaque/explicit stages write depth; blended stages follow stage state.
     pub depth_write: bool,
+    /// Whether the stage uses model diffuse lighting or remains fullbright.
     pub lit: bool,
+    /// RGBA constant tint from the shader; defaults to `[1.0; 4]`.
     pub color: [f32; 4],
 }
 
-/// Image stages, blending, lighting mode, and constant colour of a surface shader.
+/// Resolves a surface shader into the image stages and pipeline properties used by a model.
+///
+/// The first image animation frame is used for the static surface cache.  Lightmap and
+/// environment celshade passes are filtered where they are not meaningful on models.
+/// The first lightmap-modulate filter is converted to plain opaque, blended effect stages
+/// are classified as lit or unlit, and alpha-test/depth-write properties are retained.
+/// If the shader yields no drawable image stage, `fallback` is returned as one opaque,
+/// lit, depth-writing surface.
 pub fn surface_looks(shader: &Shader, fallback: &str) -> Vec<SurfaceLook> {
     let mut looks = Vec::new();
     for stage in &shader.stages {
@@ -140,6 +183,11 @@ pub fn surface_looks(shader: &Shader, fallback: &str) -> Vec<SurfaceLook> {
     looks
 }
 
+/// Converts an MD3 tag's axis and origin into a model-space transform.
+///
+/// The tag columns become the three basis axes and the tag origin becomes the
+/// translation column.  The result is suitable for multiplying by a local prop
+/// transform or for constructing an attached child model matrix.
 pub fn tag_matrix(tag: &Md3Tag) -> Mat4 {
     let [x, y, z] = tag.axis.rows;
     let t = tag.origin;

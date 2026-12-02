@@ -1,3 +1,10 @@
+//! Application adapters for internal UI/editor keys and queued client commands.
+//!
+//! This module contains the `App` helper methods that start audio, change window grab/fullscreen,
+//! manage movement recording, create lobby UI context, finish HUD editor edits, and apply
+//! [`crate::command::ClientCommand`] values.  These helpers are crate-internal implementation
+//! details and exist to keep event and frame modules small.
+
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorGrabMode, Fullscreen};
@@ -8,6 +15,8 @@ use crate::command::ClientCommand;
 use crate::hud::Screen;
 use crate::session::{ClientSession, RecorderEvent};
 use crate::ui::{EditorKey, EditorOutcome, LobbyMenuContext};
+
+/// Translate character and named keys while the legacy HUD editor owns input.
 pub(crate) fn hud_editor_key(logical: &Key, shift: bool) -> Option<EditorKey> {
     match logical {
         Key::Named(NamedKey::Tab) if shift => Some(EditorKey::Prev),
@@ -35,6 +44,7 @@ pub(crate) fn hud_editor_key(logical: &Key, shift: bool) -> Option<EditorKey> {
     }
 }
 impl App {
+    /// Initialize audio from the session if assets are available.
     pub(crate) fn start_audio(&mut self) {
         let Some(init) = self.session.audio_init_data() else {
             tracing::warn!("audio unavailable: session assets are not initialized");
@@ -46,6 +56,10 @@ impl App {
         }
     }
 
+    /// Try to acquire confined/locked mouse grab and synchronize cursor/input state.
+    ///
+    /// Releasing grab always clears gameplay inputs.  If acquisition fails, the cursor remains
+    /// visible and `mouse_grabbed` is false.
     pub(crate) fn set_mouse_grab(&mut self, grab: bool) {
         let Some(window) = &self.window else { return };
         let grabbed = grab
@@ -61,6 +75,10 @@ impl App {
         self.input.set_grab_state(grabbed);
     }
 
+    /// Compute the renderer pixel size and Winit DPI scale used for HUD/UI layout.
+    ///
+    /// Before a renderer exists, width and height fall back to `1.0`; the scale falls back to
+    /// `1.0` when no window exists.
     pub(crate) fn screen(&self) -> Screen {
         let [width, height] = self
             .renderer
@@ -77,6 +95,7 @@ impl App {
         }
     }
 
+    /// Toggle borderless fullscreen and resize the renderer to the resulting window size.
     pub(crate) fn toggle_fullscreen(&mut self) {
         let Some(window) = &self.window else { return };
         self.fullscreen = window.fullscreen().is_none();
@@ -91,6 +110,7 @@ impl App {
         }
     }
 
+    /// Retry audio initialization if needed, then play the test menu sound.
     pub(crate) fn play_sound(&mut self) {
         if self.audio.is_none() {
             self.start_audio();
@@ -100,6 +120,7 @@ impl App {
         }
     }
 
+    /// Apply a recorder event to tick logging and the HUD record indicator.
     pub(crate) fn recording_status(&mut self, event: RecorderEvent) {
         match event {
             RecorderEvent::Started => {
@@ -123,6 +144,7 @@ impl App {
         }
     }
 
+    /// Start movement recording at `path`, or use the recorder's default path.
     pub(crate) fn start_recording(&mut self, path: Option<std::path::PathBuf>) {
         let event = self
             .recorder
@@ -130,6 +152,7 @@ impl App {
         self.recording_status(event);
     }
 
+    /// Stop an active movement recording and apply the resulting status.
     pub(crate) fn stop_recording(&mut self) {
         if self.recorder.is_recording() {
             let event = self.recorder.stop_recording();
@@ -137,6 +160,9 @@ impl App {
         }
     }
 
+    /// Collect session tick logs into the active recorder during redraw.
+    ///
+    /// Recording stops automatically if the session leaves walking mode.
     pub(crate) fn collect_recorded_ticks(&mut self) {
         if !self.recorder.is_recording() {
             return;
@@ -149,6 +175,7 @@ impl App {
         }
     }
 
+    /// Build the lobby/in-game menu snapshot from the active session.
     pub(crate) fn lobby_menu_context(&mut self) -> LobbyMenuContext {
         let snapshot = self.session.snapshot();
         LobbyMenuContext {
@@ -162,18 +189,24 @@ impl App {
         }
     }
 
+    /// Open the current lobby/in-game menu and release mouse grab.
     pub(crate) fn open_in_game_menu(&mut self) {
         let ctx = self.lobby_menu_context();
         self.ui.open_in_game(&ctx);
         self.set_mouse_grab(false);
     }
 
+    /// Rebuild the HUD settings menu and save the current layout selection.
     pub(crate) fn refresh_hud_settings(&mut self, selected: usize) {
         self.ui
             .refresh_hud_settings(selected, &self.hud.layout, &self.hud.available_huds);
         self.hud.save_layout();
     }
 
+    /// Apply or cancel a HUD editor outcome.
+    ///
+    /// Changed layouts are previewed, saved layouts are persisted and close the editor, and
+    /// cancellation restores the original layout.  Both save and cancel restore mouse grab.
     pub(crate) fn finish_editor(&mut self, outcome: EditorOutcome) {
         match outcome {
             EditorOutcome::None => {}
@@ -197,6 +230,10 @@ impl App {
         }
     }
 
+    /// Drain and apply all queued commands in FIFO order.
+    ///
+    /// Session failures are logged and do not unwind this loop.  HUD-display commands may
+    /// rebuild and save the HUD settings menu after applying their change.
     pub(crate) fn process_commands(&mut self, event_loop: &ActiveEventLoop) {
         let commands = self.commands.drain().collect::<Vec<_>>();
         for command in commands {

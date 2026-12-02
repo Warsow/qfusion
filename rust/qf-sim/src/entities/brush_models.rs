@@ -4,6 +4,12 @@ use qf_content::bsp::{ModelPose, Trace, TracePlane};
 
 use super::CONTENT_SOLID;
 
+/// Collision and inline-brush-model queries used by map entities and movers.
+///
+/// Implementations supply BSP or test-world behavior for model-local bounds,
+/// absolute box overlap and transformed or untransformed traces. The default
+/// [`Self::trace_model`] implementation sweeps an axis-aligned model bounding
+/// box and ignores rotation. A renderer or stateful asset manager is not needed.
 pub trait BrushModels {
     /// Local bounds of inline model `index` (`*index` in entity strings).
     fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)>;

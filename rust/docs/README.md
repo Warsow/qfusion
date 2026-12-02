@@ -15,7 +15,7 @@ The existing C/C++ codebase under `source/` serves as the behavioral and physics
 - **[Content Pipeline and Map IR](./content-and-map-ir.md)** — Virtual filesystem (`Vfs`), `FBSP`/`IBSP` parsing, Quake shaders, images/KTX1, lightmaps, lightgrids, MD3 models, content auditing, and the planned format-agnostic `MapIr`.
 - **[Client, Rendering, and UI](./client-rendering-and-ui.md)** — `winit` event loop and input routing, `wgpu` world/model/HUD passes, menus, loadout/team screens, HUD layout editor, and TOML configuration.
 - **[Audio](./audio.md)** — Device-free engine `SoundEvent`s, WAV/Ogg decoding, caching, OpenAL-equivalent spatialization, the lock-free 128-voice real-time mixer, and `cpal` output.
-- **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone etworking-poc` protocol spike.
+- **[Networking](./networking.md)** — Planned authoritative dedicated-server architecture, 125 Hz UDP snapshot/prediction/rewind design, and the standalone `networking-poc` protocol spike.
 - **[Performance Profiling and Tracing](./profiling.md)** — Opt-in `profiling` + `tracing-chrome` capture, `wgpu` GPU timestamps, `RUST_LOG` filtering, and real-time audio/determinism constraints.
 
 ---
@@ -36,8 +36,30 @@ The root `Cargo.toml` defines a seven-crate Rust 2024 workspace under `rust/`:
 
 Outside the main Cargo workspace:
 
-- etworking-poc/` (`qfusion-networking-poc`, binary et-poc`) is an isolated single-client UDP protocol proof of concept exercising datagram framing, sequence handling, and decoupled tick/snapshot rates.
+- `networking-poc/` (`qfusion-networking-poc`, binary `net-poc`) is an isolated single-client UDP protocol proof of concept exercising datagram framing, sequence handling, and decoupled tick/snapshot rates.
 - `source/common/tools/` contains two minimal C++ reference executables (`pmove_trace` and `pmove_replay`) built via CMake to verify movement and collision parity against `source/common/facilities/gs_pmove.cpp`.
+
+## Rust API Reference
+
+The crate, module, and public API documentation is maintained alongside the
+Rust source. Generate the workspace reference and run its executable examples
+from the repository root:
+
+```sh
+cargo doc --workspace --all-features --no-deps
+cargo test --workspace --all-features --doc
+```
+
+Open a generated crate index, such as `target/doc/qf_game/index.html`, in a
+browser, or add `--open` to the `cargo doc` command. The standalone networking
+proof of concept is a separate workspace; generate and test its reference from
+its own directory:
+
+```sh
+cd networking-poc
+cargo doc --no-deps
+cargo test --doc
+```
 
 ---
 
@@ -119,7 +141,7 @@ match rules.
 | `--freeplay` | Disable Bomb and Defuse rules; run local freeplay with full weapon inventory. |
 | `--hud <name>` | Override `hud.toml` and load a Warsow `.hud` preset (for example `adem`, `default`, `classic`, `spec`, or `default_touch`). With `--screenshot`, renders the scripted HUD into the PNG. |
 | `--team <alpha\|beta>` | Initial team in Bomb and Defuse mode (default: `alpha`). |
-| `--enemy` | Add one stationary opposing player to Bomb and Defuse mode. |
+| `--enemy` | Add one opposing player slot with no AI to Bomb and Defuse mode. |
 | `--fullscreen` | Start in borderless fullscreen on the active monitor. |
 | `--fov <degrees>` | Horizontal field of view in `(1, 179)` degrees (default: `100`). |
 | `--sensitivity <n>` | Mouse look sensitivity multiplier (default: `3.0`, `0.022` degrees per raw count). |

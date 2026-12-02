@@ -183,7 +183,6 @@ pub(super) fn state_hash(world: &World) -> u64 {
     }
 
     hash_dynamic_models(world, &mut hash);
-    hash_enemies(world, &mut hash);
     if let Some(movers) = world.get_resource::<MoverIndex>() {
         hash.u64(movers.mover_lumps.len() as u64);
         for &lump in &movers.mover_lumps {
@@ -283,60 +282,6 @@ fn hash_dynamic_models(world: &World, hash: &mut Fnv) {
                 hash_types::placement(hash, placement);
                 hash_types::assets(hash, assets);
                 hash.bool(visible.0);
-                break;
-            }
-        }
-        previous = Some(id);
-    }
-}
-
-fn hash_enemies(world: &World, hash: &mut Fnv) {
-    let Some(mut query) = world.try_query::<(
-        &EnemyId,
-        &Placement,
-        &Hitbox,
-        &Health,
-        &MaxHealth,
-        &Alive,
-        &Damageable,
-        &EntityVisible,
-        &EntityAssets,
-        &EntitySkin,
-    )>() else {
-        hash.u64(0);
-        return;
-    };
-    hash.u64(query.iter(world).count() as u64);
-    let mut previous = None;
-    while let Some(id) = query
-        .iter(world)
-        .filter_map(|(id, ..)| (previous.is_none_or(|old| id.0 > old)).then_some(id.0))
-        .min()
-    {
-        for (
-            current,
-            placement,
-            hitbox,
-            health,
-            max_health,
-            alive,
-            damageable,
-            visible,
-            assets,
-            skin,
-        ) in query.iter(world)
-        {
-            if current.0 == id {
-                hash.u32(id);
-                hash_types::placement(hash, placement);
-                hash_types::hitbox(hash, hitbox);
-                hash.f32_bits(health.0);
-                hash.f32_bits(max_health.0);
-                hash.bool(alive.0);
-                hash.bool(damageable.0);
-                hash.bool(visible.0);
-                hash_types::assets(hash, assets);
-                hash.opt(skin.0.as_deref(), Fnv::str);
                 break;
             }
         }

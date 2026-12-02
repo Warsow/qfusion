@@ -3,6 +3,40 @@ use std::collections::HashSet;
 use super::*;
 
 impl IqmModel {
+    /// Finds a conventional standing-pose frame in this model.
+    ///
+    /// The lookup first accepts `legs_stand_idle` or `stand_idle`, case-insensitively.
+    /// It then searches all animation names for a name containing both `"stand"` and
+    /// `"idle"`.  A match's [`IqmAnimation::first_frame`](crate::iqm::IqmAnimation::first_frame) is returned, clamped to the
+    /// last frame if the model has frames.  The fallback is frame zero.  This method does
+    /// not read an external animation configuration file or interpolate between frames.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use qf_content::iqm::{IqmAnimation, IqmModel};
+    ///
+    /// let model = IqmModel {
+    ///     name: String::new(),
+    ///     meshes: Vec::new(),
+    ///     vertices: Vec::new(),
+    ///     triangles: Vec::new(),
+    ///     joints: Vec::new(),
+    ///     poses: Vec::new(),
+    ///     animations: vec![IqmAnimation {
+    ///         name: "legs_stand_idle".into(),
+    ///         first_frame: 12,
+    ///         num_frames: 4,
+    ///         framerate: 30.0,
+    ///         flags: 0,
+    ///     }],
+    ///     frames: (0..20).map(|_| Vec::new()).collect(),
+    ///     frame_channels: 0,
+    ///     frame_bounds: Vec::new(),
+    /// };
+    ///
+    /// assert_eq!(model.standing_frame(), 12);
+    /// ```
     pub fn standing_frame(&self) -> usize {
         for anim in &self.animations {
             if anim.name.eq_ignore_ascii_case("legs_stand_idle")
@@ -156,10 +190,77 @@ pub(super) fn validate_extensions(
     Ok(())
 }
 
+/// Parses a bounded IQM version 2 byte slice into a static model description.
+///
+/// `data` must begin with the `INTERQUAKEMODEL\0` identity and contain exactly
+/// the number of bytes recorded in the IQM header's file-size field.  The implementation
+/// validates the header, table offsets and sizes, shared text block, mesh ranges, triangle
+/// indices, pose and joint hierarchies, frame channels and bounds, and linked extension
+/// list before accepting the file.  It requires at least one mesh, three vertices, and one
+/// triangle.
+///
+/// Position and texture-coordinate vertex arrays are mandatory and must use `float3` and
+/// `float2` respectively.  Normal arrays are optional; if absent or too close to zero,
+/// vertices receive `Vec3::Z`.  Blend arrays are also optional and default to
+/// joint zero with a full first weight.  The implementation accepts blend indices encoded as
+/// `IQM_BYTE`/`IQM_UBYTE` or `IQM_INT`/`IQM_UINT`; signed and unsigned short indices,
+/// and other index formats, are unsupported.  Blend weights accept `IQM_UBYTE` or
+/// `IQM_FLOAT`; negative float weights and weight sums at or below `1e-8` are rejected,
+/// and accepted weights are normalized to sum to one.
+///
+/// Numbers are decoded little-endian.  Finite floating-point values are required for
+/// positions, normals, pose and joint values, frames' bounds, and framerate.  Joint and
+/// pose parent indexes must be `-1` or an earlier element, and each pose parent must match
+/// its corresponding joint.  The parser does not interpret adjacency or comment tables.
+///
+/// Resource limits are intentionally small for content loading: text is at most 4 MiB,
+/// and mesh, vertex-array, vertex, triangle, joint, animation, frame, and extension counts
+/// have fixed maxima.  The exact limits are implementation details rather than an IQM
+/// format guarantee, and [`IqmError`](crate::iqm::IqmError) describes a rejected file.
+///
+/// # Examples
+///
+/// ```
+/// use qf_content::iqm::{IqmError, parse};
+///
+/// assert_eq!(parse(&[]), Err(IqmError::Truncated("header")));
+/// ```
 pub fn parse(data: &[u8]) -> Result<IqmModel, IqmError> {
     parse_impl::parse(data)
 }
 
+/// Reads a standing-frame index from a legacy Warsow animation configuration byte slice.
+///
+/// The input is limited to 1 MiB and must be UTF-8.  Blank lines and text after `//`
+/// are ignored.  A non-empty line is considered when its first
+/// whitespace-separated token's first character is an ASCII digit.  Every whitespace
+/// separated token on that line is then parsed as a decimal `i64`.  The standing record
+/// is at legacy animation index 6, with four values per record, so the implementation
+/// reads collected value index `6 * 4`.
+///
+/// Each qualifying line contributes every whitespace-separated token.  Collection stops
+/// after processing the line that makes the total exceed 28 values, so a particularly
+/// long qualifying line is processed in full.  A negative standing value or a value that
+/// cannot be stored as `usize` is returned as an invalid animation-config count.  This
+/// function does not search an [`IqmModel::standing_frame`](crate::iqm::IqmModel::standing_frame) animation name;
+/// callers choose whether to use the external configuration or the model's metadata.
+///
+/// # Errors
+///
+/// Returns [`IqmError::BadSize`](crate::iqm::IqmError::BadSize) if `data` exceeds the 1 MiB limit,
+/// [`IqmError::BadText`](crate::iqm::IqmError::BadText) for invalid UTF-8 or a non-numeric token,
+/// and [`IqmError::BadCount`](crate::iqm::IqmError::BadCount) if the standing value is absent or negative.
+///
+/// # Examples
+///
+/// ```
+/// use qf_content::iqm::standing_frame_from_config;
+///
+/// let config = b"0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27\n";
+/// let standing = standing_frame_from_config(config)?;
+/// assert_eq!(standing, 24);
+/// # Ok::<(), qf_content::iqm::IqmError>(())
+/// ```
 pub fn standing_frame_from_config(data: &[u8]) -> Result<usize, IqmError> {
     if data.len() > MAX_ANIMATION_CONFIG_BYTES {
         return Err(IqmError::BadSize("animation config"));

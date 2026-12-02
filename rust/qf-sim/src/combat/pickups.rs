@@ -19,58 +19,88 @@ use super::inventory::Inventory;
 use super::items::{ARMOR_GA_MAX, ARMOR_YA_MAX, ItemDef, ItemId, ItemKind, item_by_classname};
 use super::player::{Player, START_HEALTH};
 
+/// World-space item touch bounds minimum relative to the item's origin.
 pub const ITEM_MINS: Vec3 = Vec3::new(-15.0, -15.0, -15.0);
+/// World-space item touch bounds maximum relative to the item's origin.
 pub const ITEM_MAXS: Vec3 = Vec3::new(15.0, 15.0, 31.0);
 const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
 const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 40.0);
 const MAX_HEALTH_IGNORING_LIMIT: f32 = 200.0;
 
+/// Builds an item touch box at `origin` using [`ITEM_MINS`] and [`ITEM_MAXS`].
 pub fn item_bounds(origin: Vec3) -> Bounds {
     Bounds::at(origin, ITEM_MINS, ITEM_MAXS)
 }
 
+/// Builds the player touch box used by [`Pickups::touch`] at `origin`.
 pub fn player_touch_bounds(origin: Vec3) -> Bounds {
     Bounds::at(origin, PLAYER_MINS, PLAYER_MAXS)
 }
+
+/// Runtime availability state for a world item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickupState {
+    /// The item is available for a live player to collect.
     Available,
-    RespawnAt(u64),
+    /// The item is waiting until the absolute millisecond timestamp it stores.
+    RespawnAt(
+        /// Absolute simulation time in milliseconds at which it becomes available.
+        u64,
+    ),
+    /// The item is marked disabled and is left unchanged by standalone update/touch methods.
     Disabled,
 }
 
+/// A world item and its identity, origin, source entity, and runtime state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pickup {
+    /// Item definition and quantity category.
     pub item: ItemId,
+    /// World-space item origin in game units.
     pub origin: Vec3,
-    /// Position of the entity in the map's entity lump.
+    /// Position of the entity in the source map entity lump.
     pub entity: usize,
+    /// Current availability or respawn state.
     pub state: PickupState,
 }
 
+/// State change emitted after a successful pickup or respawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickupEvent {
+    /// A live player successfully gained an item.
     PickedUp {
-        /// Standalone [Pickups] uses a slice index; ECS uses a map lump index.
+        /// Standalone [`Pickups`] uses a slice index; ECS callers use a map lump index.
         pickup: usize,
+        /// Item that was collected.
         item: ItemId,
+        /// Entity-slot index of the player who collected it.
         player: usize,
     },
+    /// A pickup timer reached or passed its respawn timestamp.
     Respawned {
-        /// Standalone [Pickups] uses a slice index; ECS uses a map lump index.
+        /// Standalone [`Pickups`] uses a slice index; ECS callers use a map lump index.
         pickup: usize,
+        /// Item that became available again.
         item: ItemId,
     },
 }
 
+/// Standalone collection of map pickups and their runtime respawn state.
+///
+/// It can be constructed from a map entity lump and advanced with explicit
+/// millisecond timestamps.  The object does not use real-world time or audio
+/// devices, and it emits events for an ECS or client adapter to consume.
 #[derive(Clone, Debug, Default)]
 pub struct Pickups {
     items: Vec<Pickup>,
 }
 
 impl Pickups {
-    /// Instantiates the item entities of a map entity lump. Returns the number of
-    /// item-like classnames that are not supported, by classname.
+    /// Instantiates supported item entities from a map entity lump.
+    ///
+    /// Missing origins become [`qf_math::Vec3::ZERO`].  The returned map counts
+    /// unsupported classnames beginning with `weapon_`, `ammo_`, or `item_`,
+    /// while unrelated entity classnames are ignored.
     pub fn from_entities(lump: &[Entity]) -> (Self, BTreeMap<String, usize>) {
         let mut items = Vec::new();
         let mut unsupported = BTreeMap::new();
@@ -96,15 +126,20 @@ impl Pickups {
         (Self { items }, unsupported)
     }
 
+    /// Returns every supported pickup in map entity traversal order.
     pub fn all(&self) -> &[Pickup] {
         &self.items
     }
 
+    /// Returns the pickup at a standalone slice index, or `None` if absent.
     pub fn get(&self, index: usize) -> Option<&Pickup> {
         self.items.get(index)
     }
 
-    /// Makes pickups whose respawn time has come available again.
+    /// Makes due pickups available and returns one `Respawned` event per change.
+    ///
+    /// `now_ms` is an absolute caller-supplied simulation timestamp in
+    /// milliseconds; it is compared directly with each `RespawnAt` timestamp.
     pub fn update(&mut self, now_ms: u64) -> Vec<PickupEvent> {
         self.items
             .iter_mut()
@@ -114,9 +149,12 @@ impl Pickups {
             })
             .collect()
     }
-    /// Touch pass for one player: every available item overlapping the player is
-    /// applied and, when taken, starts its respawn timer. Items are visited in
-    /// lump order.
+    /// Runs one touch pass for one live player.
+    ///
+    /// Every available item whose bounds overlap the player's touch box is
+    /// considered in map/slice order.  An item only changes to
+    /// `RespawnAt(now_ms + def.respawn_ms)` when [`apply_item`] reports that
+    /// the player gained it.  Dead players collect nothing.
     pub fn touch(
         &mut self,
         now_ms: u64,
@@ -150,6 +188,10 @@ impl Pickups {
     }
 }
 
+/// Returns whether `classname` uses an item-like prefix.
+///
+/// This only identifies the implementation's item namespace; it does not mean
+/// the classname exists in [`crate::combat::items::ITEM_DEFS`].
 pub fn is_item_classname(classname: &str) -> bool {
     ["weapon_", "ammo_", "item_"]
         .iter()
@@ -196,6 +238,12 @@ pub fn respawn_if_due(
 
 /// Applies an item to individual player components; returns false when the
 /// player gains nothing, in which case the item stays in the world.
+///
+/// Weapon items call [`crate::combat::inventory::Inventory::pickup_weapon`],
+/// ammo items add the weapon's normal pickup amount, armor respects its tier
+/// ceilings, normal health items stop at 100, ignore-max health items can reach
+/// 200, and powerups gain the table's quantity plus one second.  The `stats`
+/// parameter is retained for the ECS-facing API and is not changed here.
 pub fn apply_item_parts(
     health: &mut f32,
     armor: &mut f32,

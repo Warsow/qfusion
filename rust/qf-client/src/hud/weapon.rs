@@ -1,7 +1,8 @@
 //! Weapon bar, current-weapon label and ammo counter.
 //!
-//! Pure drawing from a [`WeaponSnapshot`] taken from the local player's [`Inventory`]. The
-//! client feeds `WeaponSnapshot::from_inventory` from `Sim` once per frame, outside the sim.
+//! Pure drawing from a [`crate::hud::weapon::WeaponSnapshot`] taken from the local player's
+//! [`qf_sim::combat::Inventory`]. The client feeds
+//! [`crate::hud::weapon::WeaponSnapshot::from_inventory`] once per frame, outside the sim.
 use std::fmt::Write;
 
 use qf_sim::combat::{Inventory, WeaponId};
@@ -9,9 +10,17 @@ use qf_sim::combat::{Inventory, WeaponId};
 use crate::hud::layout::{self, ElementLayout, HudLayout};
 use qf_render::canvas::{Canvas, Rect, Screen, text_size};
 
+/// Ammunition count at or below which the fallback weapon HUD uses a low-ammo warning colour.
+///
+/// Weapons with `ammo_per_shot == 0` are free-use weapons and do not enter this low-ammo path.
 pub const LOW_AMMO: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
+/// Frame snapshot of a player's selected weapon and canonical owned-weapon slots.
+///
+/// The snapshot is presentation data copied from [`qf_sim::combat::Inventory`]; it does not expose or mutate
+/// inventory state. `slots` contains canonical weapon order and the remaining ammo associated
+/// with each owned weapon.
 pub struct WeaponSnapshot {
     /// Weapon being used (or switching to, if a switch is pending).
     pub selected: Option<WeaponId>,
@@ -20,6 +29,10 @@ pub struct WeaponSnapshot {
 }
 
 impl WeaponSnapshot {
+    /// Copies the pending-or-selected weapon and owned slots out of `inventory`.
+    ///
+    /// A pending weapon switch takes precedence over the currently selected weapon. Ownership
+    /// and ammo values come from [`qf_sim::combat::Inventory::owned`], in the inventory's canonical order.
     pub fn from_inventory(inventory: &Inventory) -> Self {
         Self {
             selected: inventory.pending().or(inventory.selected()),
@@ -27,13 +40,37 @@ impl WeaponSnapshot {
         }
     }
 
+    /// Returns the ammo count for the selected weapon, if it is present in [`Self::slots`].
+    ///
+    /// `None` means no weapon is selected or the selected weapon is absent from the snapshot's
+    /// owned list. It does not imply that the weapon is free to use.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use qf_client::hud::weapon::WeaponSnapshot;
+    /// use qf_sim::combat::WeaponId;
+    ///
+    /// let snapshot = WeaponSnapshot {
+    ///     selected: Some(WeaponId::RocketLauncher),
+    ///     slots: vec![(WeaponId::RocketLauncher, 10)],
+    /// };
+    /// assert_eq!(snapshot.selected_ammo(), Some(10));
+    /// ```
     pub fn selected_ammo(&self) -> Option<u32> {
         let selected = self.selected?;
         self.slots.iter().find(|(w, _)| *w == selected).map(|s| s.1)
     }
 }
 
+/// Fallback renderer for the selected weapon/ammo block and owned-weapon bar.
+///
+/// Drawing is passive: [`WeaponHud::draw`] emits canvas rectangles and text from
+/// [`WeaponHud::snapshot`] and the stored element layouts. It does not inspect or modify the
+/// simulation inventory. Narrow screens shrink the weapon bar so the bar remains within 8 logical
+/// pixels of each horizontal edge.
 pub struct WeaponHud {
+    /// Latest weapon snapshot copied from the local inventory, or `None` outside inventory state.
     pub snapshot: Option<WeaponSnapshot>,
     bar: ElementLayout,
     ammo: ElementLayout,
@@ -42,6 +79,7 @@ pub struct WeaponHud {
 impl WeaponHud {
     const PIXEL: f32 = 3.0;
 
+    /// Creates a renderer with no snapshot and the built-in weapon/ammo layouts.
     pub fn new() -> Self {
         Self {
             snapshot: None,
@@ -50,7 +88,11 @@ impl WeaponHud {
         }
     }
 
-    /// Approximate on-screen size of the ammo block (name + counter), in pixels.
+    /// Approximate viewport-pixel size of the selected-weapon name/ammo block.
+    ///
+    /// The calculation uses a 12-character name width, a 3-character ammo width, and the same
+    /// 3-pixel fallback unit used by [`WeaponHud::draw`]. Both layout and screen/DPI scale affect
+    /// the result.
     pub fn ammo_size(layout_scale: f32, screen_scale: f32) -> [f32; 2] {
         let pixel = Self::PIXEL * layout_scale * screen_scale;
         let name = text_size(12, pixel * 0.5);
@@ -58,7 +100,10 @@ impl WeaponHud {
         [name[0].max(ammo[0]), name[1] + pixel + ammo[1]]
     }
 
-    /// On-screen size of a bar with slots weapons, in pixels.
+    /// Approximate viewport-pixel size of a weapon bar containing `slots` cells.
+    ///
+    /// It includes one gap between adjacent cells and assumes the bar has not been narrowed to
+    /// fit a viewport. [`WeaponHud::draw`] may apply an additional width reduction.
     pub fn bar_size(slots: usize, layout_scale: f32, screen_scale: f32) -> [f32; 2] {
         let pixel = Self::PIXEL * layout_scale * screen_scale;
         let cell = Self::cell_size(pixel);
@@ -71,11 +116,20 @@ impl WeaponHud {
         [text[0] + pixel * 2.0, text[1] * 2.0 + pixel * 3.0]
     }
 
+    /// Applies the layout entries named [`crate::hud::layout::WEAPONS`] and
+    /// [`crate::hud::layout::AMMO`].
+    ///
+    /// This copies element enabled/anchor/scale/colour settings; it does not alter the snapshot.
     pub fn set_layout(&mut self, layout: &HudLayout) {
         self.bar = layout.get(layout::WEAPONS);
         self.ammo = layout.get(layout::AMMO);
     }
 
+    /// Appends selected-ammo and weapon-bar drawing commands to `canvas`.
+    ///
+    /// With no snapshot, no commands are appended. Otherwise each independently enabled element
+    /// is drawn with the supplied viewport size and DPI scale. A free-ammo weapon is shown as
+    /// `--`; ordinary counts at or below [`LOW_AMMO`] use red warning text.
     pub fn draw(&self, screen: &Screen, canvas: &mut Canvas) {
         let Some(snapshot) = &self.snapshot else {
             return;

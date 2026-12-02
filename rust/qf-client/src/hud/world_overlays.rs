@@ -1,4 +1,13 @@
-//! Pure HUD world-overlay helpers matching the legacy cgame drawing rules.
+//! World-and-minimap HUD overlay helpers matching legacy cgame presentation rules.
+//!
+//! This module separates pure projection/layout calculations from scripted HUD state. Minimap
+//! coordinates use world `x`/`y` for horizontal placement and world `z` for a clamped depth
+//! marker scale. Screen rectangles and names use viewport-pixel coordinates with the origin at
+//! the top-left. Teammate and pointed-player helpers consume world origins plus camera/view data
+//! and append only on-screen canvas commands.
+//!
+//! The helper types in this file are rendering inputs; callers should treat their slices and
+//! fields as the current frame's snapshot rather than mutable game state.
 
 #![allow(dead_code)]
 
@@ -8,73 +17,131 @@ use qf_math::{Mat4, Vec3};
 use qf_render::canvas::{Canvas, FontSpec, FontStyle, HAnchor, HudAlign, VAnchor};
 
 #[derive(Clone, Copy, Debug)]
+/// Current-frame player data needed to draw a minimap marker.
 pub struct MiniMapPlayer<'a> {
+    /// Player world-space origin; its `x`/`y` coordinates are projected into the minimap.
     pub origin: Vec3,
+    /// Legacy team constant used to select Alpha/Beta/neutral marker colour.
     pub team: i32,
+    /// Whether this is the local/self player, which adds the downward self-arrow.
     pub is_self: bool,
+    /// Player name, including optional color tokens that are stripped before screen text.
     pub name: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Current-frame world item data needed to draw a minimap pickup icon.
 pub struct MiniMapItem<'a> {
+    /// Item world-space origin projected onto the minimap.
     pub origin: Vec3,
+    /// Asset shader/path for the item icon.
     pub icon: &'a str,
+    /// Short name shown when item-name labels are enabled.
     pub short_name: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Current-frame arbitrary world icon data for the minimap.
 pub struct MiniMapIcon<'a> {
+    /// World-space origin projected onto the minimap.
     pub origin: Vec3,
+    /// Asset shader/path for the icon.
     pub shader: &'a str,
+    /// Logical icon size multiplied by the 600-pixel reference-height scale.
     pub size: f32,
+    /// RGBA icon colour with normalized components.
     pub color: [f32; 4],
 }
 
+/// Complete parameters for one minimap draw call.
+///
+/// World bounds are squared in `x`/`y` before projection. Positions and
+/// dimensions are in viewport pixels; labels and markers scale with video
+/// height. The draw function emits nothing if `has_minimap_texture` is false.
 pub struct MiniMapParams<'a> {
+    /// Map identifier used as `minimaps/{map_name}`.
     pub map_name: &'a str,
+    /// Lower world-space bounds before square expansion.
     pub world_mins: Vec3,
+    /// Upper world-space bounds before square expansion.
     pub world_maxs: Vec3,
+    /// Minimap anchor base x position in viewport pixels.
     pub x: f32,
+    /// Minimap anchor base y position in viewport pixels.
     pub y: f32,
+    /// Width of the minimap rectangle in viewport pixels.
     pub w: f32,
+    /// Height of the minimap rectangle in viewport pixels.
     pub h: f32,
+    /// Alignment used to place the minimap box.
     pub align: HudAlign,
+    /// Base texture/minimap RGBA colour with normalized components.
     pub color: [f32; 4],
+    /// Current viewport width in pixels.
     pub vid_width: f32,
+    /// Current viewport height in pixels.
     pub vid_height: f32,
+    /// Font family used for player and item labels.
     pub font_family: &'a str,
+    /// Whether cleaned player names are drawn beside player markers.
     pub draw_player_names: bool,
+    /// Whether item short names are drawn beside item icons.
     pub draw_item_names: bool,
+    /// Player markers for the current frame.
     pub players: &'a [MiniMapPlayer<'a>],
+    /// Pickup items for the current frame.
     pub items: &'a [MiniMapItem<'a>],
+    /// Arbitrary world icons for the current frame.
     pub icons: &'a [MiniMapIcon<'a>],
+    /// Alpha/Beta team marker colours, in that order.
     pub team_colors: [[f32; 4]; 2],
+    /// Whether a `minimaps/{map_name}` texture exists and may be drawn.
     pub has_minimap_texture: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
+/// One teammate used for world-space screen indicator placement.
 pub struct TeammateMarker {
+    /// Teammate origin in world units; indicators use a head point 56 units above it.
     pub origin: Vec3,
+    /// Whether this teammate is carrying the bomb/objective.
     pub is_carrier: bool,
+    /// Whether the teammate is hidden by world geometry in the trace used by the caller.
     pub occluded: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Candidate player for pointed-player ray/box selection.
 pub struct PointedPlayer {
+    /// HUD entity/player ID returned on a successful hit.
     pub id: i32,
+    /// Player origin in world units.
     pub origin: Vec3,
+    /// Whether this candidate is alive and eligible for selection.
     pub alive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Projection of one world point into a square minimap and normalized world depth.
 pub struct MiniMapProjection {
+    /// Squared world bounds used for the projection.
     pub mins: Vec3,
+    /// Squared upper world bounds used for the projection.
     pub maxs: Vec3,
+    /// Horizontal screen offset in the minimap rectangle, from left to right.
     pub x: f32,
+    /// Vertical screen offset in the minimap rectangle, top relative to north; y increases downward.
     pub y: f32,
+    /// Normalized height fraction in `0.0..=1.0`, from the projected Z bounds.
     pub z: f32,
 }
 
+/// Expands world `x`/`y` bounds to a square and ensures a non-degenerate Z range.
+///
+/// The side with the smaller horizontal span is padded equally on both bounds. `x` and `y` then
+/// have the same span, preserving map aspect rather than stretching points. If an axis span is
+/// less than `1.0` world unit, it is replaced with a span centred on the original midpoint.
+/// The Z axis receives the same minimum-span normalization.
 pub fn square_minimap_bounds(world_mins: Vec3, world_maxs: Vec3) -> (Vec3, Vec3) {
     let mut mins = world_mins;
     let mut maxs = world_maxs;
@@ -107,6 +174,29 @@ pub fn square_minimap_bounds(world_mins: Vec3, world_maxs: Vec3) -> (Vec3, Vec3)
     (mins, maxs)
 }
 
+/// Projects a world point into a `w` by `h` minimap rectangle.
+///
+/// The world bounds are squared with [`square_minimap_bounds`] first. X increases from left to
+/// right, Y is inverted from world Y so it increases downward in screen space, and Z is clamped
+/// to `0.0..=1.0`. The returned `mins`/`maxs` describe the squared bounds actually used.
+///
+/// # Examples
+///
+/// ```rust
+/// use qf_client::hud::world_overlays::minimap_project;
+/// use qf_math::Vec3;
+///
+/// let projected = minimap_project(
+///     Vec3::new(50.0, 25.0, 50.0),
+///     Vec3::ZERO,
+///     Vec3::new(100.0, 50.0, 100.0),
+///     200.0,
+///     100.0,
+/// );
+/// assert_eq!(projected.x, 100.0);
+/// assert_eq!(projected.y, 50.0);
+/// assert_eq!(projected.z, 0.5);
+/// ```
 pub fn minimap_project(
     p: Vec3,
     world_mins: Vec3,
@@ -127,6 +217,13 @@ pub fn minimap_project(
     }
 }
 
+/// Draws a minimap texture and optional player/item/icon overlays.
+///
+/// With no minimap texture the function returns before appending any command. Otherwise it
+/// places the texture with `params.align`, projects every supplied origin through the same
+/// square world bounds, scales names/icons by `vid_height / 600.0`, and strips Quake-style colour
+/// tokens from labels. Player markers use Alpha/Beta team colors or neutral white and include a
+/// yellow arrow for `is_self`.
 pub fn draw_minimap(canvas: &mut Canvas, params: MiniMapParams<'_>) {
     if !params.has_minimap_texture {
         return;
@@ -237,6 +334,14 @@ pub fn draw_minimap(canvas: &mut Canvas, params: MiniMapParams<'_>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Projects teammates onto the screen and appends carrier/teammate indicators.
+///
+/// `mode == 1` shows only occluded teammates; `mode == 2` shows all eligible teammates. Any other
+/// mode is a no-op. Eligible origins are tested at a head point 56 world units above
+/// `teammate.origin`, must lie in front of the eye along `forward`, must be inside the supplied
+/// view-projection clip volume, and must project within the viewport. Icons are
+/// `18 * vid_height / 600` pixels and are clamped inside the viewport so the full box remains on
+/// screen.
 pub fn draw_teammates(
     canvas: &mut Canvas,
     mvp: Mat4,
@@ -311,6 +416,13 @@ fn ray_aabb(eye: Vec3, direction: Vec3, mins: Vec3, maxs: Vec3) -> Option<f32> {
     Some(near)
 }
 
+/// Returns the closest alive candidate intersected by the forward ray and accepted by line of sight.
+///
+/// `forward` is normalized before use. Each candidate is tested against a fixed axis-aligned
+/// box centred on `origin`: half-width/half-depth `16` and vertical range `-24..=40`. The
+/// `line_of_sight` callback receives the eye and the first ray/box intersection point and must
+/// return `true` for unobstructed candidates. The result is the candidate ID with the smallest
+/// intersection distance; dead candidates and zero/degenerate forward vectors are ignored.
 pub fn find_pointed_player<F>(
     eye: Vec3,
     forward: Vec3,

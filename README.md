@@ -19,7 +19,7 @@ Quick start from the repository root (against a local Warsow 2.1 installation):
 cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3"
 ```
 
-Spawn a stationary opposing player in Bomb and Defuse mode:
+Spawn an opposing player with no AI in Bomb and Defuse mode:
 
 ```sh
 cargo run -p qf-client --release -- "C:\Program Files (x86)\Warsow 2.1\basewsw\map_wbomb1.pk3" --enemy

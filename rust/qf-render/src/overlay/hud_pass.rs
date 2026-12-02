@@ -1,3 +1,17 @@
+//! Batched GPU rendering for 2D HUD quads, text, rectangles, and shader materials.
+//!
+//! [`crate::overlay::HudPass`] prepares a [`crate::canvas::Canvas`] into contiguous vertex
+//! ranges grouped by blend mode and texture.  Repeated/unchanged frames reuse the previous
+//! uploads and screen-size uniform; changed canvas commands rebuild the batch list.
+//! Material shaders are resolved for the current `time`, and missing images are
+//! represented only by the HUD pass fallback paths.
+//!
+//! Vertex positions and screen sizes are in logical canvas pixels.  The pass owns a
+//! white 1x1 texture, a font atlas, material texture caches, pipelines, and a growable
+//! dynamic vertex buffer.  Call [`crate::overlay::HudPass::prepare`] first, then
+//! [`crate::overlay::HudPass::render_onto`] or [`crate::overlay::HudPass::draw`] inside a
+//! compatible render pass.
+
 #![allow(dead_code, clippy::too_many_arguments)]
 
 use bytemuck::{Pod, Zeroable};
@@ -35,6 +49,16 @@ struct HudBatch {
     texture: HudTextureKey,
 }
 
+/// GPU pass for batched 2D HUD content.
+///
+/// The pass owns a white texture, font atlas, shader-material cache, blend-keyed
+/// pipelines, and a growable vertex buffer.  It does not own the canvas or target
+/// texture.  Preparation is incremental and avoids re-uploading identical vertex bytes
+/// or unchanged logical screen size.
+///
+/// `prepare` resolves pictures/text/shader stages and writes staging-belt uploads.
+/// `draw` assumes the prepared vertex buffer and bind groups are current and emits the
+/// batched ranges; it does not begin a render pass or submit commands.
 pub struct HudPass {
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
@@ -63,6 +87,12 @@ pub struct HudPass {
 impl HudPass {
     const INITIAL_CAPACITY: usize = 4096;
 
+    /// Creates the HUD shader, screen uniform, font/white textures, and material cache.
+    ///
+    /// `format` must be the color format used for later overlay targets.  `assets`
+    /// supplies shader scripts and image resolution.  The pass begins with capacity for
+    /// 4096 vertices and grows its vertex buffer to the next power of two when a frame
+    /// exceeds that count.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -358,6 +388,17 @@ impl HudPass {
         key
     }
 
+    /// Builds and optionally uploads one frame of HUD batches.
+    ///
+    /// `canvas` supplies pictures, proportional bars, scoreboard numbers, text, and
+    /// rectangles.  `size` is the logical `[width, height]` of the HUD and `time` is used
+    /// for shader UV/animation evaluation in seconds.  `device`/`queue` create or upload
+    /// material/font textures, while `belt`/`encoder` stage vertex and screen uploads.
+    ///
+    /// Returns `false` when there are no drawable vertices.  Returns `true` when the
+    /// prepared vertex buffer and current pipelines/batches are ready for `draw`.
+    /// Unchanged command lists and rectangles can reuse vertices unless the logical size
+    /// changed.  This method does not begin or submit a render pass.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -619,6 +660,12 @@ impl HudPass {
 
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
+    /// Prepares and draws the HUD into `target`.
+    ///
+    /// It calls [`crate::overlay::HudPass::prepare`] with `canvas`, `size`, and `time`, then opens a
+    /// load/store render pass with no depth attachment if there are visible vertices.
+    /// `format` must match `target`, and `belt`/`encoder` follow the staging submission
+    /// rules of the caller.  The method does not submit `encoder`.
     pub fn render_onto(
         &mut self,
         device: &wgpu::Device,
@@ -652,6 +699,13 @@ impl HudPass {
         });
         self.draw(&mut pass);
     }
+    /// Emits all prepared HUD batches into `pass`.
+    ///
+    /// Call only after a successful [`crate::overlay::HudPass::prepare`] or
+    /// [`crate::overlay::HudPass::render_onto`] has
+    /// prepared the batch list.  The pass must match the target format and allow the
+    /// screen bind group, vertex layout, blend pipelines, and texture bind groups used
+    /// by this pass.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));

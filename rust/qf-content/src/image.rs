@@ -1,4 +1,23 @@
-//! GPU-independent image decoding (tga/jpg/png) and mip chain generation.
+//! GPU-independent image decoding and mip-chain generation.
+//!
+//! This module resolves shader-style texture names through a [`crate::vfs::Vfs`],
+//! decodes CPU RGBA pixels, and creates CPU mip chains. It does not upload pixels
+//! or retain GPU resources; renderer code owns those representations.
+//!
+//! Image lookup recognizes TGA, JPG, PNG, and KTX names and uses legacy extension
+//! precedence of `tga`, `jpg`, `png`, then `ktx`. KTX1 files may contain stored
+//! mips; for formats or chains that are incomplete, a 2x2 CPU reduction is used.
+//! Warsow sky-side aliases such as `_ft` and `_px` are also considered.
+//!
+//! # Example
+//! ```rust
+//! use qf_content::image::Rgba8Image;
+//!
+//! let image = Rgba8Image::solid([12, 34, 56, 255]);
+//! assert_eq!((image.width, image.height), (1, 1));
+//! assert_eq!(image.pixels, [12, 34, 56, 255]);
+//! assert!(image.mip_chain().into_iter().all(|level| level.width == 1));
+//! ```
 
 use std::fmt;
 
@@ -7,17 +26,30 @@ use super::vfs::Vfs;
 /// Extensions tried, in legacy order, when a texture name has none or a missing one.
 const EXTENSIONS: [&str; 4] = ["tga", "jpg", "png", "ktx"];
 
+/// CPU-owned RGBA image in tightly packed, top-row-first storage.
+///
+/// Decoding and construction helpers populate `pixels` as exactly
+/// `width * height * 4` bytes in row-major order. Direct public construction
+/// can bypass that representation; methods that index pixels assume this layout.
+/// The value is independent of a VFS or GPU texture, so callers may retain or
+/// copy it after mount state changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rgba8Image {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
-    /// Tightly packed RGBA, row-major, top row first.
+    /// Tightly packed RGBA bytes, row-major, top row first.
     pub pixels: Vec<u8>,
 }
 
+/// Error returned while resolving or decoding an image.
 #[derive(Debug)]
 pub enum ImageError {
+    /// The requested texture name and extension candidates did not exist.
     NotFound(String),
+    /// The image could not be read or decoded. The payload contains decoder
+    /// context or a VFS error string.
     Decode(String),
 }
 
@@ -33,12 +65,31 @@ impl fmt::Display for ImageError {
 impl std::error::Error for ImageError {}
 
 impl Rgba8Image {
+    /// Decodes encoded image bytes without caller-provided format hints.
+    ///
+    /// KTX data is recognized by its magic bytes. Otherwise the `image` crate
+    /// content sniffer selects the format. TGA fallback is not generally
+    /// available without an extension hint because TGA has no reliable magic,
+    /// so callers loading named TGA content should prefer [`Rgba8Image::decode_hint`].
+    ///
+    /// # Errors
+    /// Returns [`ImageError::Decode`] when no supported format can decode the
+    /// bytes.
     pub fn decode(data: &[u8]) -> Result<Self, ImageError> {
         Self::decode_hint(data, None)
     }
 
-    /// Decodes with the format taken from a file extension when known; TGA has no magic
-    /// number, so content sniffing alone cannot identify it.
+    /// Decodes encoded bytes, preferring a caller-provided file extension.
+    ///
+    /// KTX is selected when the data has the KTX1 magic or `ext` is
+    /// case-insensitively `ktx`. Otherwise known extensions are passed to the
+    /// image decoder. TGA has no reliable magic: an extension hint permits
+    /// decoding stock TGA files through the minimal TGA fallback, including
+    /// 24-bit data with a legacy alpha descriptor.
+    ///
+    /// # Errors
+    /// Returns [`ImageError::Decode`] for unsupported, truncated, or malformed
+    /// image bytes.
     pub fn decode_hint(data: &[u8], ext: Option<&str>) -> Result<Self, ImageError> {
         profiling::scope!("Rgba8Image::decode_hint");
         tracing::debug!(bytes = data.len(), extension = ext, "decoding image");
@@ -82,7 +133,14 @@ impl Rgba8Image {
         Ok(decode_ktx_levels(data)?.swap_remove(0))
     }
 
-    /// Solid-colour checkerboard used where an asset is missing.
+    /// Builds a magenta/dark-grey checkerboard for missing-texture fallbacks.
+    ///
+    /// Cells are square regions of `cell` pixels on each axis. The result is
+    /// tightly packed RGBA, top row first.
+    ///
+    /// # Panics
+    /// Panics if `cell` is zero because the coordinate-to-cell calculation
+    /// divides by `cell`.
     pub fn checker(size: u32, cell: u32) -> Self {
         let mut pixels = Vec::with_capacity((size * size * 4) as usize);
         for y in 0..size {
@@ -102,6 +160,9 @@ impl Rgba8Image {
         }
     }
 
+    /// Creates a 1x1 image owned by the caller.
+    ///
+    /// The supplied four-channel value is copied into the single RGBA pixel.
     pub fn solid(rgba: [u8; 4]) -> Self {
         Self {
             width: 1,
@@ -110,7 +171,11 @@ impl Rgba8Image {
         }
     }
 
-    /// Full mip chain down to 1x1, starting with `self`; each level is a 2x2 box filter.
+    /// Generates a full CPU mip chain down to 1x1.
+    ///
+    /// The first level is a clone of `self`. Every smaller level is an RGBA
+    /// 2x2 box average, with out-of-bounds coordinates clamped for odd or
+    /// non-square dimensions. Width and height independently stop at one.
     pub fn mip_chain(&self) -> Vec<Rgba8Image> {
         profiling::scope!("Rgba8Image::mip_chain");
         tracing::debug!(
@@ -158,12 +223,27 @@ impl Rgba8Image {
         }
     }
 
+    /// Reports whether any pixel has an alpha value other than 255.
+    ///
+    /// A 1x1 or larger image with all pixels at full opacity returns `false`.
+    /// This method assumes the pixel slice is correctly sized; malformed public
+    /// constructions may make its result reflect only the available complete
+    /// 4-byte chunks.
     pub fn has_alpha(&self) -> bool {
         self.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
     }
 }
 
-/// Resolves a shader-style texture name (with or without extension) to a VFS path.
+/// Resolves a shader-style texture name to an existing VFS path.
+///
+/// Backslashes in `name` are converted to `/`. If the name already ends in
+/// `tga`, `jpg`, `png`, or `ktx` and that exact VFS entry exists, it wins.
+/// Otherwise the recognized suffix is removed and candidates are tried against
+/// the original stem, then Warsow sky-side aliases, in `tga`, `jpg`, `png`,
+/// `ktx` order. Known sky pairs include `_ft/_px`, `_bk/_nx`, `_lf/_py`,
+/// `_rt/_ny`, `_up/_pz`, and `_dn/_nz`.
+///
+/// Returns `None` without reading file data or checking an engine builtin.
 pub fn find_image(vfs: &Vfs, name: &str) -> Option<String> {
     let name = name.replace('\\', "/");
     let stem = match name.rsplit_once('.') {
@@ -209,8 +289,12 @@ fn sky_suffix_aliases(stem: &str) -> Vec<String> {
         .collect()
 }
 
-/// Engine-provided images referenced by shaders: `$whiteimage`/`*white`, `$blackimage`/`*black`
-/// and `$greyimage`/`*grey`.
+/// Creates an engine-provided solid image referenced by shader names.
+///
+/// `$whiteimage` and `*white` produce opaque white, `$blackimage` and `*black`
+/// produce opaque black, and `$greyimage`, `$grayimage`, `*grey`, and `*gray`
+/// produce opaque medium grey. Names are compared ASCII-case-insensitively.
+/// Other names return `None`.
 pub fn builtin_image(name: &str) -> Option<Rgba8Image> {
     let rgb = match name.to_ascii_lowercase().as_str() {
         "$whiteimage" | "*white" => 255,
@@ -221,6 +305,16 @@ pub fn builtin_image(name: &str) -> Option<Rgba8Image> {
     Some(Rgba8Image::solid([rgb, rgb, rgb, 255]))
 }
 
+/// Resolves and decodes one image to CPU RGBA.
+///
+/// Engine builtin names are handled without VFS access. Otherwise
+/// [`find_image`] selects a path, the VFS supplies encoded bytes, and
+/// [`Rgba8Image::decode_hint`] uses the resolved extension. KTX and recognized
+/// TGA/JPG/PNG formats are supported.
+///
+/// # Errors
+/// Returns [`ImageError::NotFound`] if no candidate VFS path exists, or
+/// [`ImageError::Decode`] for VFS read failures or image decode failures.
 pub fn load_image(vfs: &Vfs, name: &str) -> Result<Rgba8Image, ImageError> {
     profiling::scope!("load_image");
     tracing::debug!(name, "loading image");
@@ -254,8 +348,17 @@ fn read_image(vfs: &Vfs, name: &str) -> Result<(String, Vec<u8>), ImageError> {
     Ok((path, data))
 }
 
-/// Loads an image with its full mip chain: the levels stored in a KTX file when they form a
-/// complete chain down to 1x1, otherwise a CPU generated chain.
+/// Resolves and loads an image with a complete CPU mip chain.
+///
+/// Builtin images use a CPU chain. KTX files use their stored levels only when
+/// they contain more than one level, every level matches the half-size geometry
+/// of level zero, and the final level is 1x1; otherwise the first KTX level is
+/// reduced through [`Rgba8Image::mip_chain`]. Non-KTX images are decoded by the
+/// resolved extension and reduced similarly.
+///
+/// # Errors
+/// Propagates [`ImageError::NotFound`] or [`ImageError::Decode`] from name
+/// resolution and image decoding.
 pub fn load_mip_chain(vfs: &Vfs, name: &str) -> Result<Vec<Rgba8Image>, ImageError> {
     profiling::scope!("load_mip_chain");
     tracing::debug!(name, "loading image mip chain");
@@ -311,7 +414,19 @@ pub fn load_mip_chain(vfs: &Vfs, name: &str) -> Result<Vec<Rgba8Image>, ImageErr
 
 const KTX_MAGIC: [u8; 12] = *b"\xABKTX 11\xBB\r\n\x1A\n";
 
-/// Decodes every mip level stored in a KTX1 file (at least the first).
+/// Decodes every usable mip level stored in a KTX1 file.
+///
+/// The data must begin with the KTX1 magic and use little-endian metadata.
+/// The decoder supports uncompressed 8-bit luminance, alpha, RGB(A), and
+/// BGR(A), plus ETC1/2 and BC1-3 block formats listed in the implementation.
+/// Cube, 3D, array, and big-endian containers are rejected. Dimensions must be
+/// non-zero and at most 16384 on each axis. A truncated lower mip may stop the
+/// chain after the already decoded levels, while a truncated or undecodable
+/// first mip returns an error.
+///
+/// # Errors
+/// Returns [`ImageError::Decode`] with a `ktx:` prefix for bad headers,
+/// unsupported layouts/formats, bad dimensions, or truncated first-level data.
 pub fn decode_ktx_levels(data: &[u8]) -> Result<Vec<Rgba8Image>, ImageError> {
     let err = |m: &str| ImageError::Decode(format!("ktx: {m}"));
     if data.len() < 64 || data[..12] != KTX_MAGIC {
@@ -440,6 +555,14 @@ fn decode_uncompressed(
 
 /// Minimal TGA reader (types 2/3 raw, 10/11 RLE; 8, 24 and 32 bpp) that ignores the
 /// descriptor's alpha-bit count, which some stock assets set on 24-bit data.
+///
+/// The reader returns top-row-first RGBA. 8-bit files become opaque greyscale,
+/// 24-bit files become opaque RGB, and 32-bit files preserve BGRA bytes as RGBA.
+/// It supports raw and RLE packet encodings and bottom/top TGA origin bits.
+///
+/// # Errors
+/// Returns [`ImageError::Decode`] with a `tga:` prefix for truncated headers or
+/// payloads, unsupported image types/depth combinations, or zero dimensions.
 pub fn decode_tga(data: &[u8]) -> Result<Rgba8Image, ImageError> {
     let err = |m: &str| ImageError::Decode(format!("tga: {m}"));
     if data.len() < 18 {

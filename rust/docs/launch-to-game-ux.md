@@ -363,10 +363,12 @@ loadout includes Preferred Carrier, and `can_shoot` gates firing by phase and
 spectator state. The fallback pre-round label is `ROUND <round> - GET READY`.
 
 Remaining gaps are presentation/network rather than the local host rules:
-`--enemy` is stationary, there is no remote network session or base update/intro,
-there is no carrier backpack model or authoritative player-list `is_carrier`
-flag, and postmatch remains on the map until quit. The Rust menu implementation
-is immediate-mode rather than base C/C++ QML.
+`--enemy` is a standard opposing player slot with neutral input and no AI; it
+receives normal movement, collision, and weapon knockback but does not navigate or
+fire by itself. There is no remote network session or base update/intro, no carrier
+backpack model or authoritative player-list `is_carrier` flag, and postmatch
+remains on the map until quit. The Rust menu implementation is immediate-mode
+rather than base C/C++ QML.
 
 The existing `ClientSession`/`SessionSnapshot` seam carries local match,
 roster, spectator, HUD, and lobby state for a future network-backed outer client

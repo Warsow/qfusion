@@ -1,3 +1,17 @@
+//! Replays recorded movement commands through `pmove` against supplied collision geometry.
+//!
+//! Replay always starts from the `Recording::initial` state and resets
+//! [`crate::movement::pmove::PmType`] to normal for every tick.
+//! [`crate::recording::replay`] uses the
+//! recording's touch-hook setting; when trigger processing was enabled, entity observations
+//! are restored from the recording because this module has no entity world.
+//! [`crate::recording::replay_per_step`]
+//! instead installs the previous recorded tick result before every tick after tick zero, so
+//! each tick can be compared independently of accumulated replay drift.
+//!
+//! None of these functions verify [`crate::recording::MapIdentity::matches`]; callers loading a recording
+//! should check the BSP bytes against the recorded identity before replay.
+
 use crate::movement::pmove::{
     PmType, PmoveRules, PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext, pmove,
     pmove_with_touch,
@@ -19,7 +33,13 @@ impl PmoveTouch for NoTouch {
     }
 }
 
-/// Replays the commands of a recording through the movement code without map entities,
+/// Replays all recording commands through `pmove` against `world`.
+///
+/// The replay begins at the recording's initial state and carries movement state from one tick
+/// to the next. If `recording.touch_hook` is true, it runs `pmove_with_touch` through a
+/// no-op trigger hook; if false, it runs `pmove` directly. Map-trigger ticks apply their
+/// recorded movement-visible state and restore the recorded event/touch lists. The returned
+/// vector has one [`crate::recording::TickResult`] per input tick, in recording order.
 pub fn replay<W: PmoveWorld>(
     world: &W,
     rules: &PmoveRules,
@@ -28,8 +48,11 @@ pub fn replay<W: PmoveWorld>(
     replay_with(world, rules, recording, |_| {})
 }
 
+/// Replays as [`crate::recording::replay`] while calling `before_tick` immediately before each tick.
 ///
-/// Like [`replay`] but calls the closure with the tick index ahead of each tick.
+/// `before_tick` receives the zero-based tick index before replay state is advanced or
+/// trigger/per-step state is applied. It is useful for logging traces or snapshots keyed to
+/// the exact replay position. No state is returned through the closure.
 pub fn replay_with<W: PmoveWorld>(
     world: &W,
     rules: &PmoveRules,
@@ -39,8 +62,13 @@ pub fn replay_with<W: PmoveWorld>(
     replay_impl(world, rules, recording, false, before_tick)
 }
 
-/// Like [`replay_with`] but restarts every tick from the previous recorded state, so each
-/// step is judged on its own (matching `qf-movecmp --per-step`).
+/// Replays every tick independently of accumulated replay drift.
+///
+/// Before tick zero the replay starts at the recording's initial state. Immediately before
+/// every later tick, [`crate::recording::apply_recorded`] installs the previous tick's recorded movement state.
+/// Thus each tick is run from the preceding recorded state rather than the state produced by
+/// replay. `before_tick` is called before that per-step state replacement and has the same
+/// zero-based semantics as [`crate::recording::replay_with`].
 pub fn replay_per_step<W: PmoveWorld>(
     world: &W,
     rules: &PmoveRules,
@@ -83,7 +111,13 @@ fn replay_impl<W: PmoveWorld>(
     out
 }
 
-/// Overwrites the movement-visible state with a recorded tick result.
+/// Overwrites movement-visible fields in `state` with a recorded tick result.
+///
+/// This copies origin, velocity, movement flags, `pm_time`, view height, vertical max bound,
+/// and delta angles. It does not copy grounded/water/ladder/step observations directly:
+/// ground state is represented by the copied flags, while the other observations are fields
+/// of [`crate::recording::TickResult`] rather than persistent
+/// [`crate::movement::pmove::PmoveState`] fields.
 pub fn apply_recorded(state: &mut PmoveState, recorded: &TickResult) {
     state.origin = recorded.origin;
     state.velocity = recorded.velocity;

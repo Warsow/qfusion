@@ -3,8 +3,21 @@ use super::format::*;
 use super::patch;
 
 impl Bsp {
-    /// Triangle mesh of a model (0 = world): planar and trisurf faces, plus
-    /// patches tessellated at the legacy default `r_subdivisions`.
+    /// Builds a CPU triangle mesh for one decoded BSP model.
+    ///
+    /// Model `0` is the world model.  Other indices select inline model/submodel
+    /// ranges.  Planar and triangle-surface faces are copied with their vertex
+    /// colors and element triangles.  Bezier patch faces are tessellated with
+    /// [`crate::bsp::patch::RENDER_SUBDIVISIONS`] and grouped by compiler LOD
+    /// bounds to avoid neighboring patch cracks.
+    ///
+    /// The returned arrays use world-space BSP coordinates.  Lightmap UVs are
+    /// in the packed style-0 atlas; `[-1.0, -1.0]` means no lightmap.  For each
+    /// triangle, `triangle_shaders[i]` is the source shader index.
+    ///
+    /// Flare, foliage, unsupported face types, and invalid patch control grids
+    /// are not emitted and increment [`crate::bsp::WorldMesh::skipped_faces`].
+    /// Invalid model indices return [`crate::bsp::BspError::IndexOutOfRange`].
     pub fn model_mesh(&self, model: usize) -> Result<WorldMesh, BspError> {
         profiling::scope!("Bsp::model_mesh");
         tracing::debug!(model, "building BSP model mesh");
@@ -89,23 +102,39 @@ impl Bsp {
         Ok(mesh)
     }
 }
+/// CPU-side triangle mesh assembled from a BSP model.
+///
+/// Vertex attributes are stored in parallel arrays, with triangle indices and
+/// one source shader index per emitted triangle.
 #[derive(Debug, Default, Clone)]
 pub struct WorldMesh {
+    /// Triangle vertex positions in BSP world units.
     pub positions: Vec<[f32; 3]>,
+    /// Per-vertex normals in BSP coordinates, normalized for tessellated patches.
     pub normals: Vec<[f32; 3]>,
+    /// Per-vertex diffuse texture UVs.
     pub uvs: Vec<[f32; 2]>,
-    /// Atlas lightmap coordinates; `[-1, -1]` where the surface has no lightmap.
+    /// Per-vertex lightmap atlas UVs; `[-1.0, -1.0]` has no lightmap.
     pub lm_uvs: Vec<[f32; 2]>,
+    /// Per-vertex RGBA8 vertex colors.
     pub colors: Vec<[u8; 4]>,
+    /// Index buffer in triangles; every consecutive three indices form one triangle.
     pub indices: Vec<u32>,
-    /// Shader reference index per triangle.
+    /// Source shader index for each triangle.
+    ///
+    /// Its length is `indices.len() / 3` for a normally assembled mesh.
     pub triangle_shaders: Vec<u32>,
+    /// Number of faces skipped because they are unsupported or malformed for rendering.
     pub skipped_faces: usize,
-    /// Triangles that came from tessellated patches.
+    /// Number of triangles produced by tessellating Bezier patch faces.
     pub patch_triangles: usize,
 }
 
 impl WorldMesh {
+    /// Computes the axis-aligned bounds of all emitted positions.
+    ///
+    /// Returns `None` when [`crate::bsp::WorldMesh::positions`] is empty.  The lower and
+    /// upper arrays are inclusive per-axis minima and maxima.
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         let mut it = self.positions.iter();
         let first = *it.next()?;
@@ -118,6 +147,26 @@ impl WorldMesh {
         }))
     }
 
+    /// Writes a minimal Wavefront OBJ with emitted positions and triangle faces.
+    ///
+    /// Normals, UVs, colors, shaders, and lightmaps are omitted.  Vertices are
+    /// emitted in source-array order and OBJ vertex indices are one-based.
+    /// The function does not use an external file or return an I/O error.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use qf_content::bsp::WorldMesh;
+    ///
+    /// let mut mesh = WorldMesh::default();
+    /// mesh.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    /// mesh.indices = vec![0, 1, 2];
+    ///
+    /// assert_eq!(mesh.bounds(), Some(([0.0, 0.0, 0.0], [1.0, 1.0, 0.0])));
+    /// let obj = mesh.to_obj();
+    /// assert!(obj.contains("v 0 0 0"));
+    /// assert!(obj.contains("f 1 2 3"));
+    /// ```
     pub fn to_obj(&self) -> String {
         use std::fmt::Write;
         let mut s = String::new();

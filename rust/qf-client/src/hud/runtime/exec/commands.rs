@@ -1,3 +1,10 @@
+//! Specialized drawing implementations for HUD executor statements.
+//!
+//! These helpers implement clock, obituary, award, key, weapon, and 3D model
+//! presentation after the main statement evaluator has parsed and scaled their
+//! arguments. They append to a [`qf_render::canvas::Canvas`] or read their
+//! visibility and values from
+//! [`HudEnv`](crate::hud::runtime::env::HudEnv).
 use qf_content::hud::ast::NumExpr;
 use qf_content::hud::constants::MATCH_STATE_PLAYTIME;
 use qf_content::items;
@@ -9,6 +16,11 @@ use super::super::widgets::{self};
 use super::cursor::{anchor_h, custom_weapon_icon};
 
 impl super::eval::HudExecutor {
+    /// Draws one image selected from a numeric range.
+    ///
+    /// `val` is clamped to `min..=max`; a maximum not greater than minimum gives
+    /// a zero fraction. The fraction interpolates `first_img..=last_img`, rounds
+    /// to an integer image number, and replaces every `##` in `pattern`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_pic_var(
         &self,
@@ -38,6 +50,12 @@ impl super::eval::HudExecutor {
         self.aligned_pic(&name, env, canvas, [0.0, 0.0, 1.0, 1.0], 0.0);
     }
 
+    /// Adds match-clock or race-clock text and an optional respawn suffix.
+    ///
+    /// No command is added when timers are disabled or the match state is later
+    /// than playtime. Normal clocks use `MM:SS`; race clocks append a tenth-
+    /// second digit. Negative clocks become zero, and positive respawn time adds
+    /// `R:<seconds>` with seconds rounded up.
     pub(super) fn draw_clock(&self, env: &HudEnv, canvas: &mut Canvas) {
         if env.toggles.show_timer == 0 || env.match_state > MATCH_STATE_PLAYTIME {
             return;
@@ -63,6 +81,12 @@ impl super::eval::HudExecutor {
         self.aligned_text(canvas, text, false, self.state.color);
     }
 
+    /// Adds recent obituaries in newest-first lines.
+    ///
+    /// This is visible only when `show_obituaries` is enabled. Each line contains
+    /// an attacker label, the weapon icon when available, and a victim label,
+    /// with colors selected from their team IDs. A missing attacker is `"WORLD"`.
+    /// Font size and viewport-height scaling determine icon and line dimensions.
     pub(super) fn draw_obituaries(
         &self,
         env: &HudEnv,
@@ -125,6 +149,7 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds the most recently recorded award when award display is enabled.
     pub(super) fn draw_awards(&self, env: &HudEnv, canvas: &mut Canvas) {
         if !env.toggles.show_awards {
             return;
@@ -134,6 +159,12 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds a picture for a recognized key action.
+    ///
+    /// Recognition is case-insensitive for forward, backward, left, right, fire,
+    /// jump, crouch, and special. The command is silent unless pressed-key
+    /// display is enabled or the key name is unknown. Pressed keys have alpha
+    /// `1.0`; unpressed keys have alpha `0.5`.
     pub(super) fn draw_key(&self, env: &HudEnv, canvas: &mut Canvas, key: &str) {
         if !env.toggles.show_pressed_keys {
             return;
@@ -166,6 +197,12 @@ impl super::eval::HudExecutor {
         );
     }
 
+    /// Adds weapon and selection pictures centered around the cursor.
+    ///
+    /// Slots come from [`crate::hud::runtime::widgets::weapon_list`]. Each
+    /// slot is spaced by `off_x` or `off_y` in viewport-scaled pixels.
+    /// Nonpositive width or height arguments use a 32-pixel fallback, and custom
+    /// owned/no-gun icons take precedence over normal item icons.
     pub(super) fn draw_weapon_icons(
         &self,
         env: &HudEnv,
@@ -232,6 +269,13 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds digit counts for weapon slots.
+    ///
+    /// Strong-ammo mode uses snapshot ammunition; weak-ammo mode uses
+    /// [`crate::hud::runtime::env::HudEnv::weak_ammo`] only for the selected slot.
+    /// Gunblade and nonpositive
+    /// counts are omitted. A nonpositive font size defaults to 12 pixels, which
+    /// is then scaled by viewport height.
     pub(super) fn draw_weapon_ammo(
         &self,
         env: &HudEnv,
@@ -276,6 +320,11 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds four fading weapon-cross pieces while the cross trigger is active.
+    ///
+    /// Alpha is `weapon_cross_ms / 600.0`, clamped to `0.0..=1.0`. Horizontal
+    /// offsets are scaled by viewport width and vertical offsets by viewport
+    /// height. The piece sizes come from the cursor box and `ammo_size`.
     pub(super) fn draw_weapon_cross(
         &self,
         env: &HudEnv,
@@ -326,6 +375,10 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds a 3D model draw for an item tag.
+    ///
+    /// The item definition supplies model names. Unknown tags and items with no
+    /// models produce no canvas model entry.
     pub(super) fn draw_model_item(
         &self,
         env: &HudEnv,
@@ -343,6 +396,11 @@ impl super::eval::HudExecutor {
         }
     }
 
+    /// Adds a 3D model command with the current cursor box and yaw.
+    ///
+    /// An empty model list produces no entry. Yaw is the second rotation-speed
+    /// component multiplied by `env.time_secs`, normalized to `0.0..360.0`
+    /// degrees. `shader_override` is forwarded when present.
     pub(super) fn draw_model(
         &self,
         env: &HudEnv,

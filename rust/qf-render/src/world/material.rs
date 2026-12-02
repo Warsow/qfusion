@@ -1,4 +1,12 @@
 //! Shader stage evaluation, texture coordinate transforms, and GPU stage uniforms.
+//!
+//! This module defines the CPU-side rules used to build stage-uniform values for
+//! BSP/world and to translate shader stage definitions into wgpu blending and textures.
+//! [`crate::world::stage_is_animated`] identifies stages that require per-frame uniform uploads,
+//! [`crate::world::tc_affine`] composes shader texture-coordinate modifiers, and
+//! [`crate::world::blend_factor`] maps
+//! shader factors to wgpu factors.  Texture upload is a thin wrapper over
+//! [`crate::upload::upload_texture`].
 
 pub use super::Content;
 use bytemuck::{Pod, Zeroable};
@@ -6,6 +14,10 @@ use qf_content::image::Rgba8Image;
 use qf_content::shader::{AlphaFunc, AlphaGen, MapSource, RgbGen, Stage, TcGen, TcMod};
 use qf_math::Affine2D;
 
+/// Returns whether a shader waveform has a meaningful CPU time dependency.
+///
+/// `DistanceRamp` and `Noise` waveforms, zero amplitudes, and zero frequencies are
+/// considered non-varying for the purposes of incremental stage-uniform upload.
 pub fn waveform_varies_with_time(wave: &qf_content::shader::Waveform) -> bool {
     wave.func != qf_content::shader::WaveFunc::DistanceRamp
         && wave.func != qf_content::shader::WaveFunc::Noise
@@ -13,6 +25,11 @@ pub fn waveform_varies_with_time(wave: &qf_content::shader::Waveform) -> bool {
         && wave.freq != 0.0
 }
 
+/// Returns whether `def` needs its shader stage uniform recomputed as `time` changes.
+///
+/// The check covers time-varying RGB/alpha waveforms and scroll, rotation, stretch,
+/// and turbulence texture-coordinate modifiers.  Scale and transform modifiers are
+/// static and do not require frame-by-frame uniform uploads.
 pub fn stage_is_animated(def: &Stage) -> bool {
     let rgb_animated = match &def.rgb_gen {
         RgbGen::Wave(wave) | RgbGen::ColorWave(_, wave) => waveform_varies_with_time(wave),
@@ -43,6 +60,25 @@ pub(crate) struct StageUniform {
     turb: [f32; 4],
 }
 
+/// Composes shader texture-coordinate modifiers into one affine UV transform.
+///
+/// Scroll values are kept in `[0, 1]` with a repeating offset of `x * time`/`y * time`,
+/// rotation rotates around UV center `(0.5, 0.5)`, stretch uses the reciprocal of the
+/// waveform value when non-zero, and transform data is applied as provided.  Turbulence
+/// is handled by the stage uniform and is skipped here.
+///
+/// # Example
+///
+/// ```
+/// use qf_content::shader::TcMod;
+/// use qf_render::world::tc_affine;
+///
+/// let transform = tc_affine(
+///     &[TcMod::Scale(2.0, 2.0), TcMod::Scroll(0.5, 0.0)],
+///     1.0,
+/// );
+/// assert_eq!(transform.to_array(), [2.0, 0.0, 0.0, 2.0, 0.5, 0.0]);
+/// ```
 pub fn tc_affine(mods: &[TcMod], time: f32) -> Affine2D {
     let mut m = Affine2D::IDENTITY;
     for tc in mods {
@@ -125,6 +161,9 @@ pub(crate) fn stage_uniform(stage: &Stage, time: f32) -> StageUniform {
     u
 }
 
+/// Maps one shader blend-factor enum to the corresponding wgpu blend factor.
+///
+/// The mapping is one-to-one and does not validate pipeline state.
 pub fn blend_factor(f: qf_content::shader::BlendFactor) -> wgpu::BlendFactor {
     match f {
         qf_content::shader::BlendFactor::Zero => wgpu::BlendFactor::Zero,
@@ -140,6 +179,11 @@ pub fn blend_factor(f: qf_content::shader::BlendFactor) -> wgpu::BlendFactor {
     }
 }
 
+/// Uploads a mip chain to a new 2D wgpu texture and returns its view.
+///
+/// `mips` is the mip-chain slice supplied by the caller; `label` is used for GPU
+/// diagnostics.  This wrapper forwards to [`crate::upload::upload_texture`] and requires a device/queue
+/// pair that can create `COPY_DST` texture resources.
 pub fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

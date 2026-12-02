@@ -13,10 +13,15 @@ use crate::vfs::{Vfs, VfsError};
 
 type MipChainCache = Mutex<HashMap<String, Result<Arc<[Rgba8Image]>, AssetError>>>;
 
+/// Error category returned by `AssetManager` loaders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetError {
+    /// A named model or required content file could not be found through the
+    /// VFS. The payload includes the requested name and/or VFS context.
     NotFound(String),
+    /// Image lookup or decoding failed.
     Image(String),
+    /// Model, skin, or static-model parsing/baking failed.
     Model(String),
 }
 
@@ -32,12 +37,36 @@ impl fmt::Display for AssetError {
 
 impl std::error::Error for AssetError {}
 
+/// CPU static-model representation selected from an MD3 or baked IQM source.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StaticModel {
+    /// A parsed legacy MD3 model shared by a reference-counted pointer.
     Md3(Arc<Md3Model>),
+    /// A CPU-baked IQM frame shared by a reference-counted pointer.
     Iqm(Arc<BakedIqmModel>),
 }
 
+/// Shared VFS and CPU asset cache for images, models, skins, shaders, and HUDs.
+///
+/// Mounting content appends sources to the underlying [`crate::vfs::Vfs`] and invalidates
+/// already loaded CPU assets and shader state when applicable. Successful,
+/// failed, and parsed values are cached per normalized name until the next
+/// mount invalidates the relevant cache.
+///
+/// GPU resources are not stored here. Methods return CPU `Arc` values that
+/// renderers or other systems may share and upload as needed.
+///
+/// Cache mutexes use `expect`; if an internal panic poisons one of them, later
+/// cache access panics rather than silently returning stale or partial data.
+///
+/// # Example
+/// ```rust
+/// use qf_content::assets::AssetManager;
+///
+/// let manager = AssetManager::new();
+/// assert!(!manager.exists("missing.txt"));
+/// assert!(manager.read("missing.txt").is_err());
+/// ```
 #[derive(Default)]
 pub struct AssetManager {
     vfs: Vfs,
@@ -51,10 +80,20 @@ pub struct AssetManager {
 }
 
 impl AssetManager {
+    /// Creates an empty asset manager with no mounted content and empty caches.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Mounts one PK3 archive and invalidates loaded CPU content on success.
+    ///
+    /// The archive uses the underlying [`crate::vfs::Vfs`] mount order and
+    /// entries replace earlier normalized names from older mounts. The returned
+    /// count is the number of non-directory ZIP entries successfully indexed.
+    /// A mount failure leaves existing caches unchanged.
+    ///
+    /// # Errors
+    /// Propagates [`VfsError`] from opening or indexing the archive.
     pub fn mount_pk3(&mut self, path: &Path) -> Result<usize, VfsError> {
         let result = self.vfs.mount_pk3(path);
         if result.is_ok() {
@@ -63,61 +102,130 @@ impl AssetManager {
         result
     }
 
+    /// Mounts direct `*.pk3` children in alphabetical order and invalidates caches.
+    ///
+    /// Matching and mount order are handled by
+    /// [`crate::vfs::Vfs::mount_pk3_dir`]. The shader library and CPU caches are
+    /// reset whether or not the directory or an archive mount succeeds.
+    ///
+    /// # Errors
+    /// Propagates the directory-read or first archive-mount [`VfsError`].
     pub fn mount_pk3_dir(&mut self, path: &Path) -> Result<usize, VfsError> {
         let result = self.vfs.mount_pk3_dir(path);
         self.invalidate_loaded_content();
         result
     }
 
+    /// Mounts a loose directory and invalidates all loaded CPU content.
+    ///
+    /// Loose files are resolved at lookup time under the directory root and
+    /// can override archive entries mounted earlier. Mounting a later loose
+    /// directory invalidates cached values before subsequent lookups.
     pub fn mount_dir(&mut self, path: &Path) {
         self.vfs.mount_dir(path);
         self.invalidate_loaded_content();
     }
 
-    /// Loads all mounted shader scripts. Call this after the final content mount.
+    /// Loads every directly nested `scripts/*.shader` script in the VFS.
+    ///
+    /// Call this after the final content mount. The library is reset first,
+    /// matching names keep the first loaded definition, and the returned count
+    /// is the number of new shader names added.
     pub fn load_shaders(&mut self) -> usize {
         self.shaders = ShaderLib::new();
         self.shaders.load_vfs(&self.vfs)
     }
 
+    /// Returns shader parse and VFS warnings from the latest library load.
+    ///
+    /// Entries are owned warning strings. A successful PK3 mount, any PK3
+    /// directory mount, or a loose-directory mount resets the library before
+    /// the next shader load; call [`AssetManager::load_shaders`] after the
+    /// final mount to collect warnings for mounted scripts.
     pub fn shader_warnings(&self) -> &[String] {
         &self.shaders.warnings
     }
 
+    /// Looks up a parsed script shader by name.
+    ///
+    /// Names are normalized to forward slashes and ASCII-lowercase by the shader
+    /// library. Returns `None` until a matching shader has been loaded.
     pub fn shader(&self, name: &str) -> Option<&crate::shader::Shader> {
         self.shaders.get(name)
     }
 
+    /// Parses and preprocesses a HUD script through the mounted VFS.
+    ///
+    /// `name` is normalized and includes are resolved from the same VFS sources.
+    /// Parser diagnostics are generally represented in
+    /// [`crate::hud::HudProgram::warnings`]
+    /// rather than returned as loader errors.
+    ///
+    /// # Errors
+    /// Returns [`crate::hud::HudError::NotFound`] or
+    /// [`crate::hud::HudError::Io`] for root-script lookup/read failures.
     pub fn load_hud(&self, name: &str) -> Result<crate::hud::HudProgram, crate::hud::HudError> {
         crate::hud::load_hud_script(&self.vfs, name)
     }
 
+    /// Lists normalized HUD script names available in the mounted VFS.
     pub fn list_huds(&self) -> Vec<String> {
         crate::hud::list_hud_scripts(&self.vfs)
     }
 
+    /// Reports whether `name` can resolve as a stock image, loaded shader, or VFS image.
+    ///
+    /// This checks engine builtin names, already loaded shader names, and
+    /// [`crate::image::find_image`] against the VFS. It does not decode the
+    /// candidate or populate the image cache.
     pub fn has_image(&self, name: &str) -> bool {
         crate::image::find_image(&self.vfs, name).is_some()
             || crate::image::builtin_image(name).is_some()
             || self.shader(name).is_some()
     }
 
+    /// Resolves a shader name to a parsed shader or implicit texture shader.
+    ///
+    /// The shader library clones the parsed value or creates an implicit plain
+    /// texture shader when no script block defines `name`.
     pub fn resolve_shader(&self, name: &str) -> Shader {
         self.shaders.resolve(name)
     }
 
+    /// Reports whether the VFS contains a normalized loose or PK3 entry.
     pub fn exists(&self, name: &str) -> bool {
         self.vfs.exists(name)
     }
 
+    /// Reads one raw entry from the mounted VFS.
+    ///
+    /// This bypasses asset parsing and cache structures and returns the bytes
+    /// selected by VFS precedence.
+    ///
+    /// # Errors
+    /// Propagates [`VfsError`] for missing entries, loose I/O failures, or PK3
+    /// ZIP read failures.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, VfsError> {
         self.vfs.read(name)
     }
 
+    /// Lists normalized names below a prefix across all mounted sources.
+    ///
+    /// The result is sorted and deduplicated; it does not indicate which mount
+    /// would win for each name.
     pub fn list(&self, prefix: &str) -> Vec<String> {
         self.vfs.list(prefix)
     }
 
+    /// Resolves and caches an image as a shared CPU RGBA value.
+    ///
+    /// Cache keys normalize whitespace, leading `/`, backslashes, and ASCII case.
+    /// Successful and failed image results are cached until a mount invalidates
+    /// the image cache. [`Arc`] allows renderer code to share ownership.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::Image`] for missing names, VFS read failures, or
+    /// decode failures.
     pub fn image(&self, name: &str) -> Result<Arc<Rgba8Image>, AssetError> {
         let key = normalize_key(name);
         let mut cache = self.images.lock().expect("asset image cache poisoned");
@@ -131,6 +239,16 @@ impl AssetManager {
             .clone()
     }
 
+    /// Resolves and caches a complete image mip chain as shared CPU RGBA values.
+    ///
+    /// Cache keys normalize whitespace, leading `/`, backslashes, and ASCII case.
+    /// A complete stored KTX chain is preferred; otherwise incomplete KTX data
+    /// or decoded TGA/JPG/PNG data is reduced on the CPU. Successful and failed
+    /// results are cached until a mount invalidates the mip cache.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::Image`] for missing names, VFS read failures, or
+    /// image/KTX decode failures.
     pub fn mip_chain(&self, name: &str) -> Result<Arc<[Rgba8Image]>, AssetError> {
         let key = normalize_key(name);
         let mut cache = self.mip_chains.lock().expect("asset mip cache poisoned");
@@ -144,6 +262,16 @@ impl AssetManager {
             .clone()
     }
 
+    /// Reads and caches a parsed MD3 model.
+    ///
+    /// The normalized name is used as the cache key. On a cache miss the raw VFS
+    /// bytes are passed to [`crate::md3::parse`] and the returned model is shared
+    /// through [`Arc`]. Parsing successes and failures are cached until a mount
+    /// invalidates the model cache.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::NotFound`] for VFS lookup/read failures and
+    /// [`AssetError::Model`] for an invalid MD3 model.
     pub fn model(&self, name: &str) -> Result<Arc<Md3Model>, AssetError> {
         let key = normalize_key(name);
         let mut cache = self.models.lock().expect("asset model cache poisoned");
@@ -162,6 +290,14 @@ impl AssetManager {
     }
 
     /// Parses and caches an IQM source model without baking it.
+    ///
+    /// The normalized name is the cache key. A cache miss reads raw bytes from
+    /// the VFS and passes them to [`crate::iqm::parse`]; both parse successes
+    /// and failures are retained until a mount invalidates the IQM cache.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::NotFound`] for VFS lookup/read failures and
+    /// [`AssetError::Model`] for an invalid IQM source.
     pub fn iqm(&self, name: &str) -> Result<Arc<IqmModel>, AssetError> {
         let key = normalize_key(name);
         let mut cache = self.iqms.lock().expect("asset IQM cache poisoned");
@@ -180,6 +316,15 @@ impl AssetManager {
     }
 
     /// Parses and caches a legacy `.skin` mesh/material map.
+    ///
+    /// The normalized name is the cache key. A cache miss reads the VFS bytes
+    /// and passes them to [`crate::skin::parse`]. The resulting
+    /// [`crate::skin::SkinMap`] is shared by [`Arc`], and parse failures are
+    /// cached until a mount invalidates the skin cache.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::NotFound`] for VFS lookup/read failures and
+    /// [`AssetError::Model`] for malformed, oversized, or duplicate-entry skins.
     pub fn skin(&self, name: &str) -> Result<Arc<SkinMap>, AssetError> {
         let key = normalize_key(name);
         let mut cache = self.skins.lock().expect("asset skin cache poisoned");
@@ -199,8 +344,23 @@ impl AssetManager {
 
     /// Loads an MD3 or CPU-bakes an IQM standing pose.
     ///
+    /// The normalized model name and normalized effective skin name form the
+    /// cache key. An `.md3` name loads the MD3 model unless a skin was supplied,
+    /// because skins are supported only for IQM static models. An `.iqm` name
+    /// parses and bakes a source model, then applies the effective skin when
+    /// present.
+    ///
     /// For the default IQM player model, `skin` may be `None`: the legacy
     /// `models/players/viciious/default.skin` is selected automatically.
+    /// The default model also reads
+    /// `models/players/viciious/animation.cfg` and clamps the configured standing
+    /// frame to the parsed frame count. Other IQM models use their standing-pose
+    /// bake.
+    ///
+    /// # Errors
+    /// Returns [`AssetError::NotFound`] for missing source/config/skin VFS entries,
+    /// [`AssetError::Model`] for parse/bake failures, unsupported extensions,
+    /// or attempts to apply a skin to MD3 content.
     pub fn static_model(
         &self,
         name: &str,

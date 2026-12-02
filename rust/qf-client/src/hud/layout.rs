@@ -1,7 +1,16 @@
-//! Per-element HUD layout (enabled, anchor, scale, colour) persisted as TOML.
+//! Persisted presentation layout for fallback and scripted HUD elements.
 //!
-//! Client-only presentation data: it never enters the sim or demo state.
-// Consumed incrementally by the menu and customization screens.
+//! Each named element has an enabled flag, a screen anchor, a layout scale, and an optional RGBA
+//! override. Layout values are client-only settings: they never enter the simulation or demo
+//! state. They are consumed by the menu/customization UI and applied to the fallback elements
+//! and runtime HUD toggles.
+//!
+//! Screen anchors use [`qf_render::canvas::Anchor`], with screen coordinates measured in pixels
+//! from the top-left. A margin is measured in logical pixels and is multiplied by the viewport
+//! DPI scale when placed. Scales are clamped to the range exposed by
+//! [`crate::hud::layout::ElementLayout::MIN_SCALE`] through
+//! [`crate::hud::layout::ElementLayout::MAX_SCALE`], and the crosshair element
+//! is always pinned to the screen centre.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -12,28 +21,50 @@ use serde::{Deserialize, Serialize};
 use crate::hud::crosshair::CrosshairShape;
 use qf_render::canvas::{Anchor, HAnchor, VAnchor};
 
+/// Layout element name for the units-per-second counter.
 pub const UPS: &str = "ups";
+/// Layout element name for the frames-per-second counter.
 pub const FPS: &str = "fps";
+/// Layout element name for the movement-recording indicator.
 pub const RECORD: &str = "record";
+/// Layout element name for the weapon-slot bar.
 pub const WEAPONS: &str = "weapons";
+/// Layout element name for the selected-weapon ammo block.
 pub const AMMO: &str = "ammo";
+/// Layout element name for the crosshair.
+///
+/// This element is not movable: [`HudLayout::get`] and [`HudLayout::set`] always pin it to the
+/// centre of the screen.
 pub const CROSSHAIR: &str = "crosshair";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+/// Layout and presentation overrides for one named HUD element.
+///
+/// Scale and margin values use logical-pixel units before viewport DPI scaling. RGBA components
+/// are stored as floating-point values from `0.0` through `1.0`; hand-edited values outside that
+/// range are clamped when TOML is parsed.
 pub struct ElementLayout {
+    /// Whether the element is drawn. Disabled elements produce no fallback drawing commands.
     pub enabled: bool,
+    /// Screen anchor and inward margin for the element's top-left box.
     pub anchor: Anchor,
-    /// Multiplies the element's font pixel size.
+    /// Multiplies the element's logical-pixel dimensions; parsed values are clamped to
+    /// [`ElementLayout::MIN_SCALE`] through [`ElementLayout::MAX_SCALE`].
     pub scale: f32,
     /// Overrides the element's main colour (RGBA, 0..1) when set.
     pub color: Option<[f32; 4]>,
 }
 
 impl ElementLayout {
+    /// Smallest layout scale accepted during TOML sanitization.
     pub const MIN_SCALE: f32 = 0.5;
+    /// Largest layout scale accepted during TOML sanitization.
     pub const MAX_SCALE: f32 = 4.0;
 
+    /// Creates an enabled element layout at the requested anchor and logical-pixel margin.
+    ///
+    /// The initial scale is `1.0` and no explicit RGBA colour override is installed.
     pub const fn new(horizontal: HAnchor, vertical: VAnchor, margin: [f32; 2]) -> Self {
         Self {
             enabled: true,
@@ -74,23 +105,47 @@ impl Default for ElementLayout {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+/// Complete client-side HUD layout and preset selection.
+///
+/// `elements` stores overrides for named fallback elements. The remaining fields select Warsow
+/// HUD programs and optional runtime overlays. Values in this type are presentation settings,
+/// not simulation state, and may be reset or replaced without changing a session or demo.
 pub struct HudLayout {
+    /// Per-name element layouts keyed by constants such as [`UPS`] and [`CROSSHAIR`].
+    ///
+    /// Missing names resolve through [`HudLayout::default_for`]; entries for the crosshair are
+    /// centre-pinned by [`HudLayout::get`] and [`HudLayout::set`].
     pub elements: BTreeMap<String, ElementLayout>,
     /// Shape of the crosshair element.
     pub crosshair: CrosshairShape,
+    /// Asset name of the regular-play HUD program.
     pub hud: String,
+    /// Asset name of the spectator HUD program.
     pub spec_hud: String,
+    /// Whether the fallback FPS counter is enabled.
     pub show_fps: bool,
+    /// Units-per-second display mode. Parsed values are clamped to `0..=3`.
     pub show_speed: i32,
+    /// Whether the runtime HUD should show recent pickup feedback.
     pub show_pickup: bool,
+    /// Whether the runtime HUD should show item respawn timers.
     pub show_item_timers: bool,
+    /// Whether the runtime HUD should show strafe/acceleration feedback.
     pub show_strafe: bool,
+    /// Whether the runtime HUD should show currently pressed movement/action keys.
     pub show_pressed_keys: bool,
+    /// Minimap display mode. Parsed values are clamped to `0..=2`.
     pub show_minimap: i32,
+    /// Teammate marker display mode. Parsed values are clamped to `0..=2`.
     pub show_teammates: i32,
 }
 
 impl HudLayout {
+    /// Returns the built-in layout for a named HUD element.
+    ///
+    /// Recognized names include [`UPS`], [`FPS`], [`RECORD`], [`WEAPONS`], [`AMMO`], and
+    /// [`CROSSHAIR`]. Unknown names receive the top-left default with a `[16, 16]` logical-pixel
+    /// margin. The crosshair default is centred at the origin with a zero margin.
     pub fn default_for(name: &str) -> ElementLayout {
         match name {
             UPS => ElementLayout::new(HAnchor::Center, VAnchor::Bottom, [0.0, 48.0]),
@@ -103,7 +158,11 @@ impl HudLayout {
         }
     }
 
-    /// Layout of `name`, falling back to its built-in default. The crosshair is always centred.
+    /// Returns the effective layout of `name`, falling back to its built-in default.
+    ///
+    /// A missing element entry does not mutate [`Self::elements`]. The crosshair is always
+    /// replaced with a centre/middle anchor before the value is returned, regardless of a saved
+    /// off-centre entry.
     pub fn get(&self, name: &str) -> ElementLayout {
         let layout = self
             .elements
@@ -113,6 +172,10 @@ impl HudLayout {
         Self::pinned(name, layout)
     }
 
+    /// Stores `layout` under `name`, pinning the crosshair to the screen centre.
+    ///
+    /// Other element names may be moved freely. Saving an off-centre crosshair layout is
+    /// therefore not enough to move it; the crosshair anchor is normalized before storage.
     pub fn set(&mut self, name: &str, layout: ElementLayout) {
         self.elements
             .insert(name.to_owned(), Self::pinned(name, layout));
@@ -130,10 +193,30 @@ impl HudLayout {
         layout
     }
 
+    /// Replaces this layout with [`HudLayout::default`].
+    ///
+    /// The replacement includes built-in element placement, the default crosshair shape, default
+    /// HUD preset names, and default runtime overlay toggles.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
+    /// Parses and sanitizes HUD layout TOML.
+    ///
+    /// `serde(default)` supplies missing fields and elements, scale and margin values are checked
+    /// for finite ranges, crosshair geometry is clamped, preset names are trimmed, and the three
+    /// integer display modes are clamped to their supported ranges. A crosshair entry cannot
+    /// override its centre-pinned position.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use qf_client::hud::layout::{HudLayout, FPS};
+    ///
+    /// let layout = HudLayout::parse("[elements.fps]\nenabled = false\n").unwrap();
+    /// assert!(!layout.get(FPS).enabled);
+    /// assert_eq!(layout.show_speed, 1);
+    /// ```
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut layout: Self = toml::from_str(text)?;
         for (name, element) in &mut layout.elements {
@@ -154,6 +237,11 @@ impl HudLayout {
         Ok(layout)
     }
 
+    /// Converts the layout fields used by scripted/runtime HUD overlays into
+    /// [`crate::hud::runtime::HudToggles`].
+    ///
+    /// Fields that are not represented directly by this TOML layout retain the defaults from
+    /// [`crate::hud::runtime::HudToggles::default`].
     pub fn to_hud_toggles(&self) -> crate::hud::runtime::HudToggles {
         crate::hud::runtime::HudToggles {
             show_fps: self.show_fps,
@@ -168,11 +256,19 @@ impl HudLayout {
         }
     }
 
+    /// Serializes this layout as deterministic, human-readable TOML.
+    ///
+    /// The layout's data model is fully serializable, so this method uses `expect` internally for
+    /// the serialization operation and does not return a serialization error.
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).expect("layout serializes")
     }
 
-    /// Loads `path`; a missing or invalid file yields defaults (the error is returned for logging).
+    /// Loads and parses `path`.
+    ///
+    /// A missing file yields [`HudLayout::default`] with no error. Invalid TOML or any other read
+    /// failure yields defaults and a human-readable error string containing the path and cause.
+    /// The caller may log that string and continue with the fallback layout.
     pub fn load(path: &Path) -> (Self, Option<String>) {
         match std::fs::read_to_string(path) {
             Ok(text) => match Self::parse(&text) {
@@ -184,6 +280,10 @@ impl HudLayout {
         }
     }
 
+    /// Creates parent directories as needed and writes this layout as TOML.
+    ///
+    /// Existing files are replaced. The result reports I/O failures from directory creation or
+    /// file writing.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -214,8 +314,11 @@ impl Default for HudLayout {
     }
 }
 
-/// User config directory for qfusion (`%APPDATA%\qfusion`, `$XDG_CONFIG_HOME/qfusion`
-/// or `~/.config/qfusion`).
+/// Returns the platform user configuration directory for qfusion.
+///
+/// On Windows this is `%APPDATA%\qfusion`. On Unix-like systems it uses
+/// `$XDG_CONFIG_HOME/qfusion` when `XDG_CONFIG_HOME` is set, otherwise `~/.config/qfusion`.
+/// The function returns `None` when neither supported platform variable is available.
 pub fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
@@ -227,6 +330,10 @@ pub fn config_dir() -> Option<PathBuf> {
     base.map(|b| b.join("qfusion"))
 }
 
+/// Returns the conventional TOML layout path below [`config_dir`], when available.
+///
+/// The current filename is `hud.toml`. Callers use this for loading and saving the
+/// [`HudLayout`] without prescribing a user-specific directory themselves.
 pub fn layout_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("hud.toml"))
 }

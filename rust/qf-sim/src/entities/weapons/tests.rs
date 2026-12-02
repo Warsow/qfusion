@@ -105,31 +105,12 @@ fn fire(map: &mut MapEntities, weapon: WeaponId) -> Vec<WeaponEvent> {
 }
 
 #[test]
-fn riotgun_stops_damaging_an_enemy_after_it_dies_mid_burst() {
-    let mut map = armed(WeaponId::Riotgun);
-    assert!(map.set_enemy_at(7, Vec3::new(300.0, 0.0, 24.0), 0.0, 5.0));
-    let events = fire(&mut map, WeaponId::Riotgun);
-    let hits: Vec<_> = events
-        .iter()
-        .filter_map(|event| match event {
-            WeaponEvent::EnemyDamage {
-                victim: 7, amount, ..
-            } => Some(*amount),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(hits, vec![5.0]);
-    assert_eq!(map.enemy_health(7), Some(0.0));
-    assert!(!map.enemy_alive(7));
-}
-
-#[test]
-fn penetrating_hit_order_is_players_then_enemy_ids() {
+fn penetrating_hit_order_uses_player_slots() {
     let mut map = armed(WeaponId::Electrobolt);
     map.set_player(2, walker(300.0));
     map.set_player(1, walker(300.0));
-    assert!(map.set_enemy_at(9, Vec3::new(300.0, 0.0, 24.0), 0.0, 100.0));
-    assert!(map.set_enemy_at(3, Vec3::new(300.0, 0.0, 24.0), 0.0, 100.0));
+    map.set_player(4, walker(300.0));
+    map.set_player(3, walker(300.0));
     let events = fire(&mut map, WeaponId::Electrobolt);
     let victims: Vec<_> = events
         .iter()
@@ -141,8 +122,8 @@ fn penetrating_hit_order_is_players_then_enemy_ids() {
         vec![
             crate::combat::CombatTarget::Player(1),
             crate::combat::CombatTarget::Player(2),
-            crate::combat::CombatTarget::Enemy(3),
-            crate::combat::CombatTarget::Enemy(9),
+            crate::combat::CombatTarget::Player(3),
+            crate::combat::CombatTarget::Player(4),
         ]
     );
 }
@@ -204,7 +185,7 @@ fn plasma_and_shockwave_projectiles_use_asset_metadata() {
 fn firing_replays_identically_in_ecs_order() {
     let run = || {
         let mut map = armed(WeaponId::Riotgun);
-        map.set_enemy_at(20, Vec3::new(500.0, 8.0, 24.0), 0.0, 100.0);
+        map.set_player(1, walker(500.0));
         fire(&mut map, WeaponId::Riotgun)
     };
     assert_eq!(run(), run());
