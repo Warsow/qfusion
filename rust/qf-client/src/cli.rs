@@ -1,16 +1,19 @@
 //! Command-line parsing for the QFusion client.
 //!
-//! [`crate::cli::parse_args`] reads the process arguments.  [`crate::cli::parse_args_from`] accepts an
-//! already-collected argument iterator for tests and embedders.  Help is returned as
+//! [`crate::cli::parse_args`] reads the process arguments. [`crate::cli::parse_args_from`] accepts
+//! an already-collected argument iterator for tests and embedders. Help is returned as
 //! [`crate::cli::CliAction::Help`], while a run request carries a [`crate::cli::CliOptions`] value.
 //!
-//! A run needs a map BSP or PK3 input.  `--entry` overrides PK3 BSP entry selection; otherwise
-//! PK3 loading auto-selects only an unambiguous `maps/*.bsp`.  `--sensitivity` is a positive
-//! finite multiplier (default [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a finite horizontal field
-//! of view strictly between 1 and 179 degrees.
+//! A run selects exactly one local BSP/PK3 input or remote `--connect HOST:PORT` endpoint.
+//! Remote options are parsed for the upcoming network-session integration; the executable
+//! currently reports that remote networking is not wired up yet. `--entry` overrides PK3 BSP
+//! entry selection; otherwise PK3 loading auto-selects only an unambiguous `maps/*.bsp`.
+//! `--sensitivity` is a positive finite multiplier (default
+//! [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a finite horizontal field of view
+//! strictly between 1 and 179 degrees.
 //!
 //! Screenshot vectors are comma-separated finite `[x, y, z]` values, `--shot-size` is
-//! `WIDTHxHEIGHT` with nonzero dimensions, and every shot option must follow `--screenshot`.
+//! `WIDTHxHEIGHT` with nonzero dimensions, and each shot override requires `--screenshot`.
 //!
 //! # Example
 //!
@@ -31,19 +34,20 @@
 //! let CliAction::Run(options) = action.unwrap() else {
 //!     panic!("expected a run request");
 //! };
-//! assert_eq!(options.input, PathBuf::from("arena.pk3"));
+//! assert_eq!(options.input, Some(PathBuf::from("arena.pk3")));
 //! assert_eq!(options.entry.as_deref(), Some("maps/arena.bsp"));
 //! assert_eq!(options.team, Some(Team::Beta));
 //! assert_eq!(options.gametype, GametypeKind::Freeplay);
 //! assert!(options.freeplay);
 //! ```
 use crate::session::GametypeKind;
-use clap::{CommandFactory, Parser, error::ErrorKind};
+use clap::{ArgGroup, CommandFactory, Parser, error::ErrorKind};
 use qf_sim::combat::Team;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Compact command-line usage text printed for parsing and map-loading failures.
-pub const USAGE: &str = "usage: qf-client <map.bsp | pack.pk3> [--entry maps/example.bsp] [--sensitivity 3.0] [--game-dir <basewsw>]... [--team alpha|beta|spec] [--enemy] [--gametype bomb|freeplay] [--freeplay] [--hud <name>] [--fullscreen] [--fov 100] [--record FILE] [--trace FILE] [--trace-frames N] [--screenshot out.png [--shot-eye x,y,z] [--shot-angles p,y,r] [--shot-size WxH] [--shot-light x,y,z]...]\nPK3 map entries are auto-detected when exactly one maps/*.bsp exists; --entry overrides detection.\n--enemy adds one opposing player slot with no AI.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+/// Compact usage text printed for parsing and map-loading failures.
+pub const USAGE: &str = "usage: qf-client <MAP> | --connect <HOST:PORT> [OPTIONS]\nChoose exactly one of <MAP> or --connect. Remote networking is not wired up yet.\n--entry overrides PK3 BSP selection; --bots N requests up to 63 bots; --enemy is --bots 1.\n--screenshot FILE accepts optional --shot-eye, --shot-angles, --shot-size, and --shot-light overrides.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
 
 /// Mouse-look sensitivity used when `--sensitivity` is omitted.
 ///
@@ -65,17 +69,29 @@ pub struct ScreenshotArgs {
     pub lights: Vec<[f32; 3]>,
 }
 
-/// Fully resolved options for a normal client run or one headless screenshot.
+/// Fully resolved options for a local run or a parsed remote connection request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CliOptions {
-    /// Positional BSP file or PK3 pack.
-    pub input: PathBuf,
+    /// Positional BSP file or PK3 pack; absent for a remote connection request.
+    pub input: Option<PathBuf>,
+    /// Remote endpoint in `host:port` or bracketed IPv6 socket-address form.
+    pub connect: Option<String>,
+    /// Player nickname, trimmed and validated to contain 1 through 32 Unicode characters.
+    pub name: String,
+    /// Optional password for a remote connection.
+    pub password: Option<String>,
+    /// Optional local server executable path.
+    pub server_bin: Option<PathBuf>,
+    /// Requested local bot count, from zero through 63.
+    pub bots: u8,
+    /// Whether an enemy/opposing player is requested; equivalent to `bots > 0`.
+    pub enemy: bool,
+    /// Disable remote content downloads.
+    pub no_downloads: bool,
     /// Explicit PK3 BSP entry, or `None` to use PK3 auto-detection.
     pub entry: Option<String>,
     /// Starting team request; `None` leaves team choice to the session.
     pub team: Option<Team>,
-    /// Whether an enemy/opposing player is requested for the session.
-    pub enemy: bool,
     /// Effective gametype. `--freeplay` also sets this to freeplay.
     pub gametype: GametypeKind,
     /// Whether freeplay was requested directly or selected through `--gametype`.
@@ -102,21 +118,43 @@ pub struct CliOptions {
 pub enum CliAction {
     /// Print help and perform no map or session initialization.
     Help,
-    /// Run the client or one headless/HUD-composited screenshot with these options.
+    /// Run a local client/screenshot or carry a parsed remote request for later integration.
     Run(CliOptions),
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "qf-client",
-    about = "Launch the QFusion client",
-    long_about = "Launch a Warsow map or PK3 with optional movement, rendering, and tracing settings."
+    about = "Launch QFusion; remote networking is not wired up yet",
+    long_about = "Launch a Warsow map or PK3 with optional movement, rendering, and tracing settings. Remote connection options are parsed, but network-session startup is not wired up yet.",
+    group(ArgGroup::new("launch_mode").required(true).multiple(false).args(["input", "connect"]))
 )]
 struct CliArgs {
-    #[arg(value_name = "MAP")]
-    input: PathBuf,
+    #[arg(value_name = "MAP", conflicts_with = "connect")]
+    input: Option<PathBuf>,
 
-    #[arg(long, value_name = "BSP")]
+    #[arg(long, value_name = "HOST:PORT", value_parser = parse_connect, conflicts_with = "input")]
+    connect: Option<String>,
+
+    #[arg(long, value_name = "NICK", default_value = "Player", value_parser = parse_name)]
+    name: String,
+
+    #[arg(long, value_name = "PW")]
+    password: Option<String>,
+
+    #[arg(long = "server-bin", value_name = "PATH", conflicts_with = "connect")]
+    server_bin: Option<PathBuf>,
+
+    #[arg(long, value_name = "N", value_parser = parse_bots, conflicts_with = "connect")]
+    bots: Option<u8>,
+
+    #[arg(long, conflicts_with = "connect")]
+    enemy: bool,
+
+    #[arg(long)]
+    no_downloads: bool,
+
+    #[arg(long, value_name = "BSP", conflicts_with = "connect")]
     entry: Option<String>,
 
     #[arg(long, value_name = "NUMBER", value_parser = parse_sensitivity)]
@@ -128,13 +166,10 @@ struct CliArgs {
     #[arg(long, value_name = "TEAM", value_parser = parse_team)]
     team: Option<Team>,
 
-    #[arg(long)]
-    enemy: bool,
-
-    #[arg(long, value_name = "GAMETYPE", value_parser = parse_gametype)]
+    #[arg(long, value_name = "GAMETYPE", value_parser = parse_gametype, conflicts_with = "connect")]
     gametype: Option<GametypeKind>,
 
-    #[arg(long)]
+    #[arg(long, conflicts_with = "connect")]
     freeplay: bool,
 
     #[arg(long, value_name = "NAME")]
@@ -162,7 +197,8 @@ struct CliArgs {
         long = "shot-eye",
         value_name = "X,Y,Z",
         value_parser = parse_shot_eye,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        requires = "screenshot"
     )]
     shot_eye: Option<[f32; 3]>,
 
@@ -170,14 +206,16 @@ struct CliArgs {
         long = "shot-angles",
         value_name = "P,Y,R",
         value_parser = parse_shot_angles,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        requires = "screenshot"
     )]
     shot_angles: Option<[f32; 3]>,
 
     #[arg(
         long = "shot-size",
         value_name = "WIDTHxHEIGHT",
-        value_parser = parse_shot_size
+        value_parser = parse_shot_size,
+        requires = "screenshot"
     )]
     shot_size: Option<(u32, u32)>,
 
@@ -185,7 +223,8 @@ struct CliArgs {
         long = "shot-light",
         value_name = "X,Y,Z",
         value_parser = parse_shot_light,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        requires = "screenshot"
     )]
     shot_lights: Vec<[f32; 3]>,
 }
@@ -193,9 +232,8 @@ struct CliArgs {
 /// Read normal client arguments from the current process.
 ///
 /// The executable name is omitted, so the iterator contains only arguments after the process
-/// name.  The result is [`CliAction::Help`] for `-h` or `--help`, a run request for valid
-/// options, or a human-readable string for missing values, unknown arguments, or invalid
-/// numeric/team/gametype values.
+/// name. The result is [`CliAction::Help`] for `-h` or `--help`, a run request for valid
+/// options, or a human-readable string for invalid arguments and values.
 pub fn parse_args() -> Result<CliAction, String> {
     parse_args_from(std::env::args().skip(1))
 }
@@ -207,81 +245,103 @@ pub fn help_text() -> String {
 
 /// Parse a supplied argument list into a help or run action.
 ///
-/// This function does not touch a window or filesystem.  It validates option syntax and
-/// converts recognized values, but it does not verify that the map path exists or that a
-/// PK3 entry is present; map loading is performed separately by
-/// [`crate::content::LoadedMap::load`].
+/// This function does not touch a window or filesystem. It validates option syntax and converts
+/// recognized values, but it does not verify that a local map path exists or that a PK3 entry is
+/// present; map loading is performed separately by [`crate::content::LoadedMap::load`].
 ///
 /// # Errors
 ///
-/// Returns an error string for missing required values, unknown flags, flags in the wrong
-/// position, malformed triples or sizes, out-of-range FOV/sensitivity, or malformed trace
-/// frame limits.
+/// Returns a clap-generated error for missing or conflicting launch modes, unknown flags,
+/// malformed values, invalid numeric bounds, or shot overrides without `--screenshot`.
 pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
-    let raw: Vec<String> = args.into_iter().collect();
-    if raw
-        .first()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        return Ok(CliAction::Help);
-    }
-
-    if let Some(error) = missing_value_error(&raw) {
-        return Err(error);
-    }
-
-    let screenshot_index = raw
-        .iter()
-        .position(|arg| arg == "--screenshot" || arg.starts_with("--screenshot="));
-    for shot_flag in ["--shot-eye", "--shot-angles", "--shot-size", "--shot-light"] {
-        if let Some(shot_index) = raw.iter().position(|arg| arg == shot_flag) {
-            match screenshot_index {
-                Some(screenshot_index) if screenshot_index < shot_index => {}
-                _ => return Err(format!("{shot_flag} must follow --screenshot")),
-            }
-        }
-    }
-
-    if let Some(arg) = unknown_argument(&raw) {
-        return Err(format!("unknown argument {arg}"));
-    }
-
-    let mut clap_args = Vec::with_capacity(raw.len() + 1);
-    clap_args.push("qf-client".to_owned());
-    clap_args.extend(raw);
+    let clap_args = std::iter::once("qf-client".to_owned()).chain(args);
 
     match CliArgs::try_parse_from(clap_args) {
-        Ok(cli) => Ok(CliAction::Run(CliOptions {
-            input: cli.input,
-            entry: cli.entry,
-            team: cli.team,
-            enemy: cli.enemy,
-            gametype: if cli.freeplay {
-                GametypeKind::Freeplay
-            } else {
-                cli.gametype.unwrap_or(GametypeKind::Bomb)
-            },
-            freeplay: cli.freeplay || cli.gametype == Some(GametypeKind::Freeplay),
-            sensitivity: cli.sensitivity.unwrap_or(DEFAULT_SENSITIVITY),
-            game_dirs: cli.game_dirs,
-            record_path: cli.record,
-            screenshot: cli.screenshot.map(|path| ScreenshotArgs {
-                path,
-                eye: cli.shot_eye,
-                angles: cli.shot_angles,
-                size: cli.shot_size.unwrap_or((1280, 720)),
-                lights: cli.shot_lights,
-            }),
-            hud_override: cli.hud,
-            fullscreen: cli.fullscreen,
-            fov: cli.fov.unwrap_or(qf_render::camera::DEFAULT_FOV_X),
-        })),
+        Ok(cli) => {
+            if cli.enemy && cli.bots == Some(0) {
+                return Err("--enemy conflicts with --bots 0".into());
+            }
+            let bots = cli.bots.unwrap_or(u8::from(cli.enemy));
+            let freeplay = cli.freeplay || cli.gametype == Some(GametypeKind::Freeplay);
+            Ok(CliAction::Run(CliOptions {
+                input: cli.input,
+                connect: cli.connect,
+                name: cli.name,
+                password: cli.password,
+                server_bin: cli.server_bin,
+                bots,
+                enemy: bots > 0,
+                no_downloads: cli.no_downloads,
+                entry: cli.entry,
+                team: cli.team,
+                gametype: if freeplay {
+                    GametypeKind::Freeplay
+                } else {
+                    cli.gametype.unwrap_or(GametypeKind::Bomb)
+                },
+                freeplay,
+                sensitivity: cli.sensitivity.unwrap_or(DEFAULT_SENSITIVITY),
+                game_dirs: cli.game_dirs,
+                record_path: cli.record,
+                screenshot: cli.screenshot.map(|path| ScreenshotArgs {
+                    path,
+                    eye: cli.shot_eye,
+                    angles: cli.shot_angles,
+                    size: cli.shot_size.unwrap_or((1280, 720)),
+                    lights: cli.shot_lights,
+                }),
+                hud_override: cli.hud,
+                fullscreen: cli.fullscreen,
+                fov: cli.fov.unwrap_or(qf_render::camera::DEFAULT_FOV_X),
+            }))
+        }
         Err(error) => match error.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => Ok(CliAction::Help),
-            ErrorKind::MissingRequiredArgument => Err("missing map input".into()),
-            _ => Err(map_clap_error(error)),
+            _ => Err(error.to_string()),
         },
     }
+}
+
+fn parse_connect(value: &str) -> Result<String, String> {
+    if value.parse::<SocketAddr>().is_ok() {
+        return Ok(value.to_owned());
+    }
+
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return Err("--connect requires a host and numeric port".into());
+    };
+    if host.is_empty()
+        || host.starts_with('[')
+        || host
+            .chars()
+            .any(|character| matches!(character, ':' | '[' | ']'))
+        || host.chars().any(char::is_whitespace)
+        || port.is_empty()
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || port.parse::<u16>().is_err()
+    {
+        return Err(
+            "--connect requires a host and numeric port (0-65535); IPv6 must be bracketed".into(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_name(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    let char_count = name.chars().count();
+    if !(1..=32).contains(&char_count) {
+        return Err("--name requires 1 to 32 non-empty characters".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn parse_bots(value: &str) -> Result<u8, String> {
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|bots| *bots <= 63)
+        .ok_or_else(|| "--bots requires a number from 0 to 63".into())
 }
 
 fn parse_team(value: &str) -> Result<Team, String> {
@@ -361,110 +421,6 @@ fn parse_trace_frames(value: &str) -> Result<u64, String> {
     crate::telemetry::parse_frame_limit(value)
 }
 
-fn missing_value_error(raw: &[String]) -> Option<String> {
-    for (index, arg) in raw.iter().enumerate() {
-        let missing =
-            index + 1 == raw.len() || raw[index + 1].starts_with("--") || raw[index + 1] == "-h";
-        if !missing {
-            continue;
-        }
-        let error = match arg.as_str() {
-            "--screenshot" => "--screenshot requires a path",
-            "--shot-eye" => "--shot-eye requires three comma-separated numbers",
-            "--shot-angles" => "--shot-angles requires three comma-separated numbers",
-            "--shot-size" => "--shot-size requires WIDTHxHEIGHT",
-            "--shot-light" => "--shot-light requires three comma-separated numbers",
-            "--hud" => "--hud requires a name",
-            "--team" => "--team requires alpha, beta, spec, or spectator",
-            "--gametype" => "--gametype requires bomb or freeplay",
-            "--entry" => "--entry requires a value",
-            "--game-dir" => "--game-dir requires a value",
-            "--sensitivity" => "--sensitivity requires a positive number",
-            "--fov" => "--fov requires horizontal degrees between 1 and 179",
-            "--record" => "--record requires a file",
-            "--trace" => "--trace requires a file",
-            "--trace-frames" => "--trace-frames requires a positive frame count",
-            _ => continue,
-        };
-        return Some(error.into());
-    }
-    None
-}
-
-fn unknown_argument(raw: &[String]) -> Option<&str> {
-    let recognized = [
-        "--entry",
-        "--gametype",
-        "--sensitivity",
-        "--game-dir",
-        "--team",
-        "--enemy",
-        "--freeplay",
-        "--hud",
-        "--fullscreen",
-        "--fov",
-        "--record",
-        "--trace",
-        "--trace-frames",
-        "--screenshot",
-        "--shot-eye",
-        "--shot-angles",
-        "--shot-size",
-        "--shot-light",
-    ];
-    let value_flags = [
-        "--entry",
-        "--gametype",
-        "--sensitivity",
-        "--game-dir",
-        "--team",
-        "--hud",
-        "--fov",
-        "--record",
-        "--trace",
-        "--trace-frames",
-        "--screenshot",
-        "--shot-eye",
-        "--shot-angles",
-        "--shot-size",
-        "--shot-light",
-    ];
-
-    raw.iter().enumerate().find_map(|(index, arg)| {
-        let is_value = index > 0 && value_flags.contains(&raw[index - 1].as_str());
-        if arg.starts_with('-')
-            && arg != "-h"
-            && arg != "--help"
-            && !is_value
-            && !recognized.contains(&arg.as_str())
-        {
-            Some(arg.as_str())
-        } else {
-            None
-        }
-    })
-}
-
-fn map_clap_error(error: clap::Error) -> String {
-    let text = error.to_string();
-    for needle in [
-        "--team requires alpha, beta, spec, or spectator",
-        "--gametype requires bomb or freeplay",
-        "--sensitivity requires a positive number",
-        "--fov requires horizontal degrees between 1 and 179",
-        "--trace-frames requires a positive integer",
-        "--shot-eye requires three comma-separated numbers",
-        "--shot-angles requires three comma-separated numbers",
-        "--shot-size requires WIDTHxHEIGHT",
-        "--shot-light requires three comma-separated numbers",
-    ] {
-        if text.contains(needle) {
-            return needle.to_owned();
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,24 +429,41 @@ mod tests {
         parse_args_from(items.iter().map(|item| (*item).to_string()))
     }
 
-    #[test]
-    fn help_and_minimal_args() {
-        assert_eq!(parse(&["--help"]), Ok(CliAction::Help));
-        assert_eq!(parse(&["-h"]), Ok(CliAction::Help));
-        match parse(&["map.bsp"]).unwrap() {
-            CliAction::Run(o) => {
-                assert_eq!(o.team, None);
-                assert!(!o.enemy);
-                assert_eq!(o.sensitivity, 3.0);
-                assert_eq!(o.fov, qf_render::camera::DEFAULT_FOV_X)
-            }
+    fn options(items: &[&str]) -> CliOptions {
+        match parse(items).expect("valid CLI arguments") {
+            CliAction::Run(options) => options,
             CliAction::Help => panic!("expected run"),
         }
     }
 
     #[test]
-    fn parses_options_and_screenshot() {
-        let r = parse(&[
+    fn help_and_local_defaults() {
+        assert_eq!(parse(&["--help"]), Ok(CliAction::Help));
+        assert_eq!(parse(&["-h"]), Ok(CliAction::Help));
+        let help = help_text();
+        assert!(help.contains("--connect"));
+        assert!(help.contains("--bots"));
+        assert!(help.contains("--no-downloads"));
+        assert!(help.contains("not wired up yet"));
+
+        let options = options(&["map.bsp"]);
+        assert_eq!(options.input, Some(PathBuf::from("map.bsp")));
+        assert_eq!(options.connect, None);
+        assert_eq!(options.name, "Player");
+        assert_eq!(options.password, None);
+        assert_eq!(options.server_bin, None);
+        assert_eq!(options.bots, 0);
+        assert!(!options.enemy);
+        assert!(!options.no_downloads);
+        assert_eq!(options.team, None);
+        assert_eq!(options.gametype, GametypeKind::Bomb);
+        assert_eq!(options.sensitivity, DEFAULT_SENSITIVITY);
+        assert_eq!(options.fov, qf_render::camera::DEFAULT_FOV_X);
+    }
+
+    #[test]
+    fn local_options_and_screenshot_are_preserved() {
+        let options = options(&[
             "map.pk3",
             "--entry",
             "maps/a.bsp",
@@ -501,7 +474,9 @@ mod tests {
             "--sensitivity",
             "2.5",
             "--game-dir",
-            "base",
+            "base one",
+            "--game-dir",
+            "base-two",
             "--record",
             "run.qfrec",
             "--hud",
@@ -521,47 +496,209 @@ mod tests {
             "4,5,6",
             "--shot-light",
             "-1,-2,-3",
-        ])
-        .unwrap();
-        let CliAction::Run(o) = r else { panic!("run") };
-        assert_eq!(o.team, Some(Team::Beta));
-        assert!(o.enemy);
-        assert!(o.freeplay);
-        assert_eq!(o.sensitivity, 2.5);
-        assert_eq!(o.record_path, Some(PathBuf::from("run.qfrec")));
-        let s = o.screenshot.unwrap();
-        assert_eq!(s.eye, Some([1.0, 2.0, 3.0]));
-        assert_eq!(s.angles, Some([10.0, 20.0, 30.0]));
-        assert_eq!(s.size, (640, 480));
-        assert_eq!(s.lights, vec![[4.0, 5.0, 6.0], [-1.0, -2.0, -3.0]]);
+        ]);
+        assert_eq!(options.input, Some(PathBuf::from("map.pk3")));
+        assert_eq!(options.team, Some(Team::Beta));
+        assert_eq!(options.bots, 1);
+        assert!(options.enemy);
+        assert_eq!(options.gametype, GametypeKind::Freeplay);
+        assert!(options.freeplay);
+        assert_eq!(options.sensitivity, 2.5);
+        assert_eq!(
+            options.game_dirs,
+            vec![PathBuf::from("base one"), PathBuf::from("base-two")]
+        );
+        assert_eq!(options.record_path, Some(PathBuf::from("run.qfrec")));
+        assert_eq!(options.hud_override.as_deref(), Some("custom"));
+        assert!(options.fullscreen);
+        assert_eq!(options.fov, 90.0);
+        let shot = options.screenshot.unwrap();
+        assert_eq!(shot.eye, Some([1.0, 2.0, 3.0]));
+        assert_eq!(shot.angles, Some([10.0, 20.0, 30.0]));
+        assert_eq!(shot.size, (640, 480));
+        assert_eq!(shot.lights, vec![[4.0, 5.0, 6.0], [-1.0, -2.0, -3.0]]);
     }
 
     #[test]
-    fn ordering_and_errors() {
+    fn team_aliases_and_explicit_gametype_remain_supported() {
         assert_eq!(
-            parse(&["map.bsp", "--shot-eye", "1,2,3"]),
-            Err("--shot-eye must follow --screenshot".into())
+            options(&["map.bsp", "--team", "spec"]).team,
+            Some(Team::Spectator)
         );
         assert_eq!(
-            parse(&["map.bsp", "--shot-light", "1,2,3"]),
-            Err("--shot-light must follow --screenshot".into())
+            options(&["map.bsp", "--team", "spectator"]).team,
+            Some(Team::Spectator)
+        );
+        let freeplay = options(&["map.bsp", "--gametype", "freeplay"]);
+        assert_eq!(freeplay.gametype, GametypeKind::Freeplay);
+        assert!(freeplay.freeplay);
+    }
+
+    #[test]
+    fn local_and_remote_modes_are_mutually_exclusive_and_required() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["map.bsp", "--connect", "host:80"]).is_err());
+
+        let remote_defaults = options(&["--connect", "host:80"]);
+        assert_eq!(remote_defaults.name, "Player");
+        assert_eq!(remote_defaults.bots, 0);
+        assert!(!remote_defaults.enemy);
+        assert_eq!(remote_defaults.input, None);
+
+        let remote = options(&[
+            "--connect",
+            "game.example:27960",
+            "--name",
+            "  Ada Lovelace  ",
+            "--password",
+            "secret",
+            "--no-downloads",
+        ]);
+        assert_eq!(remote.input, None);
+        assert_eq!(remote.connect.as_deref(), Some("game.example:27960"));
+        assert_eq!(remote.name, "Ada Lovelace");
+        assert_eq!(remote.password.as_deref(), Some("secret"));
+        assert!(remote.no_downloads);
+    }
+
+    #[test]
+    fn remote_mode_rejects_each_local_server_option_when_explicit() {
+        for extra in [
+            vec!["--entry", "maps/a.bsp"],
+            vec!["--bots", "0"],
+            vec!["--enemy"],
+            vec!["--gametype", "bomb"],
+            vec!["--freeplay"],
+            vec!["--server-bin", "qf-server"],
+        ] {
+            let mut args = vec!["--connect", "host:80"];
+            args.extend(extra);
+            assert!(
+                parse(&args).is_err(),
+                "accepted remote/local conflict: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bot_count_and_enemy_alias_are_consistent() {
+        let implicit_enemy = options(&["map.bsp", "--enemy"]);
+        assert_eq!(implicit_enemy.bots, 1);
+        assert!(implicit_enemy.enemy);
+
+        for (count, expected_enemy) in [("0", false), ("1", true), ("63", true)] {
+            let parsed = options(&["map.bsp", "--bots", count]);
+            assert_eq!(parsed.bots, count.parse::<u8>().unwrap());
+            assert_eq!(parsed.enemy, expected_enemy);
+        }
+        assert!(parse(&["map.bsp", "--bots", "64"]).is_err());
+        assert!(parse(&["map.bsp", "--bots", "-1"]).is_err());
+        assert!(parse(&["map.bsp", "--bots", "0", "--enemy"]).is_err());
+    }
+
+    #[test]
+    fn names_are_trimmed_and_limited_by_unicode_characters() {
+        assert_eq!(options(&["map.bsp", "--name", "  Ada "]).name, "Ada");
+        let exactly_32 = "界".repeat(32);
+        let parsed = parse_args_from(["map.bsp".to_owned(), format!("--name={exactly_32}")]);
+        let CliAction::Run(parsed) = parsed.unwrap() else {
+            panic!("expected run");
+        };
+        assert_eq!(parsed.name.chars().count(), 32);
+
+        for name in ["", "   "] {
+            assert!(parse(&["map.bsp", "--name", name]).is_err());
+        }
+        let too_long = "界".repeat(33);
+        assert!(parse_args_from(["map.bsp".to_owned(), format!("--name={too_long}")]).is_err());
+    }
+
+    #[test]
+    fn connect_accepts_host_ipv4_and_bracketed_ipv6() {
+        for endpoint in [
+            "localhost:27960",
+            "127.0.0.1:80",
+            "[::1]:27960",
+            "[2001:db8::1]:443",
+        ] {
+            let parsed = options(&["--connect", endpoint]);
+            assert_eq!(parsed.connect.as_deref(), Some(endpoint));
+        }
+    }
+
+    #[test]
+    fn connect_rejects_missing_ambiguous_or_invalid_host_and_port() {
+        for endpoint in [
+            "",
+            ":80",
+            "localhost:",
+            "localhost:abc",
+            "localhost:65536",
+            "host:80:90",
+            "2001:db8::1:80",
+            "[::1]80",
+            "host name:80",
+            "localhost:+80",
+        ] {
+            assert!(
+                parse(&["--connect", endpoint]).is_err(),
+                "accepted {endpoint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_overrides_require_screenshot_without_ordering_constraints() {
+        for (flag, value) in [
+            ("--shot-eye", "1,2,3"),
+            ("--shot-angles", "1,2,3"),
+            ("--shot-size", "640x480"),
+            ("--shot-light", "1,2,3"),
+        ] {
+            assert!(parse(&["map.bsp", flag, value]).is_err());
+            assert!(parse(&["map.bsp", flag, value, "--screenshot", "out.png"]).is_ok());
+            assert!(parse(&["map.bsp", "--screenshot", "out.png", flag, value]).is_ok());
+        }
+
+        assert!(parse(&["--connect", "host:80", "--screenshot", "out.png"]).is_ok());
+        assert!(
+            parse(&[
+                "--connect",
+                "host:80",
+                "--hud",
+                "custom",
+                "--screenshot",
+                "out.png",
+                "--shot-eye",
+                "1,2,3"
+            ])
+            .is_ok()
         );
         assert_eq!(
-            parse(&["map.bsp", "--team", "green"]),
-            Err("--team requires alpha, beta, spec, or spectator".into())
+            options(&["map.bsp", "--screenshot", "out.png"])
+                .screenshot
+                .unwrap()
+                .size,
+            (1280, 720)
         );
-        assert_eq!(
-            parse(&["map.bsp", "--sensitivity", "0"]),
-            Err("--sensitivity requires a positive number".into())
-        );
-        assert_eq!(
-            parse(&["map.bsp", "--fov", "180"]),
-            Err("--fov requires horizontal degrees between 1 and 179".into())
-        );
-        assert_eq!(
-            parse(&["map.bsp", "--trace-frames", "0"]),
-            Err("--trace-frames requires a positive integer".into())
-        );
-        assert_eq!(parse(&[]), Err("missing map input".into()));
+        assert!(parse(&["map.bsp", "--screenshot", "out.png", "--shot-size", "0x720"]).is_err());
+    }
+
+    #[test]
+    fn trace_flags_and_numeric_validation_remain_supported() {
+        assert!(parse(&["map.bsp", "--trace", "trace.json"]).is_ok());
+        assert!(parse(&["map.bsp", "--trace-frames", "12"]).is_ok());
+        assert!(parse(&["map.bsp", "--trace", "trace.json", "--trace-frames", "12"]).is_ok());
+        assert!(parse(&["map.bsp", "--trace-frames", "0"]).is_err());
+
+        for value in ["0", "-1", "NaN", "inf"] {
+            assert!(parse(&["map.bsp", "--sensitivity", value]).is_err());
+        }
+        for value in ["1", "179", "NaN", "inf"] {
+            assert!(parse(&["map.bsp", "--fov", value]).is_err());
+        }
+        for value in ["1,2", "1,2,NaN", "1,2,3,4"] {
+            assert!(parse(&["map.bsp", "--screenshot", "out.png", "--shot-light", value]).is_err());
+        }
     }
 }

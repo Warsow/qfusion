@@ -39,7 +39,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let map = match LoadedMap::load(&options.input, options.entry.as_deref()) {
+    let Some(input) = options.input.as_deref() else {
+        eprintln!("error: remote networking is not wired up yet");
+        std::process::exit(1);
+    };
+    let map = match LoadedMap::load(input, options.entry.as_deref()) {
         Ok(map) => map,
         Err(error) => {
             eprintln!("error: {error}\n{}", cli::USAGE);

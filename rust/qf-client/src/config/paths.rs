@@ -18,6 +18,14 @@ pub fn config_dir() -> Option<PathBuf> {
     base.map(|base| base.join("qfusion"))
 }
 
+/// Resolve the managed QFusion download cache directory.
+///
+/// This is <config_dir>/downloads/basewsw when [config_dir] succeeds, and
+/// None otherwise. It only derives a path and does not create directories.
+pub fn downloads_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("downloads").join("basewsw"))
+}
+
 /// Resolve the optional HUD layout file path.
 ///
 /// This is `<config_dir>/hud.toml` when [`config_dir`] succeeds, and `None` otherwise.
@@ -41,9 +49,14 @@ mod tests {
         if let Some(config) = config_dir() {
             assert_eq!(hud_layout_path(), Some(config.join("hud.toml")));
             assert_eq!(keybinds_path(), Some(config.join("keybinds.toml")));
+            assert_eq!(
+                downloads_dir(),
+                Some(config.join("downloads").join("basewsw"))
+            );
         } else {
             assert_eq!(hud_layout_path(), None);
             assert_eq!(keybinds_path(), None);
+            assert_eq!(downloads_dir(), None);
         }
     }
 }

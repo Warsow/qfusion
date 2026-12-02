@@ -18,8 +18,10 @@
 //! # Lifecycle
 //!
 //! The executable first parses trace options, initializes tracing, and parses the normal CLI
-//! options.  It loads the requested BSP or PK3 map, optionally renders a headless screenshot,
-//! or creates a [`crate::session::LocalGameSession`] and hands it to [`crate::app::App`].  Winit creates the
+//! options. Local runs load a BSP or PK3 map, optionally render a headless screenshot, or
+//! create a [`crate::session::LocalGameSession`] and hand it to [`crate::app::App`]. Remote
+//! connection options currently produce a clear not-yet-wired error before map loading.
+//! For local runs, Winit creates the
 //! native window and renderer when the event loop resumes, then each redraw advances the
 //! simulation, updates audio and effects, synchronizes the HUD, builds a canvas, and renders a
 //! scene.  Window close and event-loop exit stop recording and release event-loop resources.
@@ -65,7 +67,7 @@
 //! let CliAction::Run(options) = action.unwrap() else {
 //!     panic!("expected a run request");
 //! };
-//! assert_eq!(options.input, std::path::PathBuf::from("map.bsp"));
+//! assert_eq!(options.input, Some(std::path::PathBuf::from("map.bsp")));
 //! assert_eq!(options.sensitivity, 2.5);
 //! assert_eq!(options.fov, 90.0);
 //! ```
