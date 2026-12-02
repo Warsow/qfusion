@@ -2236,6 +2236,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qf-protocol"
+version = "0.1.0"
+dependencies = [
+ "qf-math",
+ "qf-sim",
+]
+
+[[package]]
 name = "qf-render"
 version = "0.1.0"
 dependencies = [
