@@ -2261,6 +2261,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qf-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "getrandom 0.3.4",
+ "profiling",
+ "qf-content",
+ "qf-math",
+ "qf-protocol",
+ "qf-sim",
+ "rhai",
+ "tracing",
+ "tracing-chrome",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "qf-sim"
 version = "0.1.0"
 dependencies = [

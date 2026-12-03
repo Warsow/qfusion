@@ -32,6 +32,15 @@ impl MapEntities {
         schedule::warmup(&mut self.world);
     }
 
+    /// Replaces the walking state without treating the update as a teleport.
+    ///
+    /// This is intended for server-owned changes to movement statistics while
+    /// preserving the current pose and replication teleport sequence.
+    pub fn set_player_preserving_teleport(&mut self, slot: u8, player: WalkPlayer) {
+        players::spawn_preserving_teleport(&mut self.world, slot, player);
+        schedule::warmup(&mut self.world);
+    }
+
     /// Removes the player of `slot`; returns whether there was one.
     pub fn remove_player(&mut self, slot: u8) -> bool {
         players::despawn(&mut self.world, slot)

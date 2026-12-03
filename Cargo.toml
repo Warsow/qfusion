@@ -1,6 +1,6 @@
 [workspace]
-members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-render", "rust/qf-client", "rust/qf-protocol"]
-default-members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-render", "rust/qf-client", "rust/qf-protocol"]
+members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-render", "rust/qf-client", "rust/qf-protocol", "rust/qf-server"]
+default-members = ["rust/qf-math", "rust/qf-content", "rust/qf-sim", "rust/qf-game", "rust/qf-audio", "rust/qf-render", "rust/qf-client", "rust/qf-protocol", "rust/qf-server"]
 resolver = "3"
 
 [workspace.dependencies]

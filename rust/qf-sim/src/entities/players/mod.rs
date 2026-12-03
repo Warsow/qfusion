@@ -108,8 +108,16 @@ pub(super) fn default_walker() -> Walker {
     ))
 }
 
-#[allow(clippy::collapsible_if)]
 pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
+    spawn_with_teleport(world, slot, player, true);
+}
+
+pub(super) fn spawn_preserving_teleport(world: &mut World, slot: u8, player: WalkPlayer) {
+    spawn_with_teleport(world, slot, player, false);
+}
+
+#[allow(clippy::collapsible_if)]
+fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_teleport: bool) {
     assert!(
         usize::from(slot) < SLOT_CAPACITY,
         "player slot exceeds supported capacity"
@@ -199,7 +207,7 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
     }
     sync_slot_index(world, usize::from(slot), entity);
     super::replication::initialize_player(world, entity, slot);
-    if existing.is_some() {
+    if existing.is_some() && bump_teleport {
         if let Some(mut seq) = world.get_mut::<super::replication::TeleportSeq>(entity) {
             seq.0 = seq.0.wrapping_add(1);
         }
