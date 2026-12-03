@@ -1,0 +1,3670 @@
+//! Sans-I/O client networking phases and the nonblocking UDP runtime adapter.
+
+pub mod world;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use qf_content::assets::{AssetManager, AssetReference, EntityModelReference};
+use qf_math::Vec3;
+use qf_protocol::driver::{SessionEndpoint, UnreliableBody};
+use qf_protocol::messages::{
+    C2SReliable, GametypeWire, HandshakeMsg, NetGameEvent, S2CReliable, SnapshotPacket,
+};
+use qf_protocol::{
+    ClientId, MAX_DATAGRAM, MonoTime, NetStats, PacketHeader, PacketKind, RejectReason,
+    SessionToken, SlotId, SpawnCount,
+};
+use qf_sim::combat::{PlayerInput, Team};
+use qf_sim::entities::MoverWorld;
+use qf_sim::entities::{DynamicModelView, Gametype, MoverPose};
+use qf_sim::movement::bsp_world::BspWorld;
+use qf_sim::movement::pmove::PmoveWorld;
+use qf_sim::movement::walk::WalkCommand;
+
+use crate::content::LoadedMap;
+use crate::session::download::{
+    DownloadError, DownloadPoll, DownloadProgress, DownloadRequest, PackDownloadWorker,
+};
+use crate::session::interp::{InterpolatedWorld, SnapshotInterpolator};
+use crate::session::predict::{ClientPrediction, PredictionError};
+use crate::session::types::{
+    AudioInitData, AuthoritativeWorldState, BombHud, ClientNetMetrics, GametypeKind, NetPlayerView,
+    RoleState, SessionPlayer, SessionSnapshot, SessionStepOutput, SpectatorMode,
+};
+use crate::session::{MovementRecorder, SessionStepOutput as StepOutput};
+
+const MAX_PRINTS: usize = 256;
+const MAX_DATAGRAMS_PER_PUMP: usize = 32;
+const MAX_RELIABLE_EVENTS_QUEUED: usize = 4096;
+const MAX_PENDING_USERCMD_BATCHES: usize = 128;
+const FIXED_TICK: Duration = Duration::from_millis(8);
+const MAX_PAK_SIZE: u64 = 256 * 1024 * 1024;
+
+/// The immutable server content contract received in the reliable ServerData message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerContentSpec {
+    /// Server spawn/session generation.
+    pub spawn_count: SpawnCount,
+    /// Requested gametype.
+    pub gametype: GametypeWire,
+    /// Server content policy flags.
+    pub flags: qf_protocol::ServerFlags,
+    /// Stable map name.
+    pub map_name: String,
+    /// VFS BSP entry for the map.
+    pub map_entry: String,
+    /// SHA-256 digest of the BSP bytes.
+    pub map_sha256: [u8; 32],
+    /// Server-declared content archive manifest.
+    pub content_manifest: Vec<qf_protocol::PakDescriptor>,
+    /// Optional base URL for missing content downloads.
+    pub content_http_url: Option<String>,
+    /// Initial server key/value information.
+    pub server_info: Vec<(String, String)>,
+    /// Maximum number of client slots.
+    pub max_clients: u8,
+    /// Authoritative local-player slot.
+    pub local_slot: SlotId,
+    /// Generic gametype option schema.
+    pub options_schema: Vec<qf_protocol::GametypeOptionDef>,
+}
+
+/// Failure while validating or loading server-selected content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContentError {
+    /// A required archive is not present after downloads complete.
+    MissingPack(String),
+    /// An archive with the manifest digest has an inconsistent size or identity.
+    WrongPack(String),
+    /// The map could not be loaded from the VFS or preloaded map.
+    MapLoad(String),
+    /// The map entry/name/digest differs from the server contract.
+    MapHashMismatch,
+    /// A verification witness was replayed against a different content contract.
+    StaleWitness,
+    /// Invalid or unsafe content metadata.
+    InvalidSpec(String),
+    /// The server requested a gametype this client cannot present.
+    UnsupportedGametype(String),
+}
+
+impl fmt::Display for ContentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPack(name) => write!(f, "required pack is missing: {name}"),
+            Self::WrongPack(name) => write!(f, "pack does not match the manifest: {name}"),
+            Self::MapLoad(message) => write!(f, "map loading failed: {message}"),
+            Self::MapHashMismatch => f.write_str("loaded BSP does not match the server map digest"),
+            Self::StaleWitness => f.write_str("verified content belongs to a different session"),
+            Self::InvalidSpec(message) => write!(f, "invalid server content spec: {message}"),
+            Self::UnsupportedGametype(name) => write!(f, "unsupported gametype: {name}"),
+        }
+    }
+}
+
+impl Error for ContentError {}
+
+/// A content proof bound to a specific client, token, spawn and complete server spec.
+pub struct VerifiedClientContent {
+    client_id: ClientId,
+    token: SessionToken,
+    spec: ServerContentSpec,
+    map: LoadedMap,
+    assets: Arc<AssetManager>,
+    audio: AudioInitData,
+    entity_assets: Vec<qf_sim::entities::EntityAssetRequirements>,
+    gametype: GametypeKind,
+}
+
+/// Verifies mounted archives and map bytes, then freezes content into a session witness.
+pub fn verify_server_content(
+    spec: &ServerContentSpec,
+    client_id: ClientId,
+    token: SessionToken,
+    mut assets: AssetManager,
+    preloaded: Option<LoadedMap>,
+) -> Result<VerifiedClientContent, ContentError> {
+    validate_content_spec(spec)?;
+    let gametype = match &spec.gametype {
+        GametypeWire::Bomb => GametypeKind::Bomb,
+        GametypeWire::Freeplay => GametypeKind::Freeplay,
+        GametypeWire::Custom(name) => return Err(ContentError::UnsupportedGametype(name.clone())),
+    };
+
+    let allowed: Vec<[u8; 32]> = spec.content_manifest.iter().map(|pak| pak.sha256).collect();
+    assets.set_pure_paks(spec.flags.pure.then_some(allowed.as_slice()));
+
+    for descriptor in &spec.content_manifest {
+        let mounted = assets.vfs().pak_by_sha256(&descriptor.sha256);
+        if let Some(pak) = mounted {
+            if pak.size_bytes != descriptor.size_bytes {
+                return Err(ContentError::WrongPack(descriptor.pak_name.clone()));
+            }
+        } else if spec.flags.pure || descriptor.required {
+            return Err(ContentError::MissingPack(descriptor.pak_name.clone()));
+        }
+    }
+
+    let map = if !spec.flags.pure {
+        if let Some(map) = preloaded {
+            map
+        } else {
+            LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None)
+                .map_err(ContentError::MapLoad)?
+        }
+    } else {
+        LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None).map_err(ContentError::MapLoad)?
+    };
+    if map.identity.name != spec.map_name
+        || map.identity.entry != spec.map_entry
+        || map.identity.sha256 != spec.map_sha256
+    {
+        return Err(ContentError::MapHashMismatch);
+    }
+
+    assets.load_shaders();
+    let assets = Arc::new(assets);
+    let gametype_rule = match gametype {
+        GametypeKind::Bomb => Gametype::bomb(),
+        GametypeKind::Freeplay => Gametype::freeplay(),
+    };
+    let mut entities = map.spawn_gametype_entities(&gametype_rule);
+    entities.set_asset_manager(Arc::clone(&assets));
+    let static_assets: Arc<[AssetReference]> = entities
+        .static_asset_references()
+        .unwrap_or_else(|| Arc::from(Vec::<AssetReference>::new()));
+    let audio = AudioInitData {
+        assets: Arc::clone(&assets),
+        static_assets,
+        speaker_sounds: entities.speaker_sounds(),
+        initial_speaker_events: entities.initial_speaker_events(),
+        speaker_warnings: entities.speaker_warnings().to_vec(),
+        mover_specs: entities.mover_sound_specs(),
+    };
+    let entity_assets = entities.entity_asset_requirements();
+
+    Ok(VerifiedClientContent {
+        client_id,
+        token,
+        spec: spec.clone(),
+        map,
+        assets,
+        audio,
+        entity_assets,
+        gametype,
+    })
+}
+
+fn validate_content_spec(spec: &ServerContentSpec) -> Result<(), ContentError> {
+    if spec.map_name.is_empty()
+        || spec.map_name.contains('/')
+        || spec.map_name.contains('\\')
+        || spec.map_name == "."
+        || spec.map_name == ".."
+        || spec.map_name.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ContentError::InvalidSpec("unsafe map name".into()));
+    }
+    let normalized = spec.map_entry.replace('\\', "/");
+    if !normalized.starts_with("maps/")
+        || !normalized.to_ascii_lowercase().ends_with(".bsp")
+        || normalized
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || normalized.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ContentError::InvalidSpec("unsafe map entry".into()));
+    }
+    if spec.max_clients == 0 || spec.local_slot.as_u8() >= spec.max_clients {
+        return Err(ContentError::InvalidSpec(
+            "local slot exceeds max clients".into(),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    let mut digests = BTreeSet::new();
+    for pak in &spec.content_manifest {
+        let name = &pak.pak_name;
+        let path = std::path::Path::new(name);
+        if name.is_empty()
+            || path.file_name().and_then(|part| part.to_str()) != Some(name.as_str())
+            || !name.to_ascii_lowercase().ends_with(".pk3")
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_control() || b == b'/' || b == b'\\')
+        {
+            return Err(ContentError::InvalidSpec(format!(
+                "unsafe pack name {name:?}"
+            )));
+        }
+        if pak.size_bytes > MAX_PAK_SIZE {
+            return Err(ContentError::InvalidSpec(format!("pack too large: {name}")));
+        }
+        if !names.insert(name.to_ascii_lowercase()) || !digests.insert(pak.sha256) {
+            return Err(ContentError::InvalidSpec(format!("duplicate pack: {name}")));
+        }
+    }
+    Ok(())
+}
+
+/// A value-consuming connection typestate wrapper.
+pub struct ClientConn<S> {
+    state: S,
+}
+
+/// Initial client handshake state.
+pub struct Connecting {
+    handshake: qf_protocol::ClientHandshake,
+    config: ConnectConfig,
+    last_now: MonoTime,
+    started: MonoTime,
+}
+
+/// Established protocol endpoint and immutable handshake identity.
+struct EstablishedCore {
+    endpoint: SessionEndpoint<C2SReliable, S2CReliable>,
+    client_id: ClientId,
+    token: SessionToken,
+    slot: SlotId,
+    sim_hz: u16,
+    snapshot_hz: u16,
+    config: ConnectConfig,
+    last_now: MonoTime,
+    last_receive: MonoTime,
+    timed_out: bool,
+    disconnected: Option<String>,
+    tick: u32,
+    reliable: VecDeque<S2CReliable>,
+    snapshots: VecDeque<SnapshotPacket>,
+    outbound: VecDeque<qf_protocol::UserCmdBatch>,
+    queued_cmd_seq: Option<u32>,
+    recent_usercmds: VecDeque<qf_protocol::UserCmd>,
+    redundant_tail: u8,
+    pending_usercmd_handoff: bool,
+    #[cfg(test)]
+    force_usercmd_buffer_full: bool,
+    full_snapshot_requested: bool,
+}
+
+/// Connected but still awaiting the authoritative ServerData contract.
+pub struct AwaitingServerData {
+    core: EstablishedCore,
+}
+
+/// Required manifest content is being resolved or downloaded.
+pub struct DownloadingContent {
+    core: EstablishedCore,
+    spec: ServerContentSpec,
+    missing: VecDeque<qf_protocol::PakDescriptor>,
+    waiting_request: Option<u64>,
+    progress: Option<(String, DownloadProgress, usize, usize)>,
+}
+
+/// All required packs are mounted; map validation is now performed locally.
+pub struct Loading {
+    core: EstablishedCore,
+    spec: ServerContentSpec,
+}
+
+/// Begin has been queued and the first complete authoritative baseline is pending.
+pub struct ReadyForFirstSnap {
+    core: EstablishedCore,
+    spec: ServerContentSpec,
+    content: VerifiedClientContent,
+    history: world::WorldHistory,
+    interp: SnapshotInterpolator,
+    metrics: ClientNetMetrics,
+    options_values: BTreeMap<String, String>,
+    server_info: BTreeMap<String, String>,
+    prints: VecDeque<(qf_protocol::PrintKind, String)>,
+    effects: SessionStepOutput,
+    camera: SpectatorMode,
+}
+
+/// Fully initialized network session with prediction and presentation history.
+pub struct Active {
+    core: EstablishedCore,
+    spec: ServerContentSpec,
+    content: VerifiedClientContent,
+    world: AuthoritativeWorldState,
+    history: world::WorldHistory,
+    interp: SnapshotInterpolator,
+    presentation: Option<InterpolatedWorld>,
+    prediction: ClientPrediction,
+    metrics: ClientNetMetrics,
+    options_values: BTreeMap<String, String>,
+    server_info: BTreeMap<String, String>,
+    prints: VecDeque<(qf_protocol::PrintKind, String)>,
+    effects: SessionStepOutput,
+    accumulator: Duration,
+    next_cmd_seq: u32,
+    local_tick: u32,
+    camera: SpectatorMode,
+    initial_visibility_pending: bool,
+}
+
+/// User-visible connection phase and its owned typestate value.
+#[allow(clippy::large_enum_variant)]
+pub enum ClientPhase {
+    /// No active connection.
+    Disconnected,
+    /// Sending Hello/Connect messages.
+    Connecting(ClientConn<Connecting>),
+    /// Waiting for the server content contract.
+    AwaitingServerData(ClientConn<AwaitingServerData>),
+    /// Resolving required server packs.
+    DownloadingContent(ClientConn<DownloadingContent>),
+    /// Preparing and verifying map content.
+    Loading(ClientConn<Loading>),
+    /// Waiting for the first complete snapshot baseline.
+    ReadyForFirstSnap(ClientConn<ReadyForFirstSnap>),
+    /// Running the active network session.
+    Active(ClientConn<Active>),
+    /// Terminal connection error.
+    Failed(ConnectionError),
+}
+
+/// Coarse connection status for UI presentation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionUiStatus {
+    /// No connection exists.
+    Disconnected,
+    /// Handshake is in progress.
+    Connecting { addr: SocketAddr },
+    /// One required pack is downloading.
+    Downloading {
+        pak_name: String,
+        bytes_done: u64,
+        bytes_total: u64,
+        pak_index: usize,
+        pak_count: usize,
+    },
+    /// A verified local map is being loaded.
+    Loading { map_name: String },
+    /// Waiting for first state after Begin.
+    WaitingForSnapshot { map_name: String },
+    /// The session is active.
+    Active,
+    /// Connection failed.
+    Error(String),
+}
+
+/// Client connection configuration, copied into the initial handshake state.
+#[derive(Clone, Debug)]
+pub struct ConnectConfig {
+    /// Remote server address.
+    pub addr: SocketAddr,
+    /// Unique client handshake nonce.
+    pub nonce: u64,
+    /// Display name.
+    pub name: String,
+    /// Initial user-information pairs.
+    pub user_info: Vec<(String, String)>,
+    /// Optional server password.
+    pub password: Option<String>,
+    /// Optional initial team selection.
+    pub initial_team: Option<Team>,
+    /// Whether manifest-driven downloads are disabled.
+    pub no_downloads: bool,
+    /// Directory for verified downloaded packs.
+    pub downloads_dir: Option<PathBuf>,
+}
+
+/// Resources injected by the caller; this type never starts background work.
+pub struct ClientResources {
+    assets: Option<AssetManager>,
+    preloaded: Option<LoadedMap>,
+    next_request_id: u64,
+    outstanding: Option<DownloadRequest>,
+    download_taken: bool,
+    progress: Option<(u64, DownloadProgress)>,
+    completion: Option<(u64, Result<PathBuf, DownloadError>)>,
+    invalidated_requests: BTreeSet<u64>,
+}
+
+impl ClientResources {
+    /// Creates resources with a uniquely owned asset manager and optional preloaded map.
+    pub fn new(assets: AssetManager, preloaded: Option<LoadedMap>) -> Self {
+        Self {
+            assets: Some(assets),
+            preloaded,
+            next_request_id: 1,
+            outstanding: None,
+            download_taken: false,
+            progress: None,
+            completion: None,
+            invalidated_requests: BTreeSet::new(),
+        }
+    }
+
+    /// Transfers the single outstanding HTTP request to the runtime worker.
+    pub fn take_download_request(&mut self) -> Option<DownloadRequest> {
+        if self.download_taken {
+            return None;
+        }
+        let request = self.outstanding.clone();
+        self.download_taken = request.is_some();
+        request
+    }
+
+    /// Records progress for the currently outstanding request only.
+    pub fn report_download_progress(
+        &mut self,
+        request_id: u64,
+        progress: DownloadProgress,
+    ) -> Result<(), ConnectionError> {
+        if self.invalidated_requests.contains(&request_id)
+            || self
+                .outstanding
+                .as_ref()
+                .is_none_or(|request| request.request_id != request_id)
+            || self.completion.is_some()
+        {
+            return Err(ConnectionError::Download(DownloadError::InvalidRequest(
+                "progress does not match the outstanding request".into(),
+            )));
+        }
+        self.progress = Some((request_id, progress));
+        Ok(())
+    }
+
+    /// Completes the currently outstanding request exactly once.
+    pub fn complete_download(
+        &mut self,
+        request_id: u64,
+        result: Result<PathBuf, DownloadError>,
+    ) -> Result<(), ConnectionError> {
+        if self.invalidated_requests.contains(&request_id)
+            || self
+                .outstanding
+                .as_ref()
+                .is_none_or(|request| request.request_id != request_id)
+            || self.completion.is_some()
+        {
+            return Err(ConnectionError::Download(DownloadError::InvalidRequest(
+                "completion does not match the outstanding request".into(),
+            )));
+        }
+        self.completion = Some((request_id, result));
+        Ok(())
+    }
+
+    fn issue_download(
+        &mut self,
+        base_url: String,
+        pak: qf_protocol::PakDescriptor,
+        client_id: ClientId,
+        token: SessionToken,
+        directory: PathBuf,
+    ) -> Result<u64, ConnectionError> {
+        if self.outstanding.is_some() || self.completion.is_some() {
+            return Err(ConnectionError::Content(ContentError::InvalidSpec(
+                "another download is still outstanding".into(),
+            )));
+        }
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.checked_add(1).ok_or_else(|| {
+            ConnectionError::Content(ContentError::InvalidSpec(
+                "download request id space exhausted".into(),
+            ))
+        })?;
+        self.download_taken = false;
+        self.outstanding = Some(DownloadRequest {
+            request_id,
+            base_url,
+            pak,
+            client_id,
+            token,
+            directory,
+        });
+        self.progress = None;
+        Ok(request_id)
+    }
+
+    fn take_completion(&mut self, request_id: u64) -> Option<Result<PathBuf, DownloadError>> {
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.progress = None;
+            self.outstanding = None;
+            self.download_taken = false;
+            return self.completion.take().map(|(_, result)| result);
+        }
+        None
+    }
+
+    fn invalidate_request(&mut self, request_id: u64) {
+        self.invalidated_requests.insert(request_id);
+        if self
+            .outstanding
+            .as_ref()
+            .is_some_and(|r| r.request_id == request_id)
+        {
+            self.outstanding = None;
+            self.download_taken = false;
+        }
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.completion = None;
+        }
+        self.progress = None;
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(request) = self.outstanding.as_ref() {
+            self.invalidated_requests.insert(request.request_id);
+        }
+        self.outstanding = None;
+        self.completion = None;
+        self.progress = None;
+        self.download_taken = false;
+    }
+}
+
+/// Owned failure from networking, protocol decoding, content, or prediction.
+#[derive(Clone, Debug)]
+pub enum ConnectionError {
+    /// Required content is missing and cannot be downloaded.
+    MissingContent,
+    /// The server negotiated a gametype not presented by this client.
+    UnsupportedGametype(String),
+    /// The managed local server exited unexpectedly.
+    LocalServerCrashed(String),
+    /// The server rejected the handshake.
+    Rejected {
+        /// Machine-readable server reason.
+        reason: RejectReason,
+        /// Server-provided explanation.
+        message: String,
+    },
+    /// A handshake or endpoint deadline elapsed.
+    Timeout,
+    /// The established server session sent a token-bound disconnect.
+    Disconnected(String),
+    /// Protocol parsing or endpoint failure.
+    Protocol(qf_protocol::ProtocolError),
+    /// Content verification or loading failure.
+    Content(ContentError),
+    /// Pack download failure.
+    Download(DownloadError),
+    /// Prediction or replay failure.
+    Prediction(PredictionError),
+    /// Socket or local runtime I/O failure.
+    Io(String),
+    /// Caller-supplied monotonic time moved backwards.
+    ClockRegression,
+    /// The configured simulation or snapshot rate is unsupported.
+    UnsupportedRate { sim_hz: u16, snapshot_hz: u16 },
+    /// The server did not send ServerData or the data is inconsistent.
+    InvalidServerData(String),
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingContent => f.write_str("required server content is unavailable"),
+            Self::UnsupportedGametype(name) => write!(f, "unsupported gametype: {name}"),
+            Self::LocalServerCrashed(message) => write!(f, "local server crashed: {message}"),
+            Self::Rejected { reason, message } => {
+                write!(f, "server rejected connection ({reason:?}): {message}")
+            }
+            Self::Timeout => f.write_str("network session timed out"),
+            Self::Disconnected(message) => write!(f, "server disconnected: {message}"),
+            Self::Protocol(error) => write!(f, "protocol error: {error}"),
+            Self::Content(error) => write!(f, "content error: {error}"),
+            Self::Download(error) => write!(f, "download error: {error}"),
+            Self::Prediction(error) => write!(f, "prediction error: {error}"),
+            Self::Io(message) => write!(f, "network I/O error: {message}"),
+            Self::ClockRegression => f.write_str("caller supplied a regressing monotonic time"),
+            Self::UnsupportedRate {
+                sim_hz,
+                snapshot_hz,
+            } => write!(
+                f,
+                "unsupported network rates: simulation {sim_hz} Hz, snapshots {snapshot_hz} Hz"
+            ),
+            Self::InvalidServerData(message) => write!(f, "invalid server data: {message}"),
+        }
+    }
+}
+
+impl Error for ConnectionError {}
+
+impl From<qf_protocol::ProtocolError> for ConnectionError {
+    fn from(error: qf_protocol::ProtocolError) -> Self {
+        Self::Protocol(error)
+    }
+}
+impl From<ContentError> for ConnectionError {
+    fn from(error: ContentError) -> Self {
+        Self::Content(error)
+    }
+}
+impl From<DownloadError> for ConnectionError {
+    fn from(error: DownloadError) -> Self {
+        Self::Download(error)
+    }
+}
+impl From<PredictionError> for ConnectionError {
+    fn from(error: PredictionError) -> Self {
+        Self::Prediction(error)
+    }
+}
+impl ClientConn<Connecting> {
+    /// Validates a negotiated Welcome and creates the token-bound session endpoint.
+    pub fn on_welcome(
+        mut self,
+        welcome: HandshakeMsg,
+        now: MonoTime,
+    ) -> Result<ClientConn<AwaitingServerData>, ConnectionError> {
+        if now.0 < self.state.last_now.0 {
+            return Err(ConnectionError::ClockRegression);
+        }
+        let (client_id, slot, token, sim_hz, snapshot_hz) = match welcome {
+            HandshakeMsg::Welcome {
+                client_id,
+                slot,
+                session_token,
+                sim_hz,
+                snapshot_hz,
+            } => (client_id, slot, session_token, sim_hz, snapshot_hz),
+            _ => {
+                return Err(ConnectionError::InvalidServerData(
+                    "expected Welcome".into(),
+                ));
+            }
+        };
+        if sim_hz != 125 || snapshot_hz == 0 || snapshot_hz > sim_hz {
+            return Err(ConnectionError::UnsupportedRate {
+                sim_hz,
+                snapshot_hz,
+            });
+        }
+        self.state.handshake.handle(
+            now,
+            &HandshakeMsg::Welcome {
+                client_id,
+                slot,
+                session_token: token,
+                sim_hz,
+                snapshot_hz,
+            },
+        )?;
+        self.state.last_now = now;
+        let endpoint = SessionEndpoint::<C2SReliable, S2CReliable>::new(token, now);
+        Ok(ClientConn {
+            state: AwaitingServerData {
+                core: EstablishedCore {
+                    endpoint,
+                    client_id,
+                    token,
+                    slot,
+                    sim_hz,
+                    snapshot_hz,
+                    config: self.state.config,
+                    last_now: now,
+                    last_receive: now,
+                    timed_out: false,
+                    disconnected: None,
+                    tick: 0,
+                    reliable: VecDeque::new(),
+                    snapshots: VecDeque::new(),
+                    outbound: VecDeque::with_capacity(MAX_PENDING_USERCMD_BATCHES),
+                    queued_cmd_seq: None,
+                    recent_usercmds: VecDeque::with_capacity(4),
+                    redundant_tail: 0,
+                    pending_usercmd_handoff: false,
+                    #[cfg(test)]
+                    force_usercmd_buffer_full: false,
+                    full_snapshot_requested: false,
+                },
+            },
+        })
+    }
+}
+
+impl ClientConn<Loading> {
+    /// Queues Begin only when the verification witness matches this exact session contract.
+    ///
+    /// ```compile_fail
+    /// use qf_client::session::net::{ClientConn, Loading};
+    /// fn cannot_read_active_api(loading: &ClientConn<Loading>) {
+    ///     let _ = loading.snapshot();
+    /// }
+    /// ```
+    pub fn send_begin(
+        mut self,
+        content: VerifiedClientContent,
+    ) -> Result<ClientConn<ReadyForFirstSnap>, ConnectionError> {
+        if content.client_id != self.state.core.client_id
+            || content.token != self.state.core.token
+            || content.spec != self.state.spec
+            || content.spec.spawn_count != self.state.spec.spawn_count
+        {
+            return Err(ConnectionError::Content(ContentError::StaleWitness));
+        }
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::Begin {
+                spawn_count: content.spec.spawn_count,
+            })?;
+        let options_values = BTreeMap::new();
+        let server_info = self.state.spec.server_info.iter().cloned().collect();
+        let history = world::WorldHistory::new(self.state.spec.spawn_count);
+        let interp = SnapshotInterpolator::new(self.state.core.snapshot_hz);
+        Ok(ClientConn {
+            state: ReadyForFirstSnap {
+                core: self.state.core,
+                spec: self.state.spec,
+                content,
+                history,
+                interp,
+                metrics: ClientNetMetrics::default(),
+                options_values,
+                server_info,
+                prints: VecDeque::new(),
+                effects: SessionStepOutput::default(),
+                camera: SpectatorMode::FreeFly,
+            },
+        })
+    }
+}
+
+impl ClientPhase {
+    /// Starts a Sans-I/O client handshake using an explicit monotonic timestamp.
+    pub fn connect(config: ConnectConfig, now: MonoTime) -> Result<Self, ConnectionError> {
+        if config.nonce == 0 {
+            return Err(ConnectionError::InvalidServerData(
+                "client nonce must be nonzero".into(),
+            ));
+        }
+        let hello = HandshakeMsg::Hello {
+            client_nonce: config.nonce,
+            version: qf_protocol::PROTOCOL_VERSION,
+            name: config.name.clone(),
+        };
+        let connect = HandshakeMsg::Connect {
+            client_nonce: config.nonce,
+            server_challenge: 1,
+            user_info: config.user_info.clone(),
+            password: config.password.clone(),
+            initial_team: config.initial_team,
+        };
+        let handshake = qf_protocol::ClientHandshake::new(now, hello, connect)?;
+        Ok(Self::Connecting(ClientConn {
+            state: Connecting {
+                handshake,
+                config,
+                last_now: now,
+                started: now,
+            },
+        }))
+    }
+
+    /// Returns a coarse UI status without exposing typestate internals.
+    pub fn status(&self) -> ConnectionUiStatus {
+        match self {
+            Self::Disconnected => ConnectionUiStatus::Disconnected,
+            Self::Connecting(conn) => ConnectionUiStatus::Connecting {
+                addr: conn.state.config.addr,
+            },
+            Self::AwaitingServerData(conn) => ConnectionUiStatus::Connecting {
+                addr: conn.state.core.config.addr,
+            },
+            Self::DownloadingContent(conn) => {
+                let state = &conn.state;
+                if let Some((name, progress, index, count)) = &state.progress {
+                    ConnectionUiStatus::Downloading {
+                        pak_name: name.clone(),
+                        bytes_done: progress.bytes_done,
+                        bytes_total: progress.bytes_total,
+                        pak_index: *index,
+                        pak_count: *count,
+                    }
+                } else if let Some(pak) = state.missing.front() {
+                    ConnectionUiStatus::Downloading {
+                        pak_name: pak.pak_name.clone(),
+                        bytes_done: 0,
+                        bytes_total: pak.size_bytes,
+                        pak_index: 0,
+                        pak_count: state.missing.len(),
+                    }
+                } else {
+                    ConnectionUiStatus::Downloading {
+                        pak_name: String::new(),
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        pak_index: 0,
+                        pak_count: 0,
+                    }
+                }
+            }
+            Self::Loading(conn) => ConnectionUiStatus::Loading {
+                map_name: conn.state.spec.map_name.clone(),
+            },
+            Self::ReadyForFirstSnap(conn) => ConnectionUiStatus::WaitingForSnapshot {
+                map_name: conn.state.spec.map_name.clone(),
+            },
+            Self::Active(_) => ConnectionUiStatus::Active,
+            Self::Failed(error) => ConnectionUiStatus::Error(error.to_string()),
+        }
+    }
+
+    /// Supplies a raw datagram to the phase machine; malformed or oversized packets are ignored.
+    pub fn handle_datagram(&mut self, now: MonoTime, bytes: &[u8]) -> Result<(), ConnectionError> {
+        let last_now = match self {
+            Self::Connecting(conn) => Some(conn.state.last_now),
+            Self::AwaitingServerData(conn) => Some(conn.state.core.last_now),
+            Self::DownloadingContent(conn) => Some(conn.state.core.last_now),
+            Self::Loading(conn) => Some(conn.state.core.last_now),
+            Self::ReadyForFirstSnap(conn) => Some(conn.state.core.last_now),
+            Self::Active(conn) => Some(conn.state.core.last_now),
+            _ => None,
+        };
+        if last_now.is_some_and(|last| now.0 < last.0) {
+            *self = Self::Failed(ConnectionError::ClockRegression);
+            return Err(ConnectionError::ClockRegression);
+        }
+        if bytes.len() > MAX_DATAGRAM {
+            match self {
+                Self::Connecting(conn) => conn.state.last_now = now,
+                Self::AwaitingServerData(conn) => conn.state.core.last_now = now,
+                Self::DownloadingContent(conn) => conn.state.core.last_now = now,
+                Self::Loading(conn) => conn.state.core.last_now = now,
+                Self::ReadyForFirstSnap(conn) => conn.state.core.last_now = now,
+                Self::Active(conn) => conn.state.core.last_now = now,
+                _ => {}
+            }
+            return Ok(());
+        }
+        let phase = std::mem::replace(self, Self::Disconnected);
+        *self = match phase {
+            Self::Connecting(mut conn) => {
+                if now.0 < conn.state.last_now.0 {
+                    *self = Self::Failed(ConnectionError::ClockRegression);
+                    return Err(ConnectionError::ClockRegression);
+                }
+                match qf_protocol::decode_handshake_datagram(bytes, None) {
+                    Ok((_, message)) => match message {
+                        welcome @ HandshakeMsg::Welcome { .. } => {
+                            match conn.on_welcome(welcome, now) {
+                                Ok(next) => Self::AwaitingServerData(next),
+                                Err(error) => Self::Failed(error),
+                            }
+                        }
+                        rejected @ HandshakeMsg::ConnectRejected { .. } => {
+                            match conn.state.handshake.handle(now, &rejected) {
+                                Ok(()) => {
+                                    let (reason, message) = conn
+                                        .state
+                                        .handshake
+                                        .rejection()
+                                        .expect("rejected status carries details");
+                                    Self::Failed(ConnectionError::Rejected {
+                                        reason,
+                                        message: message.to_owned(),
+                                    })
+                                }
+                                Err(_) => Self::Connecting(conn),
+                            }
+                        }
+                        other => {
+                            let _ = conn.state.handshake.handle(now, &other);
+                            conn.state.last_now = now;
+                            Self::Connecting(conn)
+                        }
+                    },
+                    Err(_) => Self::Connecting(conn),
+                }
+            }
+            Self::AwaitingServerData(mut conn) => {
+                if let Err(error) = conn.state.core.receive_datagram(now, bytes) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+                Self::AwaitingServerData(conn)
+            }
+            Self::DownloadingContent(mut conn) => {
+                if let Err(error) = conn.state.core.receive_datagram(now, bytes) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+                Self::DownloadingContent(conn)
+            }
+            Self::Loading(mut conn) => {
+                if let Err(error) = conn.state.core.receive_datagram(now, bytes) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+                Self::Loading(conn)
+            }
+            Self::ReadyForFirstSnap(mut conn) => {
+                if let Err(error) = conn.state.core.receive_datagram(now, bytes) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+                Self::ReadyForFirstSnap(conn)
+            }
+            Self::Active(mut conn) => {
+                if let Err(error) = conn.state.core.receive_datagram(now, bytes) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+                Self::Active(conn)
+            }
+            other => other,
+        };
+        Ok(())
+    }
+
+    /// Performs bounded local phase work, never starting a worker or blocking on HTTP.
+    pub fn advance(
+        &mut self,
+        now: MonoTime,
+        resources: &mut ClientResources,
+    ) -> Result<(), ConnectionError> {
+        let phase = std::mem::replace(self, Self::Disconnected);
+        let result = match phase {
+            Self::Disconnected => Ok(Self::Disconnected),
+            Self::Failed(error) => Ok(Self::Failed(error)),
+            Self::Connecting(mut conn) => {
+                if now.0 < conn.state.last_now.0 {
+                    Err(ConnectionError::ClockRegression)
+                } else {
+                    conn.state.last_now = now;
+                    if now.saturating_sub(conn.state.started) >= Duration::from_secs(5) {
+                        Err(ConnectionError::Timeout)
+                    } else {
+                        Ok(Self::Connecting(conn))
+                    }
+                }
+            }
+            Self::AwaitingServerData(conn) => advance_awaiting(conn, now, resources),
+            Self::DownloadingContent(conn) => advance_download(conn, now, resources),
+            Self::Loading(conn) => advance_loading(conn, now, resources),
+            Self::ReadyForFirstSnap(conn) => advance_first_snapshot(conn, now),
+            Self::Active(conn) => advance_active(conn, now),
+        };
+        match result {
+            Ok(next) => {
+                *self = next;
+                Ok(())
+            }
+            Err(error) => {
+                let returned = error.clone();
+                *self = Self::Failed(error);
+                Err(returned)
+            }
+        }
+    }
+    /// Produces one handshake or established-session datagram into caller storage.
+    /// Call `confirm_transmit` after the socket handoff to commit any user-command batch.
+    pub fn poll_transmit(
+        &mut self,
+        now: MonoTime,
+        scratch: &mut [u8; MAX_DATAGRAM],
+    ) -> Result<Option<usize>, ConnectionError> {
+        if matches!(self, Self::ReadyForFirstSnap(_) | Self::Active(_)) {
+            let phase = std::mem::replace(self, Self::Disconnected);
+            let updated = match phase {
+                Self::ReadyForFirstSnap(conn) => advance_first_snapshot(conn, now),
+                Self::Active(conn) => advance_active(conn, now),
+                other => Ok(other),
+            };
+            match updated {
+                Ok(next) => *self = next,
+                Err(error) => {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
+            }
+        }
+        match self {
+            Self::Connecting(conn) => {
+                if now.0 < conn.state.last_now.0 {
+                    return Err(ConnectionError::ClockRegression);
+                }
+                let message = conn.state.handshake.poll_transmit(now)?;
+                conn.state.last_now = now;
+                let Some(message) = message else {
+                    return Ok(None);
+                };
+                let header = PacketHeader {
+                    kind: PacketKind::Handshake,
+                    payload_len: 0,
+                    sequence: 0,
+                    ack: 0,
+                    ack_bits: 0,
+                    session_token: 0,
+                    tick: 0,
+                };
+                qf_protocol::encode_handshake_datagram(header, &message, scratch)
+                    .map(Some)
+                    .map_err(Into::into)
+            }
+            Self::AwaitingServerData(conn) => conn.state.core.poll_transmit(now, scratch),
+            Self::DownloadingContent(conn) => conn.state.core.poll_transmit(now, scratch),
+            Self::Loading(conn) => conn.state.core.poll_transmit(now, scratch),
+            Self::ReadyForFirstSnap(conn) => conn.state.core.poll_transmit(now, scratch),
+            Self::Active(conn) => conn.state.core.poll_transmit(now, scratch),
+            Self::Disconnected | Self::Failed(_) => Ok(None),
+        }
+    }
+    /// Confirms whether the most recently polled datagram was handed to the socket.
+    /// A failed handoff preserves its user-command batch for retry.
+    pub fn confirm_transmit(&mut self, socket_handoff: bool) {
+        match self {
+            Self::AwaitingServerData(conn) => conn.state.core.confirm_transmit(socket_handoff),
+            Self::DownloadingContent(conn) => conn.state.core.confirm_transmit(socket_handoff),
+            Self::Loading(conn) => conn.state.core.confirm_transmit(socket_handoff),
+            Self::ReadyForFirstSnap(conn) => conn.state.core.confirm_transmit(socket_handoff),
+            Self::Active(conn) => conn.state.core.confirm_transmit(socket_handoff),
+            Self::Disconnected | Self::Connecting(_) | Self::Failed(_) => {}
+        }
+    }
+
+    /// Returns the next explicit-time wakeup, if any.
+    pub fn poll_timeout(&self) -> Option<MonoTime> {
+        match self {
+            Self::Connecting(conn) => conn.state.handshake.poll_timeout(),
+            Self::AwaitingServerData(conn) => conn.state.core.poll_timeout(),
+            Self::DownloadingContent(conn) => conn.state.core.poll_timeout(),
+            Self::Loading(conn) => conn.state.core.poll_timeout(),
+            Self::ReadyForFirstSnap(conn) => conn.state.core.poll_timeout(),
+            Self::Active(conn) => conn.state.core.poll_timeout(),
+            Self::Disconnected | Self::Failed(_) => None,
+        }
+    }
+
+    /// Borrows the active typestate value, if the full baseline has been received.
+    pub fn active(&self) -> Option<&ClientConn<Active>> {
+        if let Self::Active(active) = self {
+            Some(active)
+        } else {
+            None
+        }
+    }
+
+    /// Mutably borrows the active typestate value, if the full baseline has been received.
+    pub fn active_mut(&mut self) -> Option<&mut ClientConn<Active>> {
+        if let Self::Active(active) = self {
+            Some(active)
+        } else {
+            None
+        }
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Connecting(conn) => Some(conn.state.config.addr),
+            Self::AwaitingServerData(conn) => Some(conn.state.core.config.addr),
+            Self::DownloadingContent(conn) => Some(conn.state.core.config.addr),
+            Self::Loading(conn) => Some(conn.state.core.config.addr),
+            Self::ReadyForFirstSnap(conn) => Some(conn.state.core.config.addr),
+            Self::Active(conn) => Some(conn.state.core.config.addr),
+            _ => None,
+        }
+    }
+
+    fn disconnect_handshake(&self) -> Option<HandshakeMsg> {
+        let (client_id, token) = match self {
+            Self::AwaitingServerData(conn) => (conn.state.core.client_id, conn.state.core.token),
+            Self::DownloadingContent(conn) => (conn.state.core.client_id, conn.state.core.token),
+            Self::Loading(conn) => (conn.state.core.client_id, conn.state.core.token),
+            Self::ReadyForFirstSnap(conn) => (conn.state.core.client_id, conn.state.core.token),
+            Self::Active(conn) => (conn.state.core.client_id, conn.state.core.token),
+            _ => return None,
+        };
+        Some(HandshakeMsg::Disconnect {
+            client_id,
+            session_token: token,
+        })
+    }
+}
+
+impl EstablishedCore {
+    fn receive_datagram(&mut self, now: MonoTime, bytes: &[u8]) -> Result<(), ConnectionError> {
+        if now.0 < self.last_now.0 {
+            return Err(ConnectionError::ClockRegression);
+        }
+        self.last_now = now;
+        if bytes.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        if let Ok((
+            _,
+            HandshakeMsg::Disconnected {
+                client_id,
+                reason,
+                message,
+            },
+        )) = qf_protocol::decode_handshake_datagram(bytes, Some(self.token.get()))
+        {
+            if client_id == self.client_id {
+                self.disconnected = Some(format!("{reason:?}: {message}"));
+                self.last_receive = now;
+            }
+            return Ok(());
+        }
+        let events = match self.endpoint.handle_datagram(now, bytes) {
+            Ok(events) => events,
+            Err(_) => return Ok(()),
+        };
+        if events.timed_out {
+            self.timed_out = true;
+            return Ok(());
+        }
+        self.last_receive = now;
+        if self.reliable.len().saturating_add(events.reliable.len()) > MAX_RELIABLE_EVENTS_QUEUED {
+            return Err(ConnectionError::InvalidServerData(
+                "reliable receive queue exceeded its bound".into(),
+            ));
+        }
+        self.reliable.extend(events.reliable);
+        if let Some(body) = events.unreliable {
+            match body {
+                UnreliableBody::Snapshot(snapshot) => {
+                    if self.snapshots.len() >= 512 {
+                        return Err(ConnectionError::InvalidServerData(
+                            "snapshot receive queue exceeded its bound".into(),
+                        ));
+                    }
+                    self.snapshots.push_back(snapshot);
+                }
+                UnreliableBody::SnapshotFragment(_) | UnreliableBody::UserCmdBatch(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_transmit(
+        &mut self,
+        now: MonoTime,
+        scratch: &mut [u8; MAX_DATAGRAM],
+    ) -> Result<Option<usize>, ConnectionError> {
+        if now.0 < self.last_now.0 {
+            return Err(ConnectionError::ClockRegression);
+        }
+        debug_assert_eq!(self.sim_hz, 125);
+        self.last_now = now;
+        self.pending_usercmd_handoff = false;
+        if let Some(body) = self.next_usercmd_body() {
+            #[cfg(test)]
+            let attempted = if self.force_usercmd_buffer_full {
+                self.force_usercmd_buffer_full = false;
+                Err(qf_protocol::ProtocolError::BufferFull)
+            } else {
+                self.endpoint
+                    .poll_transmit(now, self.tick, Some(&body), scratch)
+            };
+            #[cfg(not(test))]
+            let attempted = self
+                .endpoint
+                .poll_transmit(now, self.tick, Some(&body), scratch);
+
+            match attempted {
+                Ok(Some(length)) => {
+                    self.pending_usercmd_handoff = true;
+                    return Ok(Some(length));
+                }
+                Ok(None) => return Ok(None),
+                Err(qf_protocol::ProtocolError::BufferFull) => {
+                    return self
+                        .endpoint
+                        .poll_transmit(now, self.tick, None, scratch)
+                        .map_err(Into::into);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.endpoint
+            .poll_transmit(now, self.tick, None, scratch)
+            .map_err(Into::into)
+    }
+
+    fn enqueue_prediction_commands(
+        &mut self,
+        prediction: &ClientPrediction,
+    ) -> Result<(), ConnectionError> {
+        for batch in prediction.usercmd_batches_after(self.queued_cmd_seq) {
+            if batch.cmds.is_empty() || batch.cmds.len() > 4 {
+                return Err(PredictionError::InvalidSequence.into());
+            }
+            if self.outbound.len() >= MAX_PENDING_USERCMD_BATCHES {
+                return Err(PredictionError::HistoryFull.into());
+            }
+            self.queued_cmd_seq = batch.cmds.last().map(|cmd| cmd.cmd_seq);
+            self.outbound.push_back(batch);
+        }
+        Ok(())
+    }
+
+    fn next_usercmd_body(&self) -> Option<UnreliableBody> {
+        let mut cmds = if let Some(fresh) = self.outbound.front() {
+            debug_assert_eq!(fresh.cmds.len(), 1);
+            let redundant_count = self.recent_usercmds.len().min(3);
+            let redundant_start = self.recent_usercmds.len() - redundant_count;
+            self.recent_usercmds
+                .iter()
+                .skip(redundant_start)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else if self.redundant_tail > 0 {
+            let emitted_tail = 4 - usize::from(self.redundant_tail);
+            let skip = emitted_tail.min(self.recent_usercmds.len().saturating_sub(1));
+            self.recent_usercmds
+                .iter()
+                .skip(skip)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            return None;
+        };
+
+        if let Some(fresh) = self.outbound.front() {
+            cmds.extend(fresh.cmds.iter().cloned());
+        }
+        debug_assert!((1..=4).contains(&cmds.len()));
+        Some(UnreliableBody::UserCmdBatch(qf_protocol::UserCmdBatch {
+            cmds,
+        }))
+    }
+
+    fn confirm_transmit(&mut self, socket_handoff: bool) {
+        let included_usercmd = std::mem::take(&mut self.pending_usercmd_handoff);
+        if !included_usercmd || !socket_handoff {
+            return;
+        }
+        if let Some(batch) = self.outbound.pop_front() {
+            for cmd in batch.cmds {
+                self.recent_usercmds.push_back(cmd);
+                if self.recent_usercmds.len() > 4 {
+                    self.recent_usercmds.pop_front();
+                }
+            }
+            if self.outbound.is_empty() {
+                self.redundant_tail = 3;
+            }
+        } else {
+            self.redundant_tail = self.redundant_tail.saturating_sub(1);
+        }
+    }
+
+    fn poll_timeout(&self) -> Option<MonoTime> {
+        if !self.outbound.is_empty()
+            || self.redundant_tail > 0
+            || !self.snapshots.is_empty()
+            || !self.reliable.is_empty()
+        {
+            return Some(self.last_now);
+        }
+        let idle = self.last_receive.checked_add(Duration::from_secs(10));
+        match (self.endpoint.poll_timeout(), idle) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+}
+fn server_content_spec(
+    message: S2CReliable,
+    welcome_slot: SlotId,
+) -> Result<ServerContentSpec, ConnectionError> {
+    let S2CReliable::ServerData {
+        spawn_count,
+        gametype,
+        flags,
+        map_name,
+        map_entry,
+        map_sha256,
+        content_manifest,
+        content_http_url,
+        server_info,
+        max_clients,
+        local_slot,
+        options_schema,
+    } = message
+    else {
+        return Err(ConnectionError::InvalidServerData(
+            "expected ServerData".into(),
+        ));
+    };
+    if local_slot.as_u8() != welcome_slot.as_u8() {
+        return Err(ConnectionError::InvalidServerData(
+            "ServerData local slot differs from Welcome".into(),
+        ));
+    }
+    let spec = ServerContentSpec {
+        spawn_count,
+        gametype,
+        flags,
+        map_name,
+        map_entry,
+        map_sha256,
+        content_manifest,
+        content_http_url,
+        server_info,
+        max_clients,
+        local_slot,
+        options_schema,
+    };
+    validate_content_spec(&spec)?;
+    if let GametypeWire::Custom(name) = &spec.gametype {
+        return Err(ConnectionError::UnsupportedGametype(name.clone()));
+    }
+    Ok(spec)
+}
+
+fn missing_required_paks(
+    spec: &ServerContentSpec,
+    resources: &ClientResources,
+) -> Result<VecDeque<qf_protocol::PakDescriptor>, ConnectionError> {
+    let assets = resources.assets.as_ref().ok_or_else(|| {
+        ConnectionError::Content(ContentError::InvalidSpec(
+            "asset manager already consumed".into(),
+        ))
+    })?;
+    let mut missing = VecDeque::new();
+    for descriptor in &spec.content_manifest {
+        let mounted = assets.vfs().pak_by_sha256(&descriptor.sha256);
+        if let Some(pak) = mounted {
+            if pak.size_bytes != descriptor.size_bytes {
+                return Err(ConnectionError::Content(ContentError::WrongPack(
+                    descriptor.pak_name.clone(),
+                )));
+            }
+        } else if spec.flags.pure || descriptor.required {
+            missing.push_back(descriptor.clone());
+        }
+    }
+    Ok(missing)
+}
+
+fn advance_awaiting(
+    mut conn: ClientConn<AwaitingServerData>,
+    now: MonoTime,
+    resources: &mut ClientResources,
+) -> Result<ClientPhase, ConnectionError> {
+    if now.0 < conn.state.core.last_now.0 {
+        return Err(ConnectionError::ClockRegression);
+    }
+    conn.state.core.last_now = now;
+    if let Some(message) = conn.state.core.disconnected.clone() {
+        return Err(ConnectionError::Disconnected(message));
+    }
+    if conn.state.core.timed_out
+        || now.saturating_sub(conn.state.core.last_receive) >= Duration::from_secs(10)
+    {
+        return Err(ConnectionError::Timeout);
+    }
+    let mut server_data = None;
+    let mut retained = VecDeque::new();
+    while let Some(message) = conn.state.core.reliable.pop_front() {
+        if matches!(message, S2CReliable::ServerData { .. }) {
+            if server_data.is_some() {
+                return Err(ConnectionError::InvalidServerData(
+                    "duplicate ServerData".into(),
+                ));
+            }
+            server_data = Some(message);
+        } else {
+            retained.push_back(message);
+        }
+    }
+    conn.state.core.reliable = retained;
+    let Some(message) = server_data else {
+        return Ok(ClientPhase::AwaitingServerData(conn));
+    };
+    let spec = server_content_spec(message, conn.state.core.slot)?;
+    let missing = missing_required_paks(&spec, resources)?;
+    if missing.is_empty() {
+        Ok(ClientPhase::Loading(ClientConn {
+            state: Loading {
+                core: conn.state.core,
+                spec,
+            },
+        }))
+    } else {
+        if conn.state.core.config.no_downloads || spec.content_http_url.is_none() {
+            return Err(ConnectionError::MissingContent);
+        }
+        let base_url = spec.content_http_url.as_deref().unwrap_or_default();
+        if !base_url.starts_with("http://")
+            || base_url.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        {
+            return Err(ConnectionError::Content(ContentError::InvalidSpec(
+                "invalid content HTTP URL".into(),
+            )));
+        }
+        Ok(ClientPhase::DownloadingContent(ClientConn {
+            state: DownloadingContent {
+                core: conn.state.core,
+                spec,
+                missing,
+                waiting_request: None,
+                progress: None,
+            },
+        }))
+    }
+}
+
+fn advance_download(
+    conn: ClientConn<DownloadingContent>,
+    now: MonoTime,
+    resources: &mut ClientResources,
+) -> Result<ClientPhase, ConnectionError> {
+    let mut state = conn.state;
+    if now.0 < state.core.last_now.0 {
+        return Err(ConnectionError::ClockRegression);
+    }
+    state.core.last_now = now;
+    if let Some(message) = state.core.disconnected.clone() {
+        return Err(ConnectionError::Disconnected(message));
+    }
+    if state.core.timed_out
+        || now.saturating_sub(state.core.last_receive) >= Duration::from_secs(10)
+    {
+        return Err(ConnectionError::Timeout);
+    }
+    if let Some(id) = state.waiting_request {
+        if let Some((progress_id, progress)) = resources.progress
+            && progress_id == id
+            && let Some(pak) = state.missing.front()
+        {
+            state.progress = Some((pak.pak_name.clone(), progress, 1, state.missing.len()));
+        }
+        if let Some(result) = resources.take_completion(id) {
+            let path = result?;
+            let descriptor = state.missing.front().ok_or_else(|| {
+                ConnectionError::InvalidServerData(
+                    "download completed without a requested pack".into(),
+                )
+            })?;
+            let assets = resources.assets.as_mut().ok_or_else(|| {
+                ConnectionError::Content(ContentError::InvalidSpec(
+                    "asset manager already consumed".into(),
+                ))
+            })?;
+            assets.mount_pk3(&path).map_err(|_| {
+                ConnectionError::Content(ContentError::WrongPack(descriptor.pak_name.clone()))
+            })?;
+            let mounted = assets
+                .vfs()
+                .pak_by_sha256(&descriptor.sha256)
+                .ok_or_else(|| {
+                    ConnectionError::Content(ContentError::WrongPack(descriptor.pak_name.clone()))
+                })?;
+            if mounted.size_bytes != descriptor.size_bytes {
+                return Err(ConnectionError::Content(ContentError::WrongPack(
+                    descriptor.pak_name.clone(),
+                )));
+            }
+            state.missing.pop_front();
+            state.waiting_request = None;
+            state.progress = None;
+        }
+    }
+    if state.missing.is_empty() {
+        let DownloadingContent { core, spec, .. } = state;
+        return Ok(ClientPhase::Loading(ClientConn {
+            state: Loading { core, spec },
+        }));
+    }
+    if state.waiting_request.is_none() {
+        let descriptor = state
+            .missing
+            .front()
+            .expect("missing queue checked")
+            .clone();
+        let url = state
+            .spec
+            .content_http_url
+            .clone()
+            .ok_or(ConnectionError::MissingContent)?;
+        let directory = state
+            .core
+            .config
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("downloads"));
+        let id = resources.issue_download(
+            url,
+            descriptor,
+            state.core.client_id,
+            state.core.token,
+            directory,
+        )?;
+        state.waiting_request = Some(id);
+    }
+    Ok(ClientPhase::DownloadingContent(ClientConn { state }))
+}
+fn advance_loading(
+    mut conn: ClientConn<Loading>,
+    now: MonoTime,
+    resources: &mut ClientResources,
+) -> Result<ClientPhase, ConnectionError> {
+    if now.0 < conn.state.core.last_now.0 {
+        return Err(ConnectionError::ClockRegression);
+    }
+    conn.state.core.last_now = now;
+    if let Some(message) = conn.state.core.disconnected.clone() {
+        return Err(ConnectionError::Disconnected(message));
+    }
+    if conn.state.core.timed_out
+        || now.saturating_sub(conn.state.core.last_receive) >= Duration::from_secs(10)
+    {
+        return Err(ConnectionError::Timeout);
+    }
+    let assets = resources.assets.take().ok_or_else(|| {
+        ConnectionError::Content(ContentError::InvalidSpec(
+            "asset manager already consumed".into(),
+        ))
+    })?;
+    let preloaded = resources.preloaded.take();
+    let verified = match verify_server_content(
+        &conn.state.spec,
+        conn.state.core.client_id,
+        conn.state.core.token,
+        assets,
+        preloaded,
+    ) {
+        Ok(content) => content,
+        Err(ContentError::UnsupportedGametype(name)) => {
+            return Err(ConnectionError::UnsupportedGametype(name));
+        }
+        Err(error) => return Err(ConnectionError::Content(error)),
+    };
+    conn.send_begin(verified)
+        .map(ClientPhase::ReadyForFirstSnap)
+}
+
+fn role_from_world(world: &AuthoritativeWorldState, camera: SpectatorMode) -> RoleState {
+    if world.local_player.team == Team::Spectator {
+        RoleState::Spectating(camera)
+    } else {
+        RoleState::Playing {
+            alive: world.local_player.alive,
+            can_shoot: world.local_player.can_shoot,
+        }
+    }
+}
+
+fn advance_first_snapshot(
+    conn: ClientConn<ReadyForFirstSnap>,
+    now: MonoTime,
+) -> Result<ClientPhase, ConnectionError> {
+    let mut state = conn.state;
+    if now.0 < state.core.last_now.0 {
+        return Err(ConnectionError::ClockRegression);
+    }
+    state.core.last_now = now;
+    if let Some(message) = state.core.disconnected.clone() {
+        return Err(ConnectionError::Disconnected(message));
+    }
+    if state.core.timed_out
+        || now.saturating_sub(state.core.last_receive) >= Duration::from_secs(10)
+    {
+        return Err(ConnectionError::Timeout);
+    }
+    while let Some(packet) = state.core.snapshots.pop_front() {
+        match state.history.apply(&packet) {
+            world::ApplySnapshot::Stale => {}
+            world::ApplySnapshot::NeedFullSnapshot => {
+                if !state.core.full_snapshot_requested {
+                    state
+                        .core
+                        .endpoint
+                        .queue_reliable(&C2SReliable::RequestFullSnapshot)?;
+                    state.core.full_snapshot_requested = true;
+                    state.metrics.baseline_fallback_count =
+                        state.metrics.baseline_fallback_count.saturating_add(1);
+                }
+            }
+            world::ApplySnapshot::Applied(world) => {
+                state.core.tick = world.server_tick;
+                state.interp.push(now, &world);
+                if packet.base_tick.is_none() {
+                    state.core.full_snapshot_requested = false;
+                    let ReadyForFirstSnap {
+                        core,
+                        spec,
+                        content,
+                        history,
+                        interp,
+                        metrics,
+                        options_values,
+                        server_info,
+                        prints,
+                        effects,
+                        camera,
+                    } = state;
+                    let role = role_from_world(&world, camera);
+                    let prediction = ClientPrediction::new(&world.local_player, role);
+                    let mut active = Active {
+                        core,
+                        spec,
+                        content,
+                        world,
+                        history,
+                        interp,
+                        presentation: None,
+                        prediction,
+                        metrics,
+                        options_values,
+                        server_info,
+                        prints,
+                        effects,
+                        accumulator: Duration::ZERO,
+                        next_cmd_seq: 0,
+                        local_tick: 0,
+                        camera,
+                        initial_visibility_pending: true,
+                    };
+                    active.next_cmd_seq = active.world.acked_cmd_seq.wrapping_add(1);
+                    active.local_tick = active.world.server_tick;
+                    active.presentation = active.interp.sample(now);
+                    return Ok(ClientPhase::Active(ClientConn { state: active }));
+                }
+            }
+        }
+    }
+    Ok(ClientPhase::ReadyForFirstSnap(ClientConn { state }))
+}
+fn advance_active(
+    mut conn: ClientConn<Active>,
+    now: MonoTime,
+) -> Result<ClientPhase, ConnectionError> {
+    if now.0 < conn.state.core.last_now.0 {
+        return Err(ConnectionError::ClockRegression);
+    }
+    conn.state.core.last_now = now;
+    if let Some(message) = conn.state.core.disconnected.clone() {
+        return Err(ConnectionError::Disconnected(message));
+    }
+    if conn.state.core.timed_out
+        || now.saturating_sub(conn.state.core.last_receive) >= Duration::from_secs(10)
+    {
+        return Err(ConnectionError::Timeout);
+    }
+    process_active_reliable(&mut conn.state);
+    process_active_snapshots(&mut conn.state, now)?;
+    conn.state.presentation = conn.state.interp.sample(now);
+    Ok(ClientPhase::Active(conn))
+}
+fn catchup_weapon(first: &PlayerInput, tick_index: usize) -> PlayerInput {
+    if tick_index == 0 {
+        *first
+    } else {
+        PlayerInput {
+            fire: first.fire,
+            select: None,
+            cycle: 0,
+        }
+    }
+}
+
+fn process_active_reliable(active: &mut Active) {
+    while let Some(message) = active.core.reliable.pop_front() {
+        match message {
+            S2CReliable::ServerData { .. } => {}
+            S2CReliable::ServerInfoUpdate { changed } => {
+                for (key, value) in changed {
+                    if value.is_empty() {
+                        active.server_info.remove(&key);
+                    } else {
+                        active.server_info.insert(key, value);
+                    }
+                }
+            }
+            S2CReliable::OptionsStatus { values } => {
+                active.options_values = values.into_iter().collect();
+            }
+            S2CReliable::ServerPrint { kind, text } => {
+                if active.prints.len() == MAX_PRINTS {
+                    active.prints.pop_front();
+                }
+                active.prints.push_back((kind, text));
+            }
+            S2CReliable::Events { events, .. } => {
+                for event in events {
+                    apply_net_event(
+                        &mut active.effects,
+                        event,
+                        usize::from(active.spec.local_slot.as_u8()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn apply_net_event(output: &mut SessionStepOutput, event: NetGameEvent, local_slot: usize) {
+    match event {
+        NetGameEvent::Weapon(event) => output.events.weapons.push(event),
+        NetGameEvent::Trigger(event) => {
+            output.events.triggers.push(event);
+        }
+        NetGameEvent::Pickup { event, origin } => {
+            let (pickup, visible) = match &event {
+                qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => (*pickup, false),
+                qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => (*pickup, true),
+            };
+            output.events.visibility.push((pickup, visible));
+            output.events.pickup_events.push(event);
+            output
+                .events
+                .pickup_sounds
+                .push(qf_sim::sound::sound_for_pickup_event(
+                    &event, origin, local_slot,
+                ));
+        }
+        NetGameEvent::Sound(event) => output.events.sounds.push(event),
+        NetGameEvent::Explosion { origin } => output.explosions.push(origin),
+        NetGameEvent::KillFeed {
+            attacker,
+            victim,
+            weapon,
+        } => output.kills.push(crate::session::types::KillFeedEntry {
+            attacker: attacker.map(|slot| usize::from(slot.as_u8())),
+            victim: usize::from(victim.as_u8()),
+            weapon,
+        }),
+        NetGameEvent::Announcement { text } => output.announcements.push(text),
+    }
+}
+
+fn project_loadout(
+    schema: &[qf_protocol::GametypeOptionDef],
+    values: &BTreeMap<String, String>,
+) -> crate::session::Loadout {
+    let mut loadout = crate::session::Loadout::default();
+    for option in schema {
+        let value = values
+            .get(&option.id)
+            .or_else(|| values.get(&option.command));
+        let Some(value) = value else {
+            continue;
+        };
+        match option.command.as_str() {
+            "primary" => {
+                if let Some(pair) = crate::session::Loadout::PRIMARY_PAIRS
+                    .iter()
+                    .find(|pair| value == &format!("{} {}", pair[0], pair[1]))
+                {
+                    loadout.primary = *pair;
+                }
+            }
+            "secondary" if crate::session::Loadout::is_valid_secondary(value) => {
+                loadout.secondary = crate::session::Loadout::SECONDARIES
+                    .iter()
+                    .copied()
+                    .find(|weapon| *weapon == value)
+                    .unwrap_or(loadout.secondary);
+            }
+            "carrier_pref" => {
+                loadout.carrier_pref = matches!(value.as_str(), "1" | "true" | "yes");
+            }
+            _ => {}
+        }
+    }
+    loadout
+}
+fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), ConnectionError> {
+    while let Some(packet) = active.core.snapshots.pop_front() {
+        match active.history.apply(&packet) {
+            world::ApplySnapshot::Stale => {}
+            world::ApplySnapshot::NeedFullSnapshot => {
+                if !active.core.full_snapshot_requested {
+                    active
+                        .core
+                        .endpoint
+                        .queue_reliable(&C2SReliable::RequestFullSnapshot)?;
+                    active.core.full_snapshot_requested = true;
+                    active.metrics.baseline_fallback_count =
+                        active.metrics.baseline_fallback_count.saturating_add(1);
+                }
+            }
+            world::ApplySnapshot::Applied(world) => {
+                if !active.initial_visibility_pending {
+                    let mut indices: BTreeSet<u16> =
+                        active.world.visibility.keys().copied().collect();
+                    indices.extend(world.visibility.keys().copied());
+                    for index in indices {
+                        let previous = active
+                            .world
+                            .visibility
+                            .get(&index)
+                            .copied()
+                            .unwrap_or(false);
+                        let current = world.visibility.get(&index).copied().unwrap_or(false);
+                        if previous != current {
+                            active
+                                .effects
+                                .events
+                                .visibility
+                                .push((usize::from(index), current));
+                        }
+                    }
+                }
+                active.core.tick = world.server_tick;
+                active.core.full_snapshot_requested = false;
+                let mover_poses: Vec<MoverPose> = world.movers.values().cloned().collect();
+                let bsp_world = BspWorld::new(&active.content.map.bsp);
+                let collision =
+                    MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &mover_poses);
+                let role = role_from_world(&world, active.camera);
+                let reconcile = active.prediction.reconcile(
+                    &collision,
+                    &world.local_player,
+                    world.acked_cmd_seq,
+                    role,
+                )?;
+                if reconcile.error_dist > 0.001 {
+                    active.metrics.correction_count =
+                        active.metrics.correction_count.saturating_add(1);
+                    active.metrics.max_error_dist =
+                        active.metrics.max_error_dist.max(reconcile.error_dist);
+                }
+                active.effects.view_rewritten |= reconcile.view_rewritten;
+                active.interp.push(now, &world);
+                active.world = world;
+            }
+        }
+    }
+    active.presentation = active.interp.sample(now);
+    Ok(())
+}
+
+fn apply_local_player_prediction(
+    player: &mut SessionPlayer,
+    prediction: &ClientPrediction,
+    predicted_angles: [f32; 3],
+) {
+    player.origin = prediction.origin();
+    player.yaw = predicted_angles[1];
+    player.pitch = predicted_angles[0];
+}
+
+impl ClientConn<Active> {
+    /// Advances fixed-tick prediction, queues redundant commands, and drains effects once.
+    pub fn step(
+        &mut self,
+        now: MonoTime,
+        elapsed: Duration,
+        walk: WalkCommand,
+        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
+        recorder: &mut MovementRecorder,
+    ) -> Result<StepOutput, ConnectionError> {
+        let active = &mut self.state;
+        if now.0 < active.core.last_now.0 {
+            return Err(ConnectionError::ClockRegression);
+        }
+        active.core.last_now = now;
+        process_active_reliable(active);
+        process_active_snapshots(active, now)?;
+        active.accumulator = active.accumulator.saturating_add(elapsed);
+        let due = usize::try_from(active.accumulator.as_nanos() / FIXED_TICK.as_nanos())
+            .unwrap_or(usize::MAX);
+        let ticks = due.min(64);
+        let first_weapon = if ticks > 0 {
+            Some(take_weapon_input())
+        } else {
+            None
+        };
+        let role = role_from_world(&active.world, active.camera);
+        active.effects.view_rewritten |= active.prediction.set_role_and_report_view_rewrite(role);
+        let movers: Vec<MoverPose> = active.world.movers.values().cloned().collect();
+        let bsp_world = BspWorld::new(&active.content.map.bsp);
+        let collision = MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &movers);
+        let mut fresh_events = Vec::new();
+        let mut records = Vec::new();
+        let mut completed_ticks = 0_usize;
+        let mut command_walk = walk;
+        if matches!(active.camera, SpectatorMode::Chase { .. }) {
+            command_walk = WalkCommand::default();
+        }
+        for index in 0..ticks {
+            let weapon = first_weapon
+                .as_ref()
+                .map_or_else(PlayerInput::default, |input| catchup_weapon(input, index));
+            let command = qf_protocol::UserCmd {
+                cmd_seq: active.next_cmd_seq,
+                client_tick: active.local_tick,
+                walk: command_walk,
+                weapon,
+            };
+            let tick = match active.prediction.predict(&collision, command) {
+                Ok(tick) => tick,
+                Err(error) => {
+                    if !records.is_empty() {
+                        recorder.collect_recorded_ticks(&records);
+                    }
+                    active
+                        .core
+                        .enqueue_prediction_commands(&active.prediction)?;
+                    active.core.tick = active.local_tick;
+                    active.effects.events.ticks =
+                        active.effects.events.ticks.saturating_add(completed_ticks);
+                    active.effects.events.movement.append(&mut fresh_events);
+                    active.presentation = active.interp.sample(now);
+                    return Err(error.into());
+                }
+            };
+            fresh_events.extend(tick.movement);
+            if let Some(record) = tick.record {
+                records.push(record);
+            }
+            active.next_cmd_seq = active.next_cmd_seq.wrapping_add(1);
+            active.local_tick = active.local_tick.wrapping_add(1);
+            active.accumulator = active.accumulator.saturating_sub(FIXED_TICK);
+            completed_ticks = completed_ticks.saturating_add(1);
+        }
+        if !records.is_empty() {
+            recorder.collect_recorded_ticks(&records);
+        }
+        active
+            .core
+            .enqueue_prediction_commands(&active.prediction)?;
+        active.core.tick = active.local_tick;
+        let mut output = std::mem::take(&mut active.effects);
+        output.events.ticks = output.events.ticks.saturating_add(ticks);
+        output.events.movement.extend(fresh_events);
+        if active.initial_visibility_pending {
+            output.events.visibility.extend(
+                active
+                    .world
+                    .visibility
+                    .iter()
+                    .map(|(index, visible)| (usize::from(*index), *visible)),
+            );
+            active.initial_visibility_pending = false;
+        }
+        active.presentation = active.interp.sample(now);
+        Ok(output)
+    }
+
+    /// Returns the active point-in-time presentation snapshot.
+    pub fn snapshot(&self) -> SessionSnapshot {
+        let active = &self.state;
+        let local = &active.world.local_player;
+        let interpolated = active.presentation.as_ref();
+        let players_wire: Vec<_> = interpolated
+            .map(|p| p.players.clone())
+            .unwrap_or_else(|| active.world.players.values().cloned().collect());
+        let mut players: Vec<SessionPlayer> = players_wire
+            .iter()
+            .map(|player| SessionPlayer {
+                slot: usize::from(player.slot.as_u8()),
+                name: player.name.clone(),
+                team: player.team,
+                origin: player.origin,
+                yaw: player.yaw,
+                pitch: player.pitch,
+                alive: player.alive,
+                is_local: player.slot.as_u8() == active.spec.local_slot.as_u8(),
+            })
+            .collect();
+        if !players.iter().any(|player| player.is_local) {
+            players.push(SessionPlayer {
+                slot: usize::from(active.spec.local_slot.as_u8()),
+                name: active.core.config.name.clone(),
+                team: local.team,
+                origin: local.pmove.origin,
+                yaw: local.pmove.view_angles[1],
+                pitch: local.pmove.view_angles[0],
+                alive: local.alive,
+                is_local: true,
+            });
+            players.sort_by_key(|player| player.slot);
+        }
+        let mut counts = (0_usize, 0_usize);
+        let mut alive_counts = (0_i32, 0_i32);
+        for player in &players {
+            match player.team {
+                Team::Alpha => {
+                    counts.0 += 1;
+                    if player.alive {
+                        alive_counts.0 += 1;
+                    }
+                }
+                Team::Beta => {
+                    counts.1 += 1;
+                    if player.alive {
+                        alive_counts.1 += 1;
+                    }
+                }
+                Team::Spectator => {}
+            }
+        }
+        let local_slot = usize::from(active.spec.local_slot.as_u8());
+        let chase = match active.camera {
+            SpectatorMode::Chase { target } => active
+                .world
+                .players
+                .get(&(target as u8))
+                .filter(|player| player.alive),
+            SpectatorMode::FreeFly => None,
+        };
+        let (predicted_eye, predicted_angles) = active.prediction.view();
+        let (eye, view_angles, velocity, health, armor, alive, inventory) = if let Some(target) =
+            chase
+        {
+            let eye = target.origin + Vec3::new(0.0, 0.0, 30.0);
+            (
+                eye.to_array(),
+                [target.pitch, target.yaw, 0.0],
+                target.velocity,
+                i32::from(target.health),
+                i32::from(target.armor),
+                target.alive,
+                target.inventory.clone(),
+            )
+        } else if local.team == Team::Spectator && matches!(active.camera, SpectatorMode::FreeFly) {
+            (
+                predicted_eye,
+                predicted_angles,
+                Vec3::ZERO,
+                0,
+                0,
+                false,
+                None,
+            )
+        } else {
+            (
+                predicted_eye,
+                predicted_angles,
+                active.prediction.velocity(),
+                i32::from(local.health),
+                i32::from(local.armor),
+                local.alive,
+                local.inventory.clone(),
+            )
+        };
+        if let Some(local_player) = players.iter_mut().find(|player| player.is_local) {
+            apply_local_player_prediction(local_player, &active.prediction, predicted_angles);
+        }
+        let chase_target = chase.map(|_| match active.camera {
+            SpectatorMode::Chase { target } => target,
+            SpectatorMode::FreeFly => 0,
+        });
+        let chase_target_name = chase_target.map(|slot| {
+            players
+                .iter()
+                .find(|p| p.slot == slot)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("PLAYER {slot}"))
+        });
+        let chase_team = chase.map(|target| target.team);
+        let projectiles = interpolated
+            .map(|p| p.projectiles.clone())
+            .unwrap_or_else(|| active.world.projectiles.values().cloned().collect());
+        let movers = interpolated
+            .map(|p| p.movers.clone())
+            .unwrap_or_else(|| active.world.movers.values().cloned().collect());
+        let dynamic_models = active
+            .world
+            .dynamic_models
+            .values()
+            .map(|model| DynamicModelView {
+                id: model.id,
+                origin: model.origin,
+                yaw_degrees: model.yaw_degrees,
+                models: vec![EntityModelReference {
+                    model: model.model_path.clone(),
+                    attach_to_tag: None,
+                    animated: false,
+                }],
+                skin: model.skin.clone(),
+            })
+            .collect();
+        let is_spectating = local.team == Team::Spectator;
+        let spectator_mode = is_spectating.then_some(active.camera);
+        let team_choice = match local.team {
+            Team::Alpha => crate::command::TeamChoice::Alpha,
+            Team::Beta => crate::command::TeamChoice::Beta,
+            Team::Spectator => crate::command::TeamChoice::Spectator,
+        };
+        let bomb_hud = match active.world.gametype_hud.as_ref() {
+            Some(qf_protocol::GametypeHudWire::Bomb(wire)) => Some(BombHud {
+                match_state: wire.match_state.clone(),
+                round_state: wire.round_state.clone(),
+                round: i64::from(wire.round),
+                clock_ms: i64::from(wire.clock_ms),
+                score: [i64::from(wire.score[0]), i64::from(wire.score[1])],
+                team: match local.team {
+                    Team::Alpha => 1,
+                    Team::Beta => 2,
+                    Team::Spectator => 0,
+                },
+                attacker: wire.attacker,
+                alive: local.alive,
+                health: i64::from(local.health),
+                armor: i64::from(local.armor),
+                carrying: wire.carrying,
+                bomb: wire.bomb.clone(),
+                bomb_origin: wire.bomb_origin,
+                site: wire.site.clone(),
+                plant_site: wire.plant_site.clone(),
+                progress: wire.progress,
+                winner: i64::from(wire.winner),
+                can_shoot: local.can_shoot,
+                ready: local.is_ready,
+                carrier_pref: wire.carrier_pref,
+                spectating: is_spectating || wire.spectating,
+            }),
+            _ => None,
+        };
+        SessionSnapshot {
+            gametype: active.content.gametype,
+            match_state: match active.content.gametype {
+                GametypeKind::Bomb => bomb_hud
+                    .as_ref()
+                    .map(|hud| hud.match_state.clone())
+                    .unwrap_or_else(|| "warmup".into()),
+                GametypeKind::Freeplay => "playing".into(),
+            },
+            is_ready: local.is_ready,
+            can_ready: local.can_ready,
+            spectator_mode,
+            chase_target,
+            chase_target_name,
+            chase_team,
+            team_counts: counts,
+            local_slot,
+            local_team: local.team,
+            eye,
+            sim_view_angles: view_angles,
+            velocity,
+            zoom_time: active.prediction.zoom_time(),
+            health,
+            armor,
+            alive,
+            is_walking: active.prediction.is_walking(),
+            is_spectating,
+            can_shoot: local.can_shoot,
+            inventory,
+            projectiles,
+            movers,
+            dynamic_models,
+            entity_assets: active.content.entity_assets.clone(),
+            players,
+            team_alive_counts: alive_counts,
+            team_choice,
+            bomb_hud,
+            loadout: (active.content.gametype == GametypeKind::Bomb)
+                .then(|| project_loadout(&active.spec.options_schema, &active.options_values)),
+        }
+    }
+
+    /// Audio and content setup captured after final mount/pure configuration.
+    pub fn audio_init_data(&self) -> &AudioInitData {
+        &self.state.content.audio
+    }
+    /// Server-declared generic gametype option schema.
+    pub fn options_schema(&self) -> &[qf_protocol::GametypeOptionDef] {
+        &self.state.spec.options_schema
+    }
+    /// Latest server-authoritative generic option values.
+    pub fn options_values(&self) -> &BTreeMap<String, String> {
+        &self.state.options_values
+    }
+    /// Latest server information values.
+    pub fn server_info(&self) -> &BTreeMap<String, String> {
+        &self.state.server_info
+    }
+    /// Drains the bounded server print queue in arrival order.
+    pub fn drain_server_prints(&mut self) -> Vec<(qf_protocol::PrintKind, String)> {
+        self.state.prints.drain(..).collect()
+    }
+    /// Returns protocol transport statistics separately from prediction metrics.
+    pub fn net_stats(&self) -> NetStats {
+        self.state.core.endpoint.stats()
+    }
+    /// Returns client correction and baseline-fallback counters.
+    pub fn metrics(&self) -> ClientNetMetrics {
+        self.state.metrics
+    }
+    /// Returns the stable slot-sorted network player extensions.
+    pub fn network_players(&self) -> Vec<NetPlayerView> {
+        self.state
+            .world
+            .players
+            .values()
+            .map(|p| NetPlayerView {
+                slot: p.slot.as_u8(),
+                is_bot: p.is_bot,
+                is_carrier: p.is_carrier,
+                firing_laser: p.firing_laser,
+                teleport_seq: p.teleport_seq,
+                velocity: p.velocity,
+                health: p.health,
+                armor: p.armor,
+                inventory: p.inventory.clone(),
+            })
+            .collect()
+    }
+    /// Returns complete current entity visibility, not only the latest delta.
+    pub fn visibility(&self) -> Vec<(usize, bool)> {
+        self.state
+            .world
+            .visibility
+            .iter()
+            .map(|(index, visible)| (usize::from(*index), *visible))
+            .collect()
+    }
+    /// Loaded, server-verified map.
+    pub fn loaded_map(&self) -> &LoadedMap {
+        &self.state.content.map
+    }
+    /// Frozen asset manager after final pure filtering and shader loading.
+    pub fn assets(&self) -> &Arc<AssetManager> {
+        &self.state.content.assets
+    }
+    /// Traces static BSP and current server-authoritative movers.
+    pub fn trace_solid(
+        &self,
+        start: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+        end: Vec3,
+    ) -> qf_sim::movement::pmove::PmTrace {
+        let movers: Vec<MoverPose> = self.state.world.movers.values().cloned().collect();
+        let bsp_world = BspWorld::new(&self.state.content.map.bsp);
+        MoverWorld::new(&bsp_world, self.state.content.map.bsp.as_ref(), &movers).trace(
+            start,
+            mins,
+            maxs,
+            end,
+            qf_sim::movement::pmove::CONTENTS_SOLID,
+        )
+    }
+    /// Requests a team change from the authoritative server.
+    pub fn join_team(&mut self, team: qf_protocol::TeamChoiceWire) -> Result<(), ConnectionError> {
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::JoinTeam(team))?;
+        Ok(())
+    }
+    /// Toggles replicated server-side ready state.
+    pub fn toggle_ready(&mut self) -> Result<(), ConnectionError> {
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::ToggleReady)?;
+        Ok(())
+    }
+    /// Sets a schema-validated generic gametype option request.
+    pub fn set_option(&mut self, command: String, args: String) -> Result<(), ConnectionError> {
+        if !self
+            .state
+            .spec
+            .options_schema
+            .iter()
+            .any(|option| option.command == command)
+        {
+            return Err(ConnectionError::InvalidServerData(format!(
+                "unknown option command {command}"
+            )));
+        }
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::SetOption { command, args })?;
+        Ok(())
+    }
+    /// Sends a server game command.
+    pub fn send_game_command(&mut self, name: String, args: String) -> Result<(), ConnectionError> {
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::GameCommand { name, args })?;
+        Ok(())
+    }
+    /// Updates changed client user-info values.
+    pub fn update_user_info(
+        &mut self,
+        changed: Vec<(String, String)>,
+    ) -> Result<(), ConnectionError> {
+        self.state
+            .core
+            .endpoint
+            .queue_reliable(&C2SReliable::UpdateUserInfo { changed })?;
+        Ok(())
+    }
+    /// Cycles to the next living remote roster entry without sending a wire command.
+    pub fn cycle_spectate_target(&mut self) {
+        let local = self.state.spec.local_slot.as_u8();
+        let eligible: Vec<u8> = self
+            .state
+            .world
+            .players
+            .iter()
+            .filter_map(|(slot, player)| (*slot != local && player.alive).then_some(*slot))
+            .collect();
+        if eligible.is_empty() {
+            self.state.camera = SpectatorMode::FreeFly;
+        } else {
+            let current = match self.state.camera {
+                SpectatorMode::Chase { target } => Some(target as u8),
+                _ => None,
+            };
+            let next = current
+                .and_then(|slot| {
+                    eligible
+                        .iter()
+                        .position(|candidate| *candidate == slot)
+                        .map(|index| eligible[(index + 1) % eligible.len()])
+                })
+                .unwrap_or(eligible[0]);
+            self.state.camera = SpectatorMode::Chase {
+                target: usize::from(next),
+            };
+        }
+        self.state.effects.view_rewritten |= self
+            .state
+            .prediction
+            .set_role_and_report_view_rewrite(role_from_world(
+                &self.state.world,
+                self.state.camera,
+            ));
+    }
+    /// Toggles between local free-fly and chase presentation without a wire command.
+    pub fn toggle_spectate_mode(&mut self) {
+        self.state.camera = match self.state.camera {
+            SpectatorMode::FreeFly => {
+                let target = self
+                    .state
+                    .world
+                    .players
+                    .iter()
+                    .find(|(slot, player)| {
+                        **slot != self.state.spec.local_slot.as_u8() && player.alive
+                    })
+                    .map(|(slot, _)| usize::from(*slot));
+                target.map_or(SpectatorMode::FreeFly, |target| SpectatorMode::Chase {
+                    target,
+                })
+            }
+            SpectatorMode::Chase { .. } => SpectatorMode::FreeFly,
+        };
+        self.state.effects.view_rewritten |= self
+            .state
+            .prediction
+            .set_role_and_report_view_rewrite(role_from_world(
+                &self.state.world,
+                self.state.camera,
+            ));
+    }
+}
+/// Runtime owner that pumps one connected nonblocking UDP socket and optional HTTP worker.
+pub struct NetworkSession {
+    phase: ClientPhase,
+    socket: UdpSocket,
+    resources: ClientResources,
+    worker: Option<PackDownloadWorker>,
+    worker_request_id: Option<u64>,
+    recorder: MovementRecorder,
+    local_server: Option<crate::session::LocalServerProcess>,
+    clock_origin: Instant,
+    shutdown: bool,
+}
+
+impl NetworkSession {
+    /// Creates a runtime around an already bound UDP socket and Sans-I/O phase machine.
+    pub fn new(
+        socket: UdpSocket,
+        phase: ClientPhase,
+        resources: ClientResources,
+        local_server: Option<crate::session::LocalServerProcess>,
+    ) -> Result<Self, ConnectionError> {
+        let address = phase.peer_addr().ok_or_else(|| {
+            ConnectionError::InvalidServerData("cannot run a disconnected phase".into())
+        })?;
+        socket
+            .connect(address)
+            .map_err(|error| ConnectionError::Io(error.to_string()))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| ConnectionError::Io(error.to_string()))?;
+        Ok(Self {
+            phase,
+            socket,
+            resources,
+            worker: None,
+            worker_request_id: None,
+            recorder: MovementRecorder::default(),
+            local_server,
+            clock_origin: Instant::now(),
+            shutdown: false,
+        })
+    }
+
+    /// Processes bounded UDP input, phase work, download progress, and pending output.
+    pub fn pump(&mut self, now: MonoTime) -> Result<(), ConnectionError> {
+        if self.shutdown {
+            return Ok(());
+        }
+        if let Some(server) = self.local_server.as_mut()
+            && let Err(server_error) = server.check_alive()
+        {
+            let error = ConnectionError::LocalServerCrashed(server_error.to_string());
+            self.phase = ClientPhase::Failed(error.clone());
+            self.cancel_worker();
+            return Err(error);
+        }
+        let mut buffer = [0_u8; MAX_DATAGRAM + 1];
+        for _ in 0..MAX_DATAGRAMS_PER_PUMP {
+            match self.socket.recv(&mut buffer) {
+                Ok(length) if length <= MAX_DATAGRAM => {
+                    if let Err(error) = self.phase.handle_datagram(now, &buffer[..length]) {
+                        self.cancel_worker();
+                        return Err(error);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(ConnectionError::Io(error.to_string())),
+            }
+        }
+        if let Err(error) = self.phase.advance(now, &mut self.resources) {
+            self.cancel_worker();
+            return Err(error);
+        }
+        if let Err(error) = self.poll_download_worker() {
+            self.cancel_worker();
+            return Err(error);
+        }
+        if let Err(error) = self.phase.advance(now, &mut self.resources) {
+            self.cancel_worker();
+            return Err(error);
+        }
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+        for _ in 0..MAX_DATAGRAMS_PER_PUMP {
+            let length = match self.phase.poll_transmit(now, &mut scratch) {
+                Ok(length) => length,
+                Err(error) => {
+                    self.cancel_worker();
+                    return Err(error);
+                }
+            };
+            let Some(length) = length else {
+                break;
+            };
+            match self.socket.send(&scratch[..length]) {
+                Ok(sent) if sent == length => self.phase.confirm_transmit(true),
+                Ok(_) => {
+                    self.phase.confirm_transmit(false);
+                    return Err(ConnectionError::Io("partial UDP datagram send".into()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.phase.confirm_transmit(false);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.phase.confirm_transmit(false);
+                    continue;
+                }
+                Err(error) => {
+                    self.phase.confirm_transmit(false);
+                    return Err(ConnectionError::Io(error.to_string()));
+                }
+            }
+        }
+        let _elapsed = self.clock_origin.elapsed();
+        Ok(())
+    }
+
+    fn poll_download_worker(&mut self) -> Result<(), ConnectionError> {
+        if self.worker.is_none()
+            && let Some(request) = self.resources.take_download_request()
+        {
+            let id = request.request_id;
+            match PackDownloadWorker::start(request) {
+                Ok(worker) => {
+                    self.worker = Some(worker);
+                    self.worker_request_id = Some(id);
+                }
+                Err(error) => self.resources.complete_download(id, Err(error))?,
+            }
+        }
+        let Some(worker) = self.worker.as_mut() else {
+            return Ok(());
+        };
+        let id = self.worker_request_id.ok_or_else(|| {
+            ConnectionError::InvalidServerData("download worker lost its request id".into())
+        })?;
+        match worker.poll() {
+            DownloadPoll::Pending(progress) => {
+                self.resources.report_download_progress(id, progress)
+            }
+            DownloadPoll::Complete(path) => {
+                self.resources.complete_download(id, Ok(path))?;
+                self.worker = None;
+                self.worker_request_id = None;
+                Ok(())
+            }
+            DownloadPoll::Failed(error) => {
+                self.resources.complete_download(id, Err(error))?;
+                self.worker = None;
+                self.worker_request_id = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the current coarse connection status.
+    pub fn status(&self) -> ConnectionUiStatus {
+        self.phase.status()
+    }
+    /// Borrows the active session, if available.
+    pub fn active(&self) -> Option<&ClientConn<Active>> {
+        self.phase.active()
+    }
+    /// Mutably borrows the active session, if available.
+    pub fn active_mut(&mut self) -> Option<&mut ClientConn<Active>> {
+        self.phase.active_mut()
+    }
+
+    /// Pumps networking, then advances the active session and its owned recorder.
+    pub fn step(
+        &mut self,
+        now: MonoTime,
+        elapsed: Duration,
+        walk: WalkCommand,
+        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
+    ) -> Result<StepOutput, ConnectionError> {
+        self.pump(now)?;
+        let output = {
+            let active = self.phase.active_mut().ok_or_else(|| {
+                ConnectionError::InvalidServerData("session is not active".into())
+            })?;
+            active.step(now, elapsed, walk, take_weapon_input, &mut self.recorder)?
+        };
+        self.pump(now)?;
+        Ok(output)
+    }
+    /// Borrows the network session's movement recorder.
+    pub fn recorder_mut(&mut self) -> &mut MovementRecorder {
+        &mut self.recorder
+    }
+
+    /// Sends a token-bound Disconnect, cancels downloads, and shuts down the child process.
+    pub fn shutdown(&mut self) {
+        if self.shutdown {
+            return;
+        }
+        if let Some(message) = self.phase.disconnect_handshake() {
+            let header = PacketHeader {
+                kind: PacketKind::Handshake,
+                payload_len: 0,
+                sequence: 0,
+                ack: 0,
+                ack_bits: 0,
+                session_token: match &message {
+                    HandshakeMsg::Disconnect { session_token, .. } => session_token.get(),
+                    _ => 0,
+                },
+                tick: 0,
+            };
+            let mut datagram = [0_u8; MAX_DATAGRAM];
+            if let Ok(length) =
+                qf_protocol::encode_handshake_datagram(header, &message, &mut datagram)
+            {
+                let _ = self.socket.send(&datagram[..length]);
+            }
+        }
+        self.cancel_worker();
+        if let Some(server) = self.local_server.as_mut() {
+            server.shutdown(Duration::from_millis(250));
+        }
+        self.local_server = None;
+        self.shutdown = true;
+    }
+
+    fn cancel_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.cancel();
+        }
+        if let Some(id) = self.worker_request_id.take() {
+            self.resources.invalidate_request(id);
+        }
+        self.resources.cancel_all();
+    }
+}
+
+impl Drop for NetworkSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qf_math::Vec3;
+    use qf_sim::combat::WeaponId;
+    use qf_sim::movement::pmove::{PMF_NO_PREDICTION, PmTrace, PmType, PmoveState, PmoveWorld};
+    use qf_sim::movement::walk::WalkCommand;
+    use std::num::NonZeroU32;
+
+    #[derive(Clone, Copy)]
+    struct OpenWorld;
+
+    impl PmoveWorld for OpenWorld {
+        fn trace(
+            &self,
+            _start: Vec3,
+            _mins: Vec3,
+            _maxs: Vec3,
+            end: Vec3,
+            _contents_mask: u32,
+        ) -> PmTrace {
+            PmTrace::miss(end)
+        }
+
+        fn point_contents(&self, _point: Vec3) -> u32 {
+            0
+        }
+    }
+
+    fn snapshot_fixture() -> ClientConn<Active> {
+        struct FixtureFile(std::path::PathBuf);
+
+        impl Drop for FixtureFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let file = FixtureFile(
+            std::env::current_dir()
+                .unwrap()
+                .join(format!("round5-snapshot-{}.bsp", std::process::id())),
+        );
+        let entities = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 0\"\n}\n\0";
+        let mut model = Vec::new();
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            model.extend_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..4 {
+            model.extend_from_slice(&0_i32.to_le_bytes());
+        }
+        let mut lumps = vec![Vec::<u8>::new(); 18];
+        lumps[0] = entities.to_vec();
+        lumps[7] = model;
+        let header_len = 8 + 18 * 8;
+        let mut bytes = b"IBSP".to_vec();
+        bytes.extend_from_slice(&46_i32.to_le_bytes());
+        let mut body = Vec::new();
+        for lump in lumps {
+            let offset = header_len + body.len();
+            bytes.extend_from_slice(&(offset as i32).to_le_bytes());
+            bytes.extend_from_slice(&(lump.len() as i32).to_le_bytes());
+            body.extend_from_slice(&lump);
+        }
+        bytes.extend_from_slice(&body);
+        std::fs::write(&file.0, bytes).unwrap();
+        let map = LoadedMap::load(&file.0, None).unwrap();
+        let token = SessionToken(NonZeroU32::new(19).unwrap());
+        let client_id = ClientId(NonZeroU32::new(4).unwrap());
+        let spec = ServerContentSpec {
+            spawn_count: SpawnCount(NonZeroU32::new(1).unwrap()),
+            gametype: GametypeWire::Freeplay,
+            flags: qf_protocol::ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+            map_name: map.identity.name.clone(),
+            map_entry: map.identity.entry.clone(),
+            map_sha256: map.identity.sha256,
+            content_manifest: Vec::new(),
+            content_http_url: None,
+            server_info: Vec::new(),
+            max_clients: 8,
+            local_slot: SlotId::new(2).unwrap(),
+            options_schema: Vec::new(),
+        };
+        let content =
+            verify_server_content(&spec, client_id, token, AssetManager::new(), Some(map)).unwrap();
+        let local_player = qf_protocol::LocalPlayerSnap {
+            pmove: PmoveState::new(Vec3::ZERO),
+            noclip: false,
+            alive: true,
+            team: Team::Alpha,
+            health: 100,
+            armor: 0,
+            can_shoot: true,
+            is_ready: false,
+            can_ready: false,
+            teleport_seq: 0,
+            inventory: None,
+        };
+        let world = AuthoritativeWorldState {
+            spawn_count: spec.spawn_count,
+            server_tick: 0,
+            acked_cmd_seq: 0,
+            local_player: local_player.clone(),
+            players: BTreeMap::new(),
+            movers: BTreeMap::new(),
+            projectiles: BTreeMap::new(),
+            visibility: BTreeMap::new(),
+            dynamic_models: BTreeMap::new(),
+            gametype_hud: None,
+        };
+        ClientConn {
+            state: Active {
+                core: established_core(token, MonoTime::ZERO),
+                spec,
+                content,
+                world,
+                history: world::WorldHistory::new(SpawnCount(NonZeroU32::new(1).unwrap())),
+                interp: SnapshotInterpolator::new(20),
+                presentation: None,
+                prediction: ClientPrediction::new(
+                    &local_player,
+                    RoleState::Playing {
+                        alive: true,
+                        can_shoot: true,
+                    },
+                ),
+                metrics: ClientNetMetrics::default(),
+                options_values: BTreeMap::new(),
+                server_info: BTreeMap::new(),
+                prints: VecDeque::new(),
+                effects: SessionStepOutput::default(),
+                accumulator: Duration::ZERO,
+                next_cmd_seq: 0,
+                local_tick: 0,
+                camera: SpectatorMode::FreeFly,
+                initial_visibility_pending: false,
+            },
+        }
+    }
+    fn prediction_with_commands(count: usize, first_seq: u32) -> ClientPrediction {
+        let snapshot = qf_protocol::LocalPlayerSnap {
+            pmove: PmoveState::new(Vec3::ZERO),
+            noclip: false,
+            alive: true,
+            team: Team::Alpha,
+            health: 100,
+            armor: 0,
+            can_shoot: true,
+            is_ready: false,
+            can_ready: false,
+            teleport_seq: 0,
+            inventory: None,
+        };
+        let mut prediction = ClientPrediction::new(
+            &snapshot,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        for index in 0..count {
+            let command = qf_protocol::UserCmd {
+                cmd_seq: first_seq.wrapping_add(index as u32),
+                client_tick: index as u32,
+                walk: WalkCommand::default(),
+                weapon: PlayerInput::default(),
+            };
+            prediction.predict(&OpenWorld, command).unwrap();
+        }
+        prediction
+    }
+
+    fn established_core(token: SessionToken, now: MonoTime) -> EstablishedCore {
+        EstablishedCore {
+            endpoint: SessionEndpoint::<C2SReliable, S2CReliable>::new(token, now),
+            client_id: ClientId(NonZeroU32::new(4).unwrap()),
+            token,
+            slot: SlotId::new(2).unwrap(),
+            sim_hz: 125,
+            snapshot_hz: 20,
+            config: config(),
+            last_now: now,
+            last_receive: now,
+            timed_out: false,
+            disconnected: None,
+            tick: 0,
+            reliable: VecDeque::new(),
+            snapshots: VecDeque::new(),
+            outbound: VecDeque::with_capacity(MAX_PENDING_USERCMD_BATCHES),
+            queued_cmd_seq: None,
+            recent_usercmds: VecDeque::with_capacity(4),
+            redundant_tail: 0,
+            pending_usercmd_handoff: false,
+            #[cfg(test)]
+            force_usercmd_buffer_full: false,
+            full_snapshot_requested: false,
+        }
+    }
+
+    fn receive_usercmd_batch(
+        core: &mut EstablishedCore,
+        receiver: &mut SessionEndpoint<S2CReliable, C2SReliable>,
+        now: MonoTime,
+    ) -> Option<qf_protocol::UserCmdBatch> {
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+        let length = core.poll_transmit(now, &mut scratch).unwrap()?;
+        let events = receiver.handle_datagram(now, &scratch[..length]).unwrap();
+        core.confirm_transmit(true);
+        match events.unreliable {
+            Some(UnreliableBody::UserCmdBatch(batch)) => Some(batch),
+            _ => None,
+        }
+    }
+
+    fn wire_batches_for_catch_up(count: usize, first_seq: u32) -> Vec<Vec<u32>> {
+        let now = MonoTime::ZERO;
+        let token = SessionToken(NonZeroU32::new(8).unwrap());
+        let mut sender = established_core(token, now);
+        sender
+            .enqueue_prediction_commands(&prediction_with_commands(count, first_seq))
+            .unwrap();
+        let mut receiver = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, now);
+        let mut wire_batches = Vec::new();
+        let mut now = now;
+        while !sender.outbound.is_empty() || sender.redundant_tail > 0 {
+            let batch = receive_usercmd_batch(&mut sender, &mut receiver, now).unwrap();
+            assert!((1..=4).contains(&batch.cmds.len()));
+            wire_batches.push(batch.cmds.iter().map(|command| command.cmd_seq).collect());
+            now = MonoTime(now.0 + Duration::from_millis(1));
+        }
+        wire_batches
+    }
+
+    fn first_seen_sequences(wire_batches: &[Vec<u32>]) -> Vec<u32> {
+        let mut seen = BTreeSet::new();
+        let mut first_seen = Vec::new();
+        for batch in wire_batches {
+            assert!((1..=4).contains(&batch.len()));
+            for sequence in batch {
+                if seen.insert(*sequence) {
+                    first_seen.push(*sequence);
+                }
+            }
+        }
+        first_seen
+    }
+
+    fn prediction_with_weapons(
+        count: usize,
+        first_seq: u32,
+        first_weapon: PlayerInput,
+    ) -> ClientPrediction {
+        let snapshot = qf_protocol::LocalPlayerSnap {
+            pmove: PmoveState::new(Vec3::ZERO),
+            noclip: false,
+            alive: true,
+            team: Team::Alpha,
+            health: 100,
+            armor: 0,
+            can_shoot: true,
+            is_ready: false,
+            can_ready: false,
+            teleport_seq: 0,
+            inventory: None,
+        };
+        let mut prediction = ClientPrediction::new(
+            &snapshot,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        for index in 0..count {
+            prediction
+                .predict(
+                    &OpenWorld,
+                    qf_protocol::UserCmd {
+                        cmd_seq: first_seq.wrapping_add(index as u32),
+                        client_tick: index as u32,
+                        walk: WalkCommand::default(),
+                        weapon: if index == 0 {
+                            first_weapon
+                        } else {
+                            catchup_weapon(&first_weapon, index)
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        prediction
+    }
+
+    fn assert_single_datagram_drop_recovery(
+        count: usize,
+        first_seq: u32,
+        first_weapon: PlayerInput,
+    ) {
+        let baseline_token = SessionToken(NonZeroU32::new(8).unwrap());
+        let mut baseline = established_core(baseline_token, MonoTime::ZERO);
+        baseline
+            .enqueue_prediction_commands(&prediction_with_weapons(count, first_seq, first_weapon))
+            .unwrap();
+        let baseline_datagrams = baseline.outbound.len() + 3;
+
+        for dropped in 0..baseline_datagrams {
+            let token = SessionToken(NonZeroU32::new(9).unwrap());
+            let mut sender = established_core(token, MonoTime::ZERO);
+            sender
+                .enqueue_prediction_commands(&prediction_with_weapons(
+                    count,
+                    first_seq,
+                    first_weapon,
+                ))
+                .unwrap();
+            let mut receiver =
+                SessionEndpoint::<S2CReliable, C2SReliable>::new(token, MonoTime::ZERO);
+            let mut scratch = [0_u8; MAX_DATAGRAM];
+            let mut received = Vec::new();
+            let mut selected = None;
+            let mut datagram = 0;
+            let mut now = MonoTime::ZERO;
+
+            while !sender.outbound.is_empty() || sender.redundant_tail > 0 {
+                let length = sender.poll_transmit(now, &mut scratch).unwrap().unwrap();
+                sender.confirm_transmit(true);
+                if datagram != dropped {
+                    let events = receiver.handle_datagram(now, &scratch[..length]).unwrap();
+                    if let Some(UnreliableBody::UserCmdBatch(batch)) = events.unreliable {
+                        for command in batch.cmds {
+                            if received.last().is_none_or(|sequence| {
+                                (command.cmd_seq.wrapping_sub(*sequence) as i32) > 0
+                            }) {
+                                assert_eq!(
+                                    command.cmd_seq,
+                                    received
+                                        .last()
+                                        .map_or(first_seq, |sequence| { sequence.wrapping_add(1) })
+                                );
+                                if command.cmd_seq == first_seq {
+                                    selected = Some(command.weapon);
+                                }
+                                received.push(command.cmd_seq);
+                            }
+                        }
+                    }
+                }
+                datagram += 1;
+                now = MonoTime(now.0 + Duration::from_millis(1));
+            }
+
+            assert_eq!(datagram, baseline_datagrams, "drop {dropped}");
+            assert_eq!(
+                received,
+                (0..count)
+                    .map(|offset| first_seq.wrapping_add(offset as u32))
+                    .collect::<Vec<_>>(),
+                "drop {dropped}"
+            );
+            assert_eq!(selected, Some(first_weapon), "drop {dropped}");
+        }
+    }
+    fn config() -> ConnectConfig {
+        ConnectConfig {
+            addr: "127.0.0.1:27910".parse().unwrap(),
+            nonce: 91,
+            name: "net-test".into(),
+            user_info: vec![("name".into(), "net-test".into())],
+            password: None,
+            initial_team: Some(Team::Alpha),
+            no_downloads: true,
+            downloads_dir: None,
+        }
+    }
+
+    fn handshake_datagram(message: &HandshakeMsg) -> Vec<u8> {
+        let session_token = match message {
+            HandshakeMsg::Welcome { session_token, .. }
+            | HandshakeMsg::Disconnect { session_token, .. } => session_token.get(),
+            _ => 0,
+        };
+        let header = PacketHeader {
+            kind: PacketKind::Handshake,
+            payload_len: 0,
+            sequence: 0,
+            ack: 0,
+            ack_bits: 0,
+            session_token,
+            tick: 0,
+        };
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = qf_protocol::encode_handshake_datagram(header, message, &mut bytes).unwrap();
+        bytes[..length].to_vec()
+    }
+
+    #[test]
+    fn snapshot_projects_exact_local_origin_for_each_movement_mode() {
+        let origin = Vec3::new(17.25, -8.5, 91.75);
+        let mut frozen = PmoveState::new(origin);
+        frozen.pm_type = PmType::Freeze;
+        frozen.view_height = 0.0;
+        frozen.stats.zoom_time = 11;
+
+        let mut non_predicted = PmoveState::new(origin);
+        non_predicted.flags |= PMF_NO_PREDICTION;
+        non_predicted.view_height = 19.25;
+        non_predicted.stats.zoom_time = 13;
+
+        let mut walking = PmoveState::new(origin);
+        walking.stats.zoom_time = 17;
+
+        let noclip = PmoveState::new(origin);
+        let cases = [
+            ("frozen", frozen, false, false, false, 0, true),
+            ("non-predicted", non_predicted, false, false, false, 0, true),
+            ("walking", walking, false, true, false, 17, true),
+            ("noclip", noclip, true, false, true, 0, false),
+        ];
+        let mut conn = snapshot_fixture();
+
+        for (name, pmove, authoritative_noclip, is_walking, is_noclip, zoom_time, has_pmove) in
+            cases
+        {
+            let local_player = qf_protocol::LocalPlayerSnap {
+                pmove,
+                noclip: authoritative_noclip,
+                alive: true,
+                team: Team::Alpha,
+                health: 100,
+                armor: 0,
+                can_shoot: true,
+                is_ready: false,
+                can_ready: false,
+                teleport_seq: 0,
+                inventory: None,
+            };
+            conn.state.world.local_player = local_player.clone();
+            conn.state.prediction = ClientPrediction::new(
+                &local_player,
+                RoleState::Playing {
+                    alive: true,
+                    can_shoot: true,
+                },
+            );
+
+            let snapshot = conn.snapshot();
+            let local = snapshot
+                .players
+                .iter()
+                .find(|player| player.is_local)
+                .expect("local player must be in snapshot");
+
+            assert_eq!(
+                conn.state.prediction.origin(),
+                origin,
+                "{name} predicted origin"
+            );
+            assert_eq!(local.origin, origin, "{name} snapshot origin");
+            assert_eq!(
+                conn.state.prediction.is_walking(),
+                is_walking,
+                "{name} walking mode"
+            );
+            assert_eq!(
+                conn.state.prediction.noclip(),
+                is_noclip,
+                "{name} noclip mode"
+            );
+            assert_eq!(
+                conn.state.prediction.zoom_time(),
+                zoom_time,
+                "{name} zoom timer"
+            );
+            assert_eq!(
+                conn.state
+                    .prediction
+                    .pmove_state()
+                    .map(|state| state.origin),
+                has_pmove.then_some(origin),
+                "{name} pmove state"
+            );
+        }
+    }
+    #[test]
+    fn five_tick_catch_up_is_encoded_and_received_without_losing_fresh_commands() {
+        let wire = wire_batches_for_catch_up(5, 10);
+        assert_eq!(
+            &wire[..5],
+            [
+                vec![10],
+                vec![10, 11],
+                vec![10, 11, 12],
+                vec![10, 11, 12, 13],
+                vec![11, 12, 13, 14],
+            ]
+        );
+        assert_eq!(wire.len(), 8);
+        assert_eq!(first_seen_sequences(&wire), vec![10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn sixty_four_tick_catch_up_is_encoded_and_received_in_chronological_batches() {
+        let wire = wire_batches_for_catch_up(64, 100);
+        assert_eq!(wire.len(), 67);
+        assert_eq!(wire[0], vec![100]);
+        assert_eq!(wire[1], vec![100, 101]);
+        assert_eq!(wire[2], vec![100, 101, 102]);
+        assert!(wire[3..64].iter().all(|batch| batch.len() == 4));
+        assert_eq!(
+            wire[64..].iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(first_seen_sequences(&wire), (100..164).collect::<Vec<_>>());
+        for sequence in 100..164 {
+            let positions: Vec<_> = wire
+                .iter()
+                .enumerate()
+                .filter_map(|(index, batch)| batch.contains(&sequence).then_some(index))
+                .collect();
+            assert_eq!(positions.len(), 4, "sequence {sequence}");
+            assert!(positions.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        }
+    }
+
+    #[test]
+    fn catch_up_command_sequences_wrap_without_reordering_or_loss() {
+        let first = u32::MAX - 2;
+        let wire = wire_batches_for_catch_up(5, first);
+        let expected: Vec<_> = (0..5).map(|offset| first.wrapping_add(offset)).collect();
+        assert_eq!(first_seen_sequences(&wire), expected);
+        assert_eq!(wire.last().unwrap().last(), Some(&1));
+    }
+
+    #[test]
+    fn every_single_datagram_drop_is_recovered_during_short_and_long_catch_up() {
+        let first_weapon = PlayerInput {
+            fire: true,
+            select: Some(WeaponId::RocketLauncher),
+            cycle: -1,
+        };
+        for count in [3, 4, 5, 64] {
+            assert_single_datagram_drop_recovery(count, 10, first_weapon);
+        }
+    }
+
+    #[test]
+    fn single_datagram_loss_recovery_preserves_wrapped_sequences_and_one_shot_weapon() {
+        assert_single_datagram_drop_recovery(
+            5,
+            u32::MAX - 2,
+            PlayerInput {
+                fire: true,
+                select: Some(WeaponId::Riotgun),
+                cycle: 1,
+            },
+        );
+    }
+
+    #[test]
+    fn would_block_retries_the_same_sliding_window_without_advancing() {
+        let now = MonoTime::ZERO;
+        let token = SessionToken(NonZeroU32::new(8).unwrap());
+        let mut sender = established_core(token, now);
+        sender
+            .enqueue_prediction_commands(&prediction_with_commands(5, 70))
+            .unwrap();
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+
+        let _ = sender.poll_transmit(now, &mut scratch).unwrap().unwrap();
+        sender.confirm_transmit(false);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 70);
+
+        let retry_now = MonoTime(Duration::from_millis(1));
+        let batch = receive_usercmd_batch(
+            &mut sender,
+            &mut SessionEndpoint::new(token, now),
+            retry_now,
+        )
+        .unwrap();
+        assert_eq!(
+            batch
+                .cmds
+                .iter()
+                .map(|command| command.cmd_seq)
+                .collect::<Vec<_>>(),
+            vec![70]
+        );
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 71);
+    }
+
+    #[test]
+    fn buffer_full_reliable_packet_preserves_the_fresh_cursor() {
+        let now = MonoTime::ZERO;
+        let token = SessionToken(NonZeroU32::new(8).unwrap());
+        let mut sender = established_core(token, now);
+        sender.force_usercmd_buffer_full = true;
+        sender
+            .enqueue_prediction_commands(&prediction_with_commands(5, 80))
+            .unwrap();
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+
+        assert_eq!(sender.poll_transmit(now, &mut scratch).unwrap(), None);
+        assert!(!sender.pending_usercmd_handoff);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 80);
+        sender.confirm_transmit(true);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 80);
+    }
+    #[test]
+    fn failed_handoff_and_reliable_fairness_keep_the_unsent_batch() {
+        let start = MonoTime::ZERO;
+        let token = SessionToken(NonZeroU32::new(8).unwrap());
+        let mut sender = established_core(token, start);
+        sender
+            .endpoint
+            .queue_reliable(&C2SReliable::RequestFullSnapshot)
+            .unwrap();
+        sender
+            .enqueue_prediction_commands(&prediction_with_commands(24, 0))
+            .unwrap();
+        let mut receiver = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, start);
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+
+        let _ = sender.poll_transmit(start, &mut scratch).unwrap().unwrap();
+        assert!(sender.pending_usercmd_handoff);
+        sender.confirm_transmit(false);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 0);
+
+        let at_100ms = MonoTime(Duration::from_millis(100));
+        let retried = receive_usercmd_batch(&mut sender, &mut receiver, at_100ms).unwrap();
+        assert_eq!(
+            retried
+                .cmds
+                .iter()
+                .map(|cmd| cmd.cmd_seq)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        let at_200ms = MonoTime(Duration::from_millis(200));
+        let second = receive_usercmd_batch(&mut sender, &mut receiver, at_200ms).unwrap();
+        assert_eq!(
+            second
+                .cmds
+                .iter()
+                .map(|cmd| cmd.cmd_seq)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        let at_300ms = MonoTime(Duration::from_millis(300));
+        let length = sender
+            .poll_transmit(at_300ms, &mut scratch)
+            .unwrap()
+            .unwrap();
+        let reliable_only = receiver
+            .handle_datagram(at_300ms, &scratch[..length])
+            .unwrap();
+        assert!(reliable_only.unreliable.is_none());
+        assert!(!sender.pending_usercmd_handoff);
+        sender.confirm_transmit(true);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 2);
+
+        let at_400ms = MonoTime(Duration::from_millis(400));
+        let resumed = receive_usercmd_batch(&mut sender, &mut receiver, at_400ms).unwrap();
+        assert_eq!(
+            resumed
+                .cmds
+                .iter()
+                .map(|cmd| cmd.cmd_seq)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn catch_up_weapon_select_and_cycle_are_once_only_while_fire_is_held() {
+        let first = PlayerInput {
+            fire: true,
+            select: Some(WeaponId::RocketLauncher),
+            cycle: -1,
+        };
+        assert_eq!(catchup_weapon(&first, 0), first);
+        for tick in 1..64 {
+            assert_eq!(
+                catchup_weapon(&first, tick),
+                PlayerInput {
+                    fire: true,
+                    select: None,
+                    cycle: 0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_teleport_trigger_does_not_claim_a_local_camera_rewrite() {
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::Teleport {
+                entity: 7,
+                destination: qf_sim::entities::Destination {
+                    origin: Vec3::new(10.0, 20.0, 30.0),
+                    angles: Vec3::ZERO,
+                },
+                velocity: Vec3::ZERO,
+            }),
+            0,
+        );
+        assert!(!output.view_rewritten);
+        assert_eq!(output.events.triggers.len(), 1);
+    }
+
+    #[test]
+    fn sans_io_handshake_uses_explicit_time_and_validates_rate_and_slot() {
+        let now = MonoTime::ZERO;
+        let mut phase = ClientPhase::connect(config(), now).unwrap();
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+        let hello_len = phase.poll_transmit(now, &mut scratch).unwrap().unwrap();
+        assert!(matches!(
+            qf_protocol::decode_handshake_datagram(&scratch[..hello_len], None)
+                .unwrap()
+                .1,
+            HandshakeMsg::Hello {
+                client_nonce: 91,
+                ..
+            }
+        ));
+
+        let challenge = handshake_datagram(&HandshakeMsg::Challenge {
+            client_nonce: 91,
+            server_challenge: 17,
+        });
+        let challenge_time = MonoTime(Duration::from_millis(10));
+        phase.handle_datagram(challenge_time, &challenge).unwrap();
+        let connect_len = phase
+            .poll_transmit(challenge_time, &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            qf_protocol::decode_handshake_datagram(&scratch[..connect_len], None)
+                .unwrap()
+                .1,
+            HandshakeMsg::Connect {
+                server_challenge: 17,
+                ..
+            }
+        ));
+
+        let welcome = HandshakeMsg::Welcome {
+            client_id: ClientId(NonZeroU32::new(4).unwrap()),
+            slot: SlotId::new(2).unwrap(),
+            session_token: SessionToken(NonZeroU32::new(8).unwrap()),
+            sim_hz: 125,
+            snapshot_hz: 20,
+        };
+        let welcome_time = MonoTime(Duration::from_millis(20));
+        phase
+            .handle_datagram(welcome_time, &handshake_datagram(&welcome))
+            .unwrap();
+        assert!(matches!(phase, ClientPhase::AwaitingServerData(_)));
+        assert!(matches!(
+            phase.status(),
+            ConnectionUiStatus::Connecting { .. }
+        ));
+
+        let mut invalid = ClientPhase::connect(config(), now).unwrap();
+        let _ = invalid.poll_transmit(now, &mut scratch).unwrap();
+        invalid.handle_datagram(challenge_time, &challenge).unwrap();
+        let _ = invalid.poll_transmit(challenge_time, &mut scratch).unwrap();
+        let bad_rate = HandshakeMsg::Welcome {
+            client_id: ClientId(NonZeroU32::new(4).unwrap()),
+            slot: SlotId::new(2).unwrap(),
+            session_token: SessionToken(NonZeroU32::new(8).unwrap()),
+            sim_hz: 60,
+            snapshot_hz: 20,
+        };
+        invalid
+            .handle_datagram(welcome_time, &handshake_datagram(&bad_rate))
+            .unwrap();
+        assert!(
+            matches!(invalid.status(), ConnectionUiStatus::Error(message) if message.contains("unsupported network rates"))
+        );
+    }
+
+    #[test]
+    fn runtime_udp_pump_sends_handshake_without_blocking() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut runtime = NetworkSession::new(
+            client,
+            ClientPhase::connect(
+                ConnectConfig {
+                    addr: server.local_addr().unwrap(),
+                    ..config()
+                },
+                MonoTime::ZERO,
+            )
+            .unwrap(),
+            ClientResources::new(AssetManager::new(), None),
+            None,
+        )
+        .unwrap();
+        runtime.pump(MonoTime::ZERO).unwrap();
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = server.recv(&mut bytes).unwrap();
+        assert!(matches!(
+            qf_protocol::decode_handshake_datagram(&bytes[..length], None)
+                .unwrap()
+                .1,
+            HandshakeMsg::Hello {
+                client_nonce: 91,
+                ..
+            }
+        ));
+        runtime.shutdown();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn oversized_input_is_ignored_but_time_regression_is_a_caller_error() {
+        let mut phase = ClientPhase::connect(config(), MonoTime::ZERO).unwrap();
+        phase
+            .handle_datagram(
+                MonoTime(Duration::from_millis(5)),
+                &vec![0; MAX_DATAGRAM + 1],
+            )
+            .unwrap();
+        assert!(matches!(
+            phase.handle_datagram(MonoTime::ZERO, &[]),
+            Err(ConnectionError::ClockRegression)
+        ));
+        assert!(matches!(phase.status(), ConnectionUiStatus::Error(_)));
+    }
+
+    fn completed_handshake(no_downloads: bool) -> (ClientPhase, SessionToken, MonoTime) {
+        let mut config = config();
+        config.no_downloads = no_downloads;
+        let mut phase = ClientPhase::connect(config, MonoTime::ZERO).unwrap();
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+        let _ = phase.poll_transmit(MonoTime::ZERO, &mut scratch).unwrap();
+        let challenge_time = MonoTime(Duration::from_millis(1));
+        let challenge = handshake_datagram(&HandshakeMsg::Challenge {
+            client_nonce: 91,
+            server_challenge: 17,
+        });
+        phase.handle_datagram(challenge_time, &challenge).unwrap();
+        let _ = phase.poll_transmit(challenge_time, &mut scratch).unwrap();
+        let token = SessionToken(NonZeroU32::new(8).unwrap());
+        let welcome = HandshakeMsg::Welcome {
+            client_id: ClientId(NonZeroU32::new(4).unwrap()),
+            slot: SlotId::new(2).unwrap(),
+            session_token: token,
+            sim_hz: 125,
+            snapshot_hz: 20,
+        };
+        let established_time = MonoTime(Duration::from_millis(2));
+        phase
+            .handle_datagram(established_time, &handshake_datagram(&welcome))
+            .unwrap();
+        (phase, token, established_time)
+    }
+
+    fn server_data(manifest: Vec<qf_protocol::PakDescriptor>, url: Option<String>) -> S2CReliable {
+        S2CReliable::ServerData {
+            spawn_count: SpawnCount(NonZeroU32::new(1).unwrap()),
+            gametype: GametypeWire::Freeplay,
+            flags: qf_protocol::ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+            map_name: "fixture".into(),
+            map_entry: "maps/fixture.bsp".into(),
+            map_sha256: [0; 32],
+            content_manifest: manifest,
+            content_http_url: url,
+            server_info: vec![],
+            max_clients: 8,
+            local_slot: SlotId::new(2).unwrap(),
+            options_schema: vec![],
+        }
+    }
+
+    #[test]
+    fn server_data_loading_failure_never_queues_begin() {
+        let (mut phase, token, start) = completed_handshake(true);
+        let mut server = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, start);
+        server.queue_reliable(&server_data(vec![], None)).unwrap();
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = server
+            .poll_transmit(start, 0, None, &mut bytes)
+            .unwrap()
+            .unwrap();
+        let received = MonoTime(Duration::from_millis(3));
+        phase.handle_datagram(received, &bytes[..length]).unwrap();
+        let mut resources = ClientResources::new(AssetManager::new(), None);
+        phase.advance(received, &mut resources).unwrap();
+        assert!(matches!(phase, ClientPhase::Loading(_)));
+        let failure_time = MonoTime(Duration::from_millis(4));
+        assert!(matches!(
+            phase.advance(failure_time, &mut resources),
+            Err(ConnectionError::Content(ContentError::MapLoad(_)))
+        ));
+        assert!(
+            matches!(phase.status(), ConnectionUiStatus::Error(message) if message.contains("map loading failed"))
+        );
+        assert_eq!(phase.poll_transmit(failure_time, &mut bytes).unwrap(), None);
+    }
+
+    #[test]
+    fn download_requests_are_bound_and_keepalive_runs_past_ten_seconds() {
+        let (mut phase, token, start) = completed_handshake(false);
+        let descriptor = qf_protocol::PakDescriptor {
+            pak_name: "qf-test.pk3".into(),
+            size_bytes: 1,
+            sha256: [7; 32],
+            required: true,
+        };
+        let mut server = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, start);
+        server
+            .queue_reliable(&server_data(
+                vec![descriptor],
+                Some("http://127.0.0.1:8080".into()),
+            ))
+            .unwrap();
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = server
+            .poll_transmit(start, 0, None, &mut bytes)
+            .unwrap()
+            .unwrap();
+        let mut resources = ClientResources::new(AssetManager::new(), None);
+        let receive_at = MonoTime(Duration::from_millis(3));
+        phase.handle_datagram(receive_at, &bytes[..length]).unwrap();
+        phase.advance(receive_at, &mut resources).unwrap();
+        assert!(matches!(phase, ClientPhase::DownloadingContent(_)));
+        phase.advance(receive_at, &mut resources).unwrap();
+        let request = resources.take_download_request().unwrap();
+        assert_eq!(request.request_id, 1);
+        assert_eq!(request.pak.pak_name, "qf-test.pk3");
+        assert!(
+            resources
+                .report_download_progress(
+                    2,
+                    DownloadProgress {
+                        bytes_done: 0,
+                        bytes_total: 1
+                    }
+                )
+                .is_err()
+        );
+
+        for second in 1..=15 {
+            let now = MonoTime(Duration::from_secs(second));
+            if let Some(length) = server.poll_transmit(now, 0, None, &mut bytes).unwrap() {
+                phase.handle_datagram(now, &bytes[..length]).unwrap();
+            }
+            if let Some(length) = phase.poll_transmit(now, &mut bytes).unwrap() {
+                server.handle_datagram(now, &bytes[..length]).unwrap();
+            }
+            phase.advance(now, &mut resources).unwrap();
+        }
+        assert!(matches!(
+            phase.status(),
+            ConnectionUiStatus::Downloading { .. }
+        ));
+        resources
+            .complete_download(request.request_id, Err(DownloadError::HttpStatus(404)))
+            .unwrap();
+        let finish = MonoTime(Duration::from_secs(16));
+        assert!(matches!(
+            phase.advance(finish, &mut resources),
+            Err(ConnectionError::Download(DownloadError::HttpStatus(404)))
+        ));
+    }
+
+    #[test]
+    fn established_disconnect_is_token_bound_and_terminal() {
+        let (mut phase, token, _) = completed_handshake(true);
+        let message = HandshakeMsg::Disconnected {
+            client_id: ClientId(NonZeroU32::new(4).unwrap()),
+            reason: qf_protocol::DisconnectReason::ServerShutdown,
+            message: "maintenance".into(),
+        };
+        let header = PacketHeader {
+            kind: PacketKind::Handshake,
+            payload_len: 0,
+            sequence: 0,
+            ack: 0,
+            ack_bits: 0,
+            session_token: token.get(),
+            tick: 0,
+        };
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = qf_protocol::encode_handshake_datagram(header, &message, &mut bytes).unwrap();
+        let now = MonoTime(Duration::from_millis(3));
+        phase.handle_datagram(now, &bytes[..length]).unwrap();
+        let mut resources = ClientResources::new(AssetManager::new(), None);
+        assert!(
+            matches!(phase.advance(now, &mut resources), Err(ConnectionError::Disconnected(message)) if message.contains("maintenance"))
+        );
+        assert!(
+            matches!(phase.status(), ConnectionUiStatus::Error(message) if message.contains("maintenance"))
+        );
+    }
+}

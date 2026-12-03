@@ -56,6 +56,73 @@ pub enum SpectatorMode {
     },
 }
 
+/// The network-authoritative role state used by client prediction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleState {
+    /// The player is spectating with the given local camera mode.
+    Spectating(SpectatorMode),
+    /// The player is participating in the match.
+    Playing { alive: bool, can_shoot: bool },
+}
+
+/// Network-only player metadata accompanying the unchanged session snapshot players.
+pub struct NetPlayerView {
+    /// Stable network slot for this player.
+    pub slot: u8,
+    /// Whether this player is controlled by the server as a bot.
+    pub is_bot: bool,
+    /// Whether this player carries the objective.
+    pub is_carrier: bool,
+    /// Whether this player is firing a laser weapon.
+    pub firing_laser: bool,
+    /// Replicated teleport sequence used to detect positional discontinuities.
+    pub teleport_seq: u8,
+    /// Replicated world-space velocity.
+    pub velocity: qf_math::Vec3,
+    /// Replicated health value.
+    pub health: i16,
+    /// Replicated armor value.
+    pub armor: i16,
+    /// Replicated weapon inventory, when available.
+    pub inventory: Option<qf_sim::combat::Inventory>,
+}
+
+/// Fully materialized network-authoritative state for one server tick.
+#[derive(Clone, Debug)]
+pub struct AuthoritativeWorldState {
+    /// Server spawn/session generation.
+    pub spawn_count: qf_protocol::SpawnCount,
+    /// Authoritative server simulation tick.
+    pub server_tick: u32,
+    /// Latest acknowledged local user-command sequence.
+    pub acked_cmd_seq: u32,
+    /// Authoritative local-player snapshot.
+    pub local_player: qf_protocol::LocalPlayerSnap,
+    /// Player roster entries keyed by stable network slot.
+    pub players: std::collections::BTreeMap<u8, qf_protocol::PlayerRosterEntry>,
+    /// Current mover poses keyed by simulation mover index.
+    pub movers: std::collections::BTreeMap<usize, qf_sim::entities::MoverPose>,
+    /// Current projectiles keyed by network entity id.
+    pub projectiles: std::collections::BTreeMap<u32, qf_sim::combat::Projectile>,
+    /// Complete current visibility state keyed by lump index.
+    pub visibility: std::collections::BTreeMap<u16, bool>,
+    /// Dynamic model snapshots keyed by network entity id.
+    pub dynamic_models: std::collections::BTreeMap<u32, qf_protocol::DynamicModelSnap>,
+    /// Optional gametype-specific HUD state.
+    pub gametype_hud: Option<qf_protocol::GametypeHudWire>,
+}
+
+/// Client-side correction and snapshot-baseline fallback counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClientNetMetrics {
+    /// Number of authoritative corrections applied to local prediction.
+    pub correction_count: u64,
+    /// Greatest observed prediction error distance.
+    pub max_error_dist: f32,
+    /// Number of times a missing baseline required a full snapshot.
+    pub baseline_fallback_count: u64,
+}
+
 /// Synchronized bomb-match HUD values, parsed from the GameHost script dictionary.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BombHud {

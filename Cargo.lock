@@ -2192,6 +2192,7 @@ dependencies = [
  "qf-content",
  "qf-game",
  "qf-math",
+ "qf-protocol",
  "qf-render",
  "qf-sim",
  "serde",

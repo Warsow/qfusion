@@ -15,6 +15,7 @@ qf-content = { path = "../qf-content" }
 qf-game = { path = "../qf-game" }
 qf-render = { path = "../qf-render" }
 qf-math = { path = "../qf-math", features = ["bytemuck"] }
+qf-protocol = { path = "../qf-protocol" }
 qf-sim = { path = "../qf-sim" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 ab_glyph = "0.2"
