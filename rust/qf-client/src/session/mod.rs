@@ -30,8 +30,12 @@
 
 /// Enum wrappers for active client session implementations.
 pub mod active;
+/// Asynchronous pack download boundary and worker.
+pub mod download;
 /// Script-HUD synchronization and GameHost event extraction for local sessions.
 pub mod hud_sync;
+/// Deterministic interpolation of materialized authoritative snapshots.
+pub mod interp;
 /// Bomb primary and secondary loadout definitions.
 pub mod loadout;
 /// The GameHost-backed local Bomb and Freeplay session implementation.
@@ -42,6 +46,10 @@ pub mod local_client;
 pub mod local_server;
 /// Fixed-tick advancement and per-tick event collection for local sessions.
 pub mod local_tick;
+/// Client networking protocol and runtime integration.
+pub mod net;
+/// Fixed-tick client-side movement prediction.
+pub mod predict;
 /// `.qfrec` movement recording lifecycle.
 pub mod recorder;
 /// Public session DTOs, errors, and the [`crate::session::types::ClientSession`] abstraction.
