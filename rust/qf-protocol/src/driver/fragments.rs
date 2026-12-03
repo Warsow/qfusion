@@ -238,7 +238,9 @@ mod tests {
         assert_eq!(assembler.active.len(), 0);
     }
     fn snapshot(model_count: usize) -> SnapshotPacket {
-        use crate::messages::{DynamicModelSnap, EntityVisibilityWire, LocalPlayerSnap};
+        use crate::messages::{
+            DynamicModelSnap, EntityVisibilityWire, InventoryWire, LocalPlayerSnap,
+        };
         use crate::types::SpawnCount;
         use qf_math::Vec3;
         use qf_sim::combat::Team;
@@ -268,11 +270,12 @@ mod tests {
                 is_ready: false,
                 can_ready: true,
                 teleport_seq: 0,
-                inventory: None,
+                inventory: InventoryWire::Absent,
             },
             roster_upserts: Vec::new(),
             roster_removed: Vec::new(),
             movers: Vec::new(),
+            movers_removed: Vec::new(),
             projectiles_upserted: Vec::new(),
             projectiles_removed: Vec::new(),
             entity_visibility: EntityVisibilityWire::FullBitset {

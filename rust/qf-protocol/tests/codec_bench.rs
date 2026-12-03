@@ -1,7 +1,7 @@
 use qf_math::{Vec3, ViewAngles};
 use qf_protocol::messages::snapshot::{
-    EntityVisibilityWire, LocalPlayerSnap, PlayerRosterEntry, SnapshotPacket, decode_snapshot,
-    encode_snapshot,
+    EntityVisibilityWire, InventoryWire, LocalPlayerSnap, PlayerRosterEntry, PlayerRosterPose,
+    SnapshotPacket, decode_snapshot, encode_snapshot,
 };
 use qf_protocol::messages::usercmd::{
     UserCmd, UserCmdBatch, decode_usercmd_batch, encode_usercmd_batch,
@@ -137,25 +137,27 @@ fn build_snapshot() -> SnapshotPacket {
             is_ready: true,
             can_ready: false,
             teleport_seq: 9,
-            inventory: Some(build_local_inventory()),
+            inventory: InventoryWire::Present(build_local_inventory()),
         },
         roster_upserts: vec![PlayerRosterEntry {
             slot: SlotId::new(3).unwrap(),
-            name: "P".into(),
+            name: Some("P".into()),
             is_bot: false,
             team: Team::Beta,
             alive: true,
             ready: true,
             is_carrier: false,
-            firing_laser: false,
             teleport_seq: 4,
-            origin: Vec3::new(480.0, -96.0, 24.0),
-            velocity: Vec3::new(80.0, 16.0, 0.0),
-            yaw: 225.0,
-            pitch: -3.0,
-            health: 87,
-            armor: 25,
-            inventory: Some(build_roster_inventory()),
+            pose: Some(PlayerRosterPose {
+                origin: Vec3::new(480.0, -96.0, 24.0),
+                velocity: Vec3::new(80.0, 16.0, 0.0),
+                yaw: 225.0,
+                pitch: -3.0,
+                firing_laser: false,
+                health: 87,
+                armor: 25,
+                inventory: InventoryWire::Present(build_roster_inventory()),
+            }),
         }],
         roster_removed: vec![],
         movers: vec![MoverPose {
@@ -164,6 +166,7 @@ fn build_snapshot() -> SnapshotPacket {
             origin: Vec3::new(640.0, 320.0, 48.0),
             angles: Vec3::new(0.0, 90.0, 1.0),
         }],
+        movers_removed: Vec::new(),
         projectiles_upserted: vec![Projectile {
             id: 42,
             owner: 3,

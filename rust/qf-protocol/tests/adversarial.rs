@@ -47,6 +47,12 @@ fn session_header(sequence: u32, tick: u32, token: u32) -> PacketHeader {
     }
 }
 
+fn inventory_value(value: InventoryWire) -> Inventory {
+    match value {
+        InventoryWire::Present(inventory) => inventory,
+        other => panic!("expected present inventory, got {other:?}"),
+    }
+}
 fn local_snapshot(tick: u32, inventory: Option<Inventory>) -> SnapshotPacket {
     let mut pmove = PmoveState::new(Vec3::new(100.0, -20.0, 64.0));
     pmove.pm_type = PmType::Normal;
@@ -91,11 +97,12 @@ fn local_snapshot(tick: u32, inventory: Option<Inventory>) -> SnapshotPacket {
             is_ready: true,
             can_ready: true,
             teleport_seq: 9,
-            inventory,
+            inventory: inventory.map_or(InventoryWire::Absent, InventoryWire::Present),
         },
         roster_upserts: Vec::new(),
         roster_removed: Vec::new(),
         movers: Vec::new(),
+        movers_removed: Vec::new(),
         projectiles_upserted: Vec::new(),
         projectiles_removed: Vec::new(),
         entity_visibility: EntityVisibilityWire::FullBitset {
@@ -570,7 +577,7 @@ fn inventory_reachable_phases_roundtrip_and_reselect_is_reachable() {
         let mut out = [0_u8; 65536];
         let len = encode_snapshot(&packet, &mut out).unwrap();
         let decoded = decode_snapshot(&out[..len]).unwrap();
-        let actual = decoded.local_player.inventory.unwrap();
+        let actual = inventory_value(decoded.local_player.inventory);
         for weapon in WeaponId::ALL {
             assert_eq!(actual.owns(weapon), inv.owns(weapon));
             assert_eq!(actual.ammo(weapon), inv.ammo(weapon));
@@ -595,12 +602,12 @@ fn inventory_reachable_phases_roundtrip_and_reselect_is_reachable() {
     }
 
     let mut empty = local_snapshot(501, None);
-    empty.local_player.inventory = Some(Inventory::default());
+    empty.local_player.inventory = InventoryWire::Present(Inventory::default());
     let mut out = [0_u8; 65536];
     let len = encode_snapshot(&empty, &mut out).unwrap();
     let decoded = decode_snapshot(&out[..len]).unwrap();
     assert_eq!(
-        decoded.local_player.inventory.unwrap().state(),
+        inventory_value(decoded.local_player.inventory).state(),
         WeaponState::Ready
     );
 }
@@ -610,21 +617,23 @@ fn snapshot_full_delta_timeline_and_fragment_adversarial_paths() {
     let mut base = local_snapshot(100, None);
     base.roster_upserts.push(PlayerRosterEntry {
         slot: slot(0),
-        name: "alpha".into(),
+        name: Some("alpha".into()),
         is_bot: false,
         team: Team::Alpha,
         alive: true,
         ready: true,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 2,
-        origin: Vec3::new(1.0, 2.0, 3.0),
-        velocity: Vec3::ZERO,
-        yaw: 90.0,
-        pitch: -4.0,
-        health: 100,
-        armor: 50,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::ZERO,
+            yaw: 90.0,
+            pitch: -4.0,
+            firing_laser: false,
+            health: 100,
+            armor: 50,
+            inventory: InventoryWire::Absent,
+        }),
     });
     base.movers.push(MoverPose {
         entity: 3,
@@ -661,21 +670,23 @@ fn snapshot_full_delta_timeline_and_fragment_adversarial_paths() {
     delta.base_tick = Some(100);
     delta.roster_upserts.push(PlayerRosterEntry {
         slot: slot(1),
-        name: "beta".into(),
+        name: Some("beta".into()),
         is_bot: true,
         team: Team::Beta,
         alive: true,
         ready: false,
         is_carrier: false,
-        firing_laser: true,
         teleport_seq: 3,
-        origin: Vec3::new(7.0, 8.0, 9.0),
-        velocity: Vec3::new(10.0, 0.0, 0.0),
-        yaw: 270.0,
-        pitch: 10.0,
-        health: 50,
-        armor: 20,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::new(7.0, 8.0, 9.0),
+            velocity: Vec3::new(10.0, 0.0, 0.0),
+            yaw: 270.0,
+            pitch: 10.0,
+            firing_laser: true,
+            health: 50,
+            armor: 20,
+            inventory: InventoryWire::Absent,
+        }),
     });
     delta.roster_removed.push(slot(0));
     delta.projectiles_upserted.push(Projectile {
@@ -1177,21 +1188,23 @@ fn snapshot_float_and_trailing_negative_cases_are_rejected() {
     let mut roster = local_snapshot(702, None);
     roster.roster_upserts.push(PlayerRosterEntry {
         slot: slot(63),
-        name: "float".into(),
+        name: Some("float".into()),
         is_bot: false,
         team: Team::Spectator,
         alive: true,
         ready: false,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 0,
-        origin: Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
-        velocity: Vec3::ZERO,
-        yaw: 0.0,
-        pitch: 0.0,
-        health: 100,
-        armor: 0,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            firing_laser: false,
+            health: 100,
+            armor: 0,
+            inventory: InventoryWire::Absent,
+        }),
     });
     assert!(encode_snapshot(&roster, &mut out).is_err());
 
@@ -1206,39 +1219,43 @@ fn snapshot_float_and_trailing_negative_cases_are_rejected() {
 
     valid.roster_upserts.push(PlayerRosterEntry {
         slot: slot(63),
-        name: "one".into(),
+        name: Some("one".into()),
         is_bot: false,
         team: Team::Alpha,
         alive: true,
         ready: false,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 0,
-        origin: Vec3::ZERO,
-        velocity: Vec3::ZERO,
-        yaw: 0.0,
-        pitch: 0.0,
-        health: 100,
-        armor: 0,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            firing_laser: false,
+            health: 100,
+            armor: 0,
+            inventory: InventoryWire::Absent,
+        }),
     });
     valid.roster_upserts.push(PlayerRosterEntry {
         slot: slot(63),
-        name: "duplicate".into(),
+        name: Some("duplicate".into()),
         is_bot: false,
         team: Team::Beta,
         alive: true,
         ready: false,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 0,
-        origin: Vec3::ZERO,
-        velocity: Vec3::ZERO,
-        yaw: 0.0,
-        pitch: 0.0,
-        health: 100,
-        armor: 0,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            firing_laser: false,
+            health: 100,
+            armor: 0,
+            inventory: InventoryWire::Absent,
+        }),
     });
     assert!(encode_snapshot(&valid, &mut out).is_err());
 }
@@ -1634,11 +1651,12 @@ fn reachable_inventory_pending_firing_and_ready_states_roundtrip() {
         let packet = local_snapshot(tick, Some(expected.clone()));
         let mut bytes = [0_u8; 8_192];
         let len = encode_snapshot(&packet, &mut bytes).unwrap();
-        let actual = decode_snapshot(&bytes[..len])
-            .unwrap()
-            .local_player
-            .inventory
-            .unwrap();
+        let actual = inventory_value(
+            decode_snapshot(&bytes[..len])
+                .unwrap()
+                .local_player
+                .inventory,
+        );
         for weapon in WeaponId::ALL {
             assert_eq!(actual.owns(weapon), expected.owns(weapon));
             assert_eq!(actual.ammo(weapon), expected.ammo(weapon));
@@ -1733,6 +1751,9 @@ impl RetainedSnapshotState {
             self.roster.insert(entry.slot.as_u8(), entry.clone());
         }
 
+        for id in &packet.movers_removed {
+            self.movers.remove(&usize::try_from(*id).unwrap());
+        }
         for mover in &packet.movers {
             self.movers.insert(mover.entity, *mover);
         }
@@ -1793,6 +1814,7 @@ impl RetainedSnapshotState {
             roster_upserts: self.roster.values().cloned().collect(),
             roster_removed: Vec::new(),
             movers: self.movers.values().copied().collect(),
+            movers_removed: Vec::new(),
             projectiles_upserted: self.projectiles.values().cloned().collect(),
             projectiles_removed: Vec::new(),
             entity_visibility: EntityVisibilityWire::FullBitset {
@@ -1920,39 +1942,43 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
         1_000 => {
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(0),
-                name: "base-player".into(),
+                name: Some("base-player".into()),
                 is_bot: false,
                 team: Team::Alpha,
                 alive: true,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 1,
-                origin: Vec3::new(1.0, 2.0, 3.0),
-                velocity: Vec3::new(4.0, 5.0, 6.0),
-                yaw: 7.0,
-                pitch: 8.0,
-                health: 100,
-                armor: 40,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(1.0, 2.0, 3.0),
+                    velocity: Vec3::new(4.0, 5.0, 6.0),
+                    yaw: 7.0,
+                    pitch: 8.0,
+                    firing_laser: false,
+                    health: 100,
+                    armor: 40,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(3),
-                name: "stable-player".into(),
+                name: Some("stable-player".into()),
                 is_bot: false,
                 team: Team::Spectator,
                 alive: false,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 0,
-                origin: Vec3::new(3.0, 3.0, 3.0),
-                velocity: Vec3::ZERO,
-                yaw: 0.0,
-                pitch: 0.0,
-                health: 0,
-                armor: 0,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(3.0, 3.0, 3.0),
+                    velocity: Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    firing_laser: false,
+                    health: 0,
+                    armor: 0,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.movers.push(MoverPose {
                 entity: 4,
@@ -1986,57 +2012,63 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
         1_001 => {
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(0),
-                name: "temporary-player".into(),
+                name: Some("temporary-player".into()),
                 is_bot: true,
                 team: Team::Beta,
                 alive: true,
                 ready: false,
                 is_carrier: true,
-                firing_laser: true,
                 teleport_seq: 2,
-                origin: Vec3::new(2.0, 3.0, 4.0),
-                velocity: Vec3::new(5.0, 6.0, 7.0),
-                yaw: 8.0,
-                pitch: 9.0,
-                health: 80,
-                armor: 20,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(2.0, 3.0, 4.0),
+                    velocity: Vec3::new(5.0, 6.0, 7.0),
+                    yaw: 8.0,
+                    pitch: 9.0,
+                    firing_laser: true,
+                    health: 80,
+                    armor: 20,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(1),
-                name: "new-at-1001".into(),
+                name: Some("new-at-1001".into()),
                 is_bot: false,
                 team: Team::Alpha,
                 alive: true,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 1,
-                origin: Vec3::new(11.0, 12.0, 13.0),
-                velocity: Vec3::new(1.0, 2.0, 3.0),
-                yaw: 11.0,
-                pitch: 12.0,
-                health: 90,
-                armor: 10,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(11.0, 12.0, 13.0),
+                    velocity: Vec3::new(1.0, 2.0, 3.0),
+                    yaw: 11.0,
+                    pitch: 12.0,
+                    firing_laser: false,
+                    health: 90,
+                    armor: 10,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(3),
-                name: "stable-player".into(),
+                name: Some("stable-player".into()),
                 is_bot: false,
                 team: Team::Spectator,
                 alive: false,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 0,
-                origin: Vec3::new(3.0, 3.0, 3.0),
-                velocity: Vec3::ZERO,
-                yaw: 0.0,
-                pitch: 0.0,
-                health: 0,
-                armor: 0,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(3.0, 3.0, 3.0),
+                    velocity: Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    firing_laser: false,
+                    health: 0,
+                    armor: 0,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.movers.push(MoverPose {
                 entity: 4,
@@ -2070,57 +2102,63 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
         1_002 => {
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(0),
-                name: "dropped-player".into(),
+                name: Some("dropped-player".into()),
                 is_bot: true,
                 team: Team::Beta,
                 alive: true,
                 ready: false,
                 is_carrier: false,
-                firing_laser: true,
                 teleport_seq: 3,
-                origin: Vec3::new(102.0, 103.0, 104.0),
-                velocity: Vec3::new(20.0, 21.0, 22.0),
-                yaw: 102.0,
-                pitch: 103.0,
-                health: 60,
-                armor: 5,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(102.0, 103.0, 104.0),
+                    velocity: Vec3::new(20.0, 21.0, 22.0),
+                    yaw: 102.0,
+                    pitch: 103.0,
+                    firing_laser: true,
+                    health: 60,
+                    armor: 5,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(3),
-                name: "stable-player".into(),
+                name: Some("stable-player".into()),
                 is_bot: false,
                 team: Team::Spectator,
                 alive: false,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 0,
-                origin: Vec3::new(3.0, 3.0, 3.0),
-                velocity: Vec3::ZERO,
-                yaw: 0.0,
-                pitch: 0.0,
-                health: 0,
-                armor: 0,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(3.0, 3.0, 3.0),
+                    velocity: Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    firing_laser: false,
+                    health: 0,
+                    armor: 0,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(4),
-                name: "dropped-only".into(),
+                name: Some("dropped-only".into()),
                 is_bot: false,
                 team: Team::Alpha,
                 alive: true,
                 ready: false,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 4,
-                origin: Vec3::new(4.0, 4.0, 4.0),
-                velocity: Vec3::ZERO,
-                yaw: 4.0,
-                pitch: 4.0,
-                health: 40,
-                armor: 4,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(4.0, 4.0, 4.0),
+                    velocity: Vec3::ZERO,
+                    yaw: 4.0,
+                    pitch: 4.0,
+                    firing_laser: false,
+                    health: 40,
+                    armor: 4,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.movers.push(MoverPose {
                 entity: 4,
@@ -2154,39 +2192,43 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
         1_003 => {
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(0),
-                name: "base-player".into(),
+                name: Some("base-player".into()),
                 is_bot: false,
                 team: Team::Alpha,
                 alive: true,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 1,
-                origin: Vec3::new(1.0, 2.0, 3.0),
-                velocity: Vec3::new(4.0, 5.0, 6.0),
-                yaw: 7.0,
-                pitch: 8.0,
-                health: 100,
-                armor: 40,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(1.0, 2.0, 3.0),
+                    velocity: Vec3::new(4.0, 5.0, 6.0),
+                    yaw: 7.0,
+                    pitch: 8.0,
+                    firing_laser: false,
+                    health: 100,
+                    armor: 40,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.roster_upserts.push(PlayerRosterEntry {
                 slot: slot(3),
-                name: "stable-player".into(),
+                name: Some("stable-player".into()),
                 is_bot: false,
                 team: Team::Spectator,
                 alive: false,
                 ready: true,
                 is_carrier: false,
-                firing_laser: false,
                 teleport_seq: 0,
-                origin: Vec3::new(3.0, 3.0, 3.0),
-                velocity: Vec3::ZERO,
-                yaw: 0.0,
-                pitch: 0.0,
-                health: 0,
-                armor: 0,
-                inventory: None,
+                pose: Some(PlayerRosterPose {
+                    origin: Vec3::new(3.0, 3.0, 3.0),
+                    velocity: Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    firing_laser: false,
+                    health: 0,
+                    armor: 0,
+                    inventory: InventoryWire::Absent,
+                }),
             });
             world.movers.push(MoverPose {
                 entity: 4,
@@ -2242,7 +2284,7 @@ fn visibility_map(packet: &SnapshotPacket) -> BTreeMap<u16, bool> {
 }
 
 fn derive_delta(base: &SnapshotPacket, target: &SnapshotPacket) -> SnapshotPacket {
-    let mut delta = local_snapshot(target.server_tick, target.local_player.inventory.clone());
+    let mut delta = local_snapshot(target.server_tick, None);
     delta.spawn_count = target.spawn_count;
     delta.base_tick = Some(base.server_tick);
     delta.acked_cmd_seq = target.acked_cmd_seq;
@@ -2278,6 +2320,11 @@ fn derive_delta(base: &SnapshotPacket, target: &SnapshotPacket) -> SnapshotPacke
         .iter()
         .map(|mover| (mover.entity, *mover))
         .collect();
+    for id in base_movers.keys() {
+        if !target.movers.iter().any(|mover| mover.entity == *id) {
+            delta.movers_removed.push(u32::try_from(*id).unwrap());
+        }
+    }
     for mover in &target.movers {
         if base_movers
             .get(&mover.entity)
@@ -2407,21 +2454,23 @@ fn full_delta_timeline_applies_all_maps_and_requests_full_on_missing_base() {
     recovery.spawn_count = spawn(2);
     recovery.roster_upserts = vec![PlayerRosterEntry {
         slot: slot(2),
-        name: "recovered".into(),
+        name: Some("recovered".into()),
         is_bot: false,
         team: Team::Spectator,
         alive: false,
         ready: false,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 3,
-        origin: Vec3::new(2.0, 2.0, 2.0),
-        velocity: Vec3::ZERO,
-        yaw: 0.0,
-        pitch: 0.0,
-        health: 0,
-        armor: 0,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::new(2.0, 2.0, 2.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            firing_laser: false,
+            health: 0,
+            armor: 0,
+            inventory: InventoryWire::Absent,
+        }),
     }];
     recovery.movers = vec![MoverPose {
         entity: 6,
@@ -2589,21 +2638,23 @@ fn populated_float_snapshot() -> SnapshotPacket {
     let mut packet = local_snapshot(1_200, None);
     packet.roster_upserts.push(PlayerRosterEntry {
         slot: slot(3),
-        name: "float-roster".into(),
+        name: Some("float-roster".into()),
         is_bot: false,
         team: Team::Alpha,
         alive: true,
         ready: false,
         is_carrier: false,
-        firing_laser: false,
         teleport_seq: 0,
-        origin: Vec3::new(1.0, 2.0, 3.0),
-        velocity: Vec3::new(4.0, 5.0, 6.0),
-        yaw: 7.0,
-        pitch: 8.0,
-        health: 100,
-        armor: 0,
-        inventory: None,
+        pose: Some(PlayerRosterPose {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::new(4.0, 5.0, 6.0),
+            yaw: 7.0,
+            pitch: 8.0,
+            firing_laser: false,
+            health: 100,
+            armor: 0,
+            inventory: InventoryWire::Absent,
+        }),
     });
     packet.movers.push(MoverPose {
         entity: 1,
@@ -2777,14 +2828,14 @@ fn every_snapshot_and_usercmd_float_rejects_all_nonfinite_classes_both_ways() {
         |p, v| p.local_player.pmove.maxs.x = v,
         |p, v| p.local_player.pmove.maxs.y = v,
         |p, v| p.local_player.pmove.maxs.z = v,
-        |p, v| p.roster_upserts[0].origin.x = v,
-        |p, v| p.roster_upserts[0].origin.y = v,
-        |p, v| p.roster_upserts[0].origin.z = v,
-        |p, v| p.roster_upserts[0].velocity.x = v,
-        |p, v| p.roster_upserts[0].velocity.y = v,
-        |p, v| p.roster_upserts[0].velocity.z = v,
-        |p, v| p.roster_upserts[0].yaw = v,
-        |p, v| p.roster_upserts[0].pitch = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().origin.x = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().origin.y = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().origin.z = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().velocity.x = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().velocity.y = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().velocity.z = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().yaw = v,
+        |p, v| p.roster_upserts[0].pose.as_mut().unwrap().pitch = v,
         |p, v| p.movers[0].origin.x = v,
         |p, v| p.movers[0].origin.y = v,
         |p, v| p.movers[0].origin.z = v,

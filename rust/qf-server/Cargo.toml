@@ -1,0 +1,28 @@
+[package]
+name = "qf-server"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+profile = ["profiling/profile-with-tracing", "dep:tracing-chrome"]
+
+[[bin]]
+name = "qf-server"
+path = "src/bin/qf-server.rs"
+
+[[bin]]
+name = "qf-swarm"
+path = "src/bin/qf-swarm.rs"
+
+[dependencies]
+clap = { workspace = true }
+getrandom = "0.3.4"
+profiling = { workspace = true }
+qf-content = { path = "../qf-content" }
+qf-math = { path = "../qf-math" }
+qf-protocol = { path = "../qf-protocol" }
+qf-sim = { path = "../qf-sim" }
+rhai = { version = "1.27.0", features = ["internals", "sync"] }
+tracing = { workspace = true }
+tracing-chrome = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true }
