@@ -100,7 +100,7 @@ pub struct Vfs {
     index: HashMap<String, Vec<Location>>,
     mounted_paks: Vec<MountedPak>,
     /// `None` disables pure mode; `Some(empty)` enables it but allows no pak.
-    allowed_sha256: Option<HashSet<[u8; 32]>>,
+    allowed_sha256: Option<Vec<[u8; 32]>>,
 }
 
 fn normalize(name: &str) -> String {
@@ -274,7 +274,7 @@ impl Vfs {
     /// it when `None` is passed. An empty slice enables pure mode and allows no
     /// PK3 archives for restricted content.
     pub fn set_pure_paks(&mut self, allowed_sha256: Option<&[[u8; 32]]>) {
-        self.allowed_sha256 = allowed_sha256.map(|digests| digests.iter().copied().collect());
+        self.allowed_sha256 = allowed_sha256.map(<[[u8; 32]]>::to_vec);
     }
 
     /// Reports whether pure-mode filtering is enabled.
@@ -310,20 +310,27 @@ impl Vfs {
             })
     }
 
-    fn latest_pk3_hit(
-        &self,
-        key: &str,
-        allowed_sha256: Option<&HashSet<[u8; 32]>>,
-    ) -> Option<Location> {
-        self.index.get(key)?.iter().rev().copied().find(|location| {
-            let Source::Pk3 { mounted_pak, .. } = &self.sources[location.source].1 else {
-                return false;
-            };
-            allowed_sha256
-                .is_none_or(|allowed| allowed.contains(&self.mounted_paks[*mounted_pak].sha256))
-        })
+    fn latest_pk3_hit(&self, key: &str, allowed_sha256: Option<&[[u8; 32]]>) -> Option<Location> {
+        let locations = self.index.get(key)?;
+        match allowed_sha256 {
+            None => locations.iter().rev().copied().next(),
+            Some(allowed) => locations
+                .iter()
+                .copied()
+                .filter_map(|location| {
+                    let Source::Pk3 { mounted_pak, .. } = &self.sources[location.source].1 else {
+                        return None;
+                    };
+                    let digest = self.mounted_paks[*mounted_pak].sha256;
+                    allowed
+                        .iter()
+                        .rposition(|candidate| candidate == &digest)
+                        .map(|precedence| (precedence, location.source, location))
+                })
+                .max_by_key(|(precedence, source, _)| (*precedence, *source))
+                .map(|(_, _, location)| location),
+        }
     }
-
     /// Resolves one normalized name using the shared eligibility and precedence
     /// rules used by `exists`, `read`, and `list`.
     fn resolve(&self, key: &str) -> Option<Resolved> {
@@ -510,6 +517,38 @@ mod tests {
     }
 
     #[test]
+    fn pure_manifest_order_selects_the_active_map_with_duplicate_basenames() {
+        let dir = temp_dir("map-manifest-order");
+        let earlier_dir = dir.join("earlier");
+        let selected_dir = dir.join("selected");
+        std::fs::create_dir_all(&earlier_dir).unwrap();
+        std::fs::create_dir_all(&selected_dir).unwrap();
+        let earlier_path = earlier_dir.join("arena.pk3");
+        let selected_path = selected_dir.join("ARENA.PK3");
+        write_pk3(&earlier_path, &[("maps/arena.bsp", b"earlier map bytes")]);
+        write_pk3(&selected_path, &[("maps/arena.bsp", b"selected map bytes")]);
+        let earlier_sha = sha256_bytes(&std::fs::read(&earlier_path).unwrap());
+        let selected_sha = sha256_bytes(&std::fs::read(&selected_path).unwrap());
+
+        let mut vfs = Vfs::new();
+        vfs.mount_pk3(&earlier_path).unwrap();
+        vfs.mount_pk3(&selected_path).unwrap();
+        assert_eq!(vfs.read("maps/arena.bsp").unwrap(), b"selected map bytes");
+
+        vfs.set_pure_paks(Some(&[earlier_sha, selected_sha]));
+        let active_bytes = vfs.read("maps/arena.bsp").unwrap();
+        assert_eq!(active_bytes, b"selected map bytes");
+        assert_eq!(
+            sha256_bytes(&active_bytes),
+            sha256_bytes(b"selected map bytes")
+        );
+
+        vfs.set_pure_paks(Some(&[selected_sha, earlier_sha]));
+        assert_eq!(vfs.read("maps/arena.bsp").unwrap(), b"earlier map bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pure_restriction_falls_back_to_latest_eligible_archive_and_ignores_loose_files() {
         let dir = temp_dir("pure-fallback");
         let allowed_path = dir.join("allowed.pk3");
@@ -517,6 +556,7 @@ mod tests {
         write_pk3(&allowed_path, &[("maps/arena.bsp", b"allowed")]);
         write_pk3(&blocked_path, &[("MAPS\\ARENA.BSP", b"blocked")]);
         let allowed_digest = sha256_bytes(&std::fs::read(&allowed_path).unwrap());
+        let blocked_digest = sha256_bytes(&std::fs::read(&blocked_path).unwrap());
         let loose = dir.join("loose");
         std::fs::create_dir_all(loose.join("maps")).unwrap();
         std::fs::write(loose.join("maps/arena.bsp"), b"loose").unwrap();
@@ -531,6 +571,11 @@ mod tests {
         assert!(vfs.exists("\\MAPS\\ARENA.BSP"));
         assert_eq!(vfs.read("/Maps/Arena.bsp").unwrap(), b"allowed");
         assert_eq!(vfs.list("MAPS/"), vec!["maps/arena.bsp"]);
+
+        vfs.set_pure_paks(Some(&[blocked_digest, allowed_digest]));
+        assert_eq!(vfs.read("maps/arena.bsp").unwrap(), b"allowed");
+        vfs.set_pure_paks(Some(&[allowed_digest, blocked_digest]));
+        assert_eq!(vfs.read("maps/arena.bsp").unwrap(), b"blocked");
 
         vfs.set_pure_paks(Some(&[]));
         assert!(!vfs.exists("maps/arena.bsp"));

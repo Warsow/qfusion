@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::Duration,
 };
 
@@ -156,12 +156,76 @@ struct RecentDisconnect {
     expires: MonoTime,
 }
 
+fn content_http_url_for_peer(
+    external_url: Option<&str>,
+    builtin_listener: Option<SocketAddr>,
+    peer: SocketAddr,
+) -> Option<String> {
+    if let Some(url) = external_url {
+        return Some(url.to_owned());
+    }
+    builtin_listener.and_then(|listener| builtin_content_url_for_peer(listener, peer))
+}
+
+fn builtin_content_url_for_peer(listener: SocketAddr, peer: SocketAddr) -> Option<String> {
+    builtin_content_url_for_peer_with_route(listener, peer, route_ip_to)
+}
+
+fn builtin_content_url_for_peer_with_route(
+    listener: SocketAddr,
+    peer: SocketAddr,
+    discover_route: impl FnOnce(SocketAddr) -> Option<IpAddr>,
+) -> Option<String> {
+    let listener_ip = listener.ip();
+    if listener_ip.is_loopback() {
+        return (listener.is_ipv6() == peer.is_ipv6() && peer.ip().is_loopback())
+            .then(|| format!("http://{listener}"));
+    }
+    if !listener_ip.is_unspecified() {
+        return (listener.is_ipv6() == peer.is_ipv6()).then(|| format!("http://{listener}"));
+    }
+    if listener.is_ipv6() != peer.is_ipv6() {
+        return None;
+    }
+
+    let route_ip = discover_route(peer)
+        .filter(|ip| {
+            ip.is_ipv6() == peer.is_ipv6()
+                && !ip.is_unspecified()
+                && (peer.ip().is_loopback() || !ip.is_loopback())
+        })
+        .or_else(|| peer.ip().is_loopback().then(|| loopback_ip(peer.is_ipv6())))?;
+    Some(format!(
+        "http://{}",
+        SocketAddr::new(route_ip, listener.port())
+    ))
+}
+
+fn loopback_ip(ipv6: bool) -> IpAddr {
+    if ipv6 {
+        Ipv6Addr::LOCALHOST.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    }
+}
+
+fn route_ip_to(peer: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if peer.is_ipv6() {
+        "[::]:0".parse().ok()?
+    } else {
+        "0.0.0.0:0".parse().ok()?
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
 pub(crate) struct Impl {
     cookie: ChallengeCookie,
     config_spawn_count: SpawnCount,
     snapshot_hz: u16,
     snapshot_accumulator: u16,
     server_data: S2CReliable,
+    builtin_content_listener: Option<SocketAddr>,
     password: Option<String>,
     token_seed: [u8; 32],
     credential_counter: u64,
@@ -227,6 +291,7 @@ impl Impl {
             snapshot_hz: config.snapshot_hz,
             snapshot_accumulator: 0,
             server_data: config.server_data,
+            builtin_content_listener: None,
             password: config.password,
             token_seed: config.token_seed,
             credential_counter: 0,
@@ -247,6 +312,10 @@ impl Impl {
             pending_command_replies: BTreeMap::new(),
             replication_snapshot_cache: None,
         })
+    }
+
+    pub(crate) fn set_builtin_content_listener(&mut self, local_addr: SocketAddr) {
+        self.builtin_content_listener = Some(local_addr);
     }
 
     pub(crate) fn handle_datagram(
@@ -618,11 +687,18 @@ impl Impl {
         if let S2CReliable::ServerData {
             spawn_count,
             local_slot,
+            content_http_url,
             ..
         } = &mut server_data
         {
             *spawn_count = self.config_spawn_count;
             *local_slot = slot;
+            let external_url = content_http_url.clone();
+            *content_http_url = content_http_url_for_peer(
+                external_url.as_deref(),
+                self.builtin_content_listener,
+                addr,
+            );
         }
         endpoint
             .queue_reliable(&server_data)
@@ -644,7 +720,7 @@ impl Impl {
             name,
             user_info: info,
             reliable_overflowed: false,
-            initial_team: initial_team.unwrap_or(Team::Alpha),
+            initial_team: initial_team.unwrap_or(Team::Spectator),
             endpoint,
             phase: PeerPhase::ConnectedAwaitingBegin(challenged.into_connected()),
             last_seen: now,
@@ -1679,4 +1755,127 @@ fn queue_reliable_or_mark_overflow(
 
 fn protocol_error(error: impl std::fmt::Display) -> ServerError {
     ServerError::new(format!("network protocol error: {error}"))
+}
+
+#[cfg(test)]
+mod content_url_tests {
+    use super::{builtin_content_url_for_peer_with_route, content_http_url_for_peer};
+    use std::net::{IpAddr, SocketAddr};
+
+    fn addr(value: &str) -> SocketAddr {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn wildcard_udp_does_not_expose_explicit_loopback_http_to_remote_peers() {
+        let http_listener = addr("127.0.0.2:40123");
+        assert_eq!(
+            content_http_url_for_peer(None, Some(http_listener), addr("127.0.0.1:27960")),
+            Some("http://127.0.0.2:40123".into())
+        );
+        assert_eq!(
+            content_http_url_for_peer(None, Some(http_listener), addr("192.0.2.10:27960")),
+            None
+        );
+        assert_eq!(
+            content_http_url_for_peer(None, Some(http_listener), addr("[2001:db8::2]:27960")),
+            None
+        );
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("[::1]:40123"),
+                addr("[::1]:27960"),
+                |_| panic!("explicit loopback listeners do not use route discovery"),
+            )
+            .as_deref(),
+            Some("http://[::1]:40123")
+        );
+    }
+
+    #[test]
+    fn wildcard_listener_uses_the_peer_specific_route() {
+        let listener = addr("0.0.0.0:40123");
+        let first_peer = addr("198.51.100.10:27960");
+        let second_peer = addr("203.0.113.20:27960");
+        let first_url = builtin_content_url_for_peer_with_route(listener, first_peer, |peer| {
+            assert_eq!(peer, first_peer);
+            Some("192.0.2.10".parse::<IpAddr>().unwrap())
+        });
+        let second_url = builtin_content_url_for_peer_with_route(listener, second_peer, |peer| {
+            assert_eq!(peer, second_peer);
+            Some("192.0.2.20".parse::<IpAddr>().unwrap())
+        });
+        assert_eq!(first_url.as_deref(), Some("http://192.0.2.10:40123"));
+        assert_eq!(second_url.as_deref(), Some("http://192.0.2.20:40123"));
+    }
+
+    #[test]
+    fn external_url_is_advertised_verbatim() {
+        let url = "http://content.example.invalid/qf/paks/?channel=stable";
+        assert_eq!(
+            content_http_url_for_peer(Some(url), None, addr("203.0.113.20:27960")),
+            Some(url.to_owned())
+        );
+    }
+
+    #[test]
+    fn builtin_listener_advertisement_supports_ipv4_and_ipv6() {
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("0.0.0.0:40123"),
+                addr("198.51.100.10:27960"),
+                |_| Some("192.0.2.10".parse().unwrap()),
+            )
+            .as_deref(),
+            Some("http://192.0.2.10:40123")
+        );
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("[::]:40123"),
+                addr("[2001:db8::10]:27960"),
+                |_| Some("2001:db8::20".parse().unwrap()),
+            )
+            .as_deref(),
+            Some("http://[2001:db8::20]:40123")
+        );
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("[::]:40123"),
+                addr("[::1]:27960"),
+                |_| None,
+            )
+            .as_deref(),
+            Some("http://[::1]:40123")
+        );
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("0.0.0.0:40123"),
+                addr("127.0.0.1:27960"),
+                |_| None,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:40123")
+        );
+    }
+
+    #[test]
+    fn explicit_unicast_listener_requires_matching_peer_family() {
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("192.0.2.10:40123"),
+                addr("198.51.100.20:27960"),
+                |_| panic!("route lookup is unnecessary for a unicast listener"),
+            )
+            .as_deref(),
+            Some("http://192.0.2.10:40123")
+        );
+        assert_eq!(
+            builtin_content_url_for_peer_with_route(
+                addr("192.0.2.10:40123"),
+                addr("[2001:db8::20]:27960"),
+                |_| panic!("a different address family cannot reach this listener"),
+            ),
+            None
+        );
+    }
 }

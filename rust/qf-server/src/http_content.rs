@@ -33,17 +33,21 @@ pub struct ContentIndex {
 
 impl ContentIndex {
     pub fn from_paks(paks: &[MountedPak], allowed: &HashSet<[u8; 32]>) -> ServerResult<Self> {
-        let mut selected: Vec<&MountedPak> = paks
+        Self::from_paks_with_required(paks, allowed, allowed)
+    }
+
+    /// Builds an index in input order, marking only the listed archive digests required.
+    pub fn from_paks_with_required(
+        paks: &[MountedPak],
+        allowed: &HashSet<[u8; 32]>,
+        required: &HashSet<[u8; 32]>,
+    ) -> ServerResult<Self> {
+        let selected: Vec<&MountedPak> = paks
             .iter()
             .filter(|p| allowed.contains(&p.sha256))
             .collect();
-        selected.sort_by(|a, b| {
-            a.pak_name
-                .cmp(&b.pak_name)
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.sha256.cmp(&b.sha256))
-        });
         let mut by_name = HashMap::new();
+        let mut normalized_names = HashSet::new();
         let mut by_sha = HashMap::new();
         let mut manifest = Vec::new();
         for pak in selected {
@@ -52,12 +56,12 @@ impl ContentIndex {
                 || pak.pak_name == ".."
                 || pak.pak_name.contains('/')
                 || pak.pak_name.contains('\\')
-                || !pak.pak_name.ends_with(".pk3")
+                || !pak.pak_name.to_ascii_lowercase().ends_with(".pk3")
                 || !pak.pak_name.is_ascii()
             {
                 return Err(ServerError::new("invalid PK3 basename"));
             }
-            if by_name.contains_key(&pak.pak_name) {
+            if !normalized_names.insert(pak.pak_name.to_ascii_lowercase()) {
                 return Err(ServerError::new("duplicate PK3 basename"));
             }
             if by_sha.contains_key(&pak.sha256) {
@@ -87,14 +91,9 @@ impl ContentIndex {
                 pak_name: pak.pak_name.clone(),
                 size_bytes: pak.size_bytes,
                 sha256: pak.sha256,
-                required: true,
+                required: required.contains(&pak.sha256),
             });
         }
-        manifest.sort_by(|a, b| {
-            a.pak_name
-                .cmp(&b.pak_name)
-                .then_with(|| a.sha256.cmp(&b.sha256))
-        });
         Ok(Self {
             by_name,
             by_sha,
@@ -786,8 +785,8 @@ fn parse_range(value: &str, size: u64) -> Result<(u64, u64), ()> {
     }
     let (offset_text, end_text) = rest.split_once('-').ok_or(())?;
     if offset_text.is_empty()
-        || !end_text.is_empty()
         || !offset_text.as_bytes().iter().all(u8::is_ascii_digit)
+        || (!end_text.is_empty() && !end_text.as_bytes().iter().all(u8::is_ascii_digit))
     {
         return Err(());
     }
@@ -795,7 +794,16 @@ fn parse_range(value: &str, size: u64) -> Result<(u64, u64), ()> {
     if size == 0 || offset >= size {
         return Err(());
     }
-    Ok((offset, size - 1))
+    let end = if end_text.is_empty() {
+        size - 1
+    } else {
+        let end = end_text.parse::<u64>().map_err(|_| ())?;
+        if end < offset || end >= size {
+            return Err(());
+        }
+        end
+    };
+    Ok((offset, end))
 }
 
 fn send_status(
@@ -848,4 +856,79 @@ fn sha256_reader(reader: &mut impl Read) -> io::Result<[u8; 32]> {
         }
     }
     Ok(hash.finalize())
+}
+
+#[cfg(test)]
+mod http_content_tests {
+    use super::*;
+    use qf_content::{sha256::sha256_bytes, vfs::MountedPak};
+    use std::path::PathBuf;
+
+    struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn new() -> Self {
+            let root = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+                .join("http-content-required-tests")
+                .join(std::process::id().to_string());
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn selected_map_pack_is_required_and_remains_last_in_manifest_order() {
+        let fixture = FixtureDir::new();
+        let base_path = fixture.0.join("base.pk3");
+        let map_path = fixture.0.join("arena.pk3");
+        let base_bytes = b"optional pack bytes";
+        let map_bytes = b"active map pack bytes";
+        std::fs::write(&base_path, base_bytes).unwrap();
+        std::fs::write(&map_path, map_bytes).unwrap();
+        let base_sha = sha256_bytes(base_bytes);
+        let map_sha = sha256_bytes(map_bytes);
+        let paks = [
+            MountedPak {
+                pak_name: "base.pk3".into(),
+                path: base_path,
+                size_bytes: base_bytes.len() as u64,
+                sha256: base_sha,
+            },
+            MountedPak {
+                pak_name: "arena.pk3".into(),
+                path: map_path,
+                size_bytes: map_bytes.len() as u64,
+                sha256: map_sha,
+            },
+        ];
+        let allowed = HashSet::from([base_sha, map_sha]);
+        let required = HashSet::from([map_sha]);
+
+        let manifest = ContentIndex::from_paks_with_required(&paks, &allowed, &required)
+            .unwrap()
+            .manifest();
+
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[0].pak_name, "base.pk3");
+        assert!(!manifest[0].required);
+        assert_eq!(manifest[1].pak_name, "arena.pk3");
+        assert!(manifest[1].required);
+    }
+
+    #[test]
+    fn range_accepts_open_and_bounded_suffixes() {
+        assert_eq!(parse_range("bytes=3-", 10), Ok((3, 9)));
+        assert_eq!(parse_range("bytes=3-7", 10), Ok((3, 7)));
+        assert!(parse_range("bytes=8-3", 10).is_err());
+        assert!(parse_range("bytes=3-10", 10).is_err());
+    }
 }

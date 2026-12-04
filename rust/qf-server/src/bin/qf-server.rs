@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{self, Write},
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,8 +14,8 @@ use clap::{ArgAction, Parser, ValueEnum};
 use qf_content::{
     assets::AssetManager,
     bsp::{Bsp, read_pk3_bsp},
-    sha256::{Sha256, format_hex},
-    vfs::MountedPak,
+    sha256::{Sha256, format_hex, sha256_bytes},
+    vfs::{MountedPak, Vfs},
 };
 use qf_protocol::{GametypeWire, MonoTime, S2CReliable, ServerFlags, SlotId, SpawnCount};
 use qf_server::{
@@ -60,16 +60,18 @@ struct Args {
     snapshot_hz: u16,
     #[arg(long)]
     password: Option<String>,
+    /// Enable pure mode; MAP must be a PK3 archive.
     #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_pure")]
     pure: bool,
+    /// Disable pure mode while still requiring a selected map PK3 on clients.
     #[arg(long, action = ArgAction::SetTrue, conflicts_with = "pure")]
     no_pure: bool,
     #[arg(long)]
     cheats: bool,
     #[arg(long)]
     instagib: bool,
-    #[arg(long, default_value = "127.0.0.1:0")]
-    http_bind: SocketAddr,
+    #[arg(long)]
+    http_bind: Option<SocketAddr>,
     #[arg(long)]
     no_http_content: bool,
     #[arg(long)]
@@ -110,31 +112,35 @@ fn run() -> Result<(), String> {
         .map
         .canonicalize()
         .map_err(|error| format!("cannot open map {}: {error}", args.map.display()))?;
-    let (bsp_bytes, map_entry) = if map_path
+    let map_is_pk3 = map_path
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pk3"))
-    {
-        let (entry, bytes) = read_pk3_bsp(&map_path, args.entry.as_deref())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pk3"));
+    let (bsp_bytes, map_entry, selected_map_pak) = if map_is_pk3 {
+        let (entry, selected_bytes) = read_pk3_bsp(&map_path, args.entry.as_deref())
             .map_err(|error| format!("cannot read BSP from {}: {error}", map_path.display()))?;
-        if !assets.mounted_paks().iter().any(|pak| pak.path == map_path) {
-            assets
-                .mount_pk3(&map_path)
-                .map_err(|error| format!("cannot mount map PK3 {}: {error}", map_path.display()))?;
-        }
-        (bytes, entry)
+        assets
+            .mount_pk3(&map_path)
+            .map_err(|error| format!("cannot mount map PK3 {}: {error}", map_path.display()))?;
+        let selected_map_pak = assets
+            .mounted_paks()
+            .last()
+            .cloned()
+            .ok_or_else(|| "selected map PK3 was not mounted".to_owned())?;
+        let (map_entry, bytes) = read_verified_map_entry(assets.vfs(), &entry, &selected_bytes)?;
+        (bytes, map_entry, Some(selected_map_pak))
     } else {
         if args.entry.is_some() {
             return Err("--entry is only valid when MAP is a PK3 archive".into());
         }
         let bytes = fs::read(&map_path)
             .map_err(|error| format!("cannot read BSP {}: {error}", map_path.display()))?;
-        let entry = map_path
-            .file_name()
+        let stem = map_path
+            .file_stem()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| "MAP must have a nonempty filename".to_owned())?
-            .to_owned();
-        (bytes, entry)
+            .ok_or_else(|| "MAP must have a nonempty stem".to_owned())?;
+        let entry = validate_map_entry(&qf_content::assets::paths::map_bsp(stem))?;
+        (bytes, entry, None)
     };
     if bsp_bytes.is_empty() {
         return Err("MAP contains an empty BSP".into());
@@ -183,18 +189,27 @@ fn run() -> Result<(), String> {
         String::new()
     };
 
-    let pure = args.pure || !args.no_pure;
-    let paks = distributable_paks(assets.mounted_paks());
+    let pure = map_is_pk3 && (args.pure || !args.no_pure);
+    let paks = distributable_paks(assets.mounted_paks(), selected_map_pak.as_ref());
     let allowed_paks: Vec<[u8; 32]> = paks.iter().map(|pak| pak.sha256).collect();
+    let required_paks: HashSet<[u8; 32]> = if pure {
+        allowed_paks.iter().copied().collect()
+    } else {
+        selected_map_pak.iter().map(|pak| pak.sha256).collect()
+    };
     if pure {
         assets.set_pure_paks(Some(&allowed_paks));
     }
     let allowed: HashSet<[u8; 32]> = allowed_paks.iter().copied().collect();
     let content_index = Arc::new(
-        ContentIndex::from_paks(&paks, &allowed)
+        ContentIndex::from_paks_with_required(&paks, &allowed, &required_paks)
             .map_err(|error| format!("cannot build content manifest: {error}"))?,
     );
-    let content_manifest = content_index.manifest();
+    let content_manifest = if pure || selected_map_pak.is_some() {
+        content_index.manifest()
+    } else {
+        Vec::new()
+    };
 
     let mut seed_bytes = [0_u8; 8];
     getrandom::fill(&mut seed_bytes)
@@ -241,11 +256,16 @@ fn run() -> Result<(), String> {
     let (cookie_secret, token_seed) = random_network_secrets()?;
     let sessions: ActiveSessions = Arc::default();
     let mut http_server = None;
+    let mut builtin_http_listener = None;
+    let mut ready_http = None;
     let content_http_url = if let Some(url) = args.content_base_url.as_deref() {
-        Some(validate_base_url(url)?)
+        let url = validate_base_url(url)?;
+        ready_http = Some(url.clone());
+        Some(url)
     } else if !args.no_http_content && !paks.is_empty() {
         let server = HttpContentServer::bind(
-            args.http_bind,
+            args.http_bind
+                .unwrap_or_else(|| SocketAddr::new(args.bind.ip(), 0)),
             Arc::clone(&content_index),
             Arc::clone(&sessions),
         )
@@ -253,10 +273,12 @@ fn run() -> Result<(), String> {
         let local = server
             .local_addr()
             .map_err(|error| format!("cannot read HTTP content address: {error}"))?;
-        let url =
-            advertised_http_addr(local, args.bind).map(|advertised| format!("http://{advertised}"));
+        builtin_http_listener = Some(local);
+        if !local.ip().is_unspecified() {
+            ready_http = Some(format!("http://{local}"));
+        }
         http_server = Some(server);
-        url
+        None
     } else {
         None
     };
@@ -276,7 +298,6 @@ fn run() -> Result<(), String> {
         }
     };
     let map_sha256_hex = format_hex(&map_sha256);
-    let ready_http = content_http_url.clone();
     let server_data = S2CReliable::ServerData {
         spawn_count,
         gametype: gametype_wire,
@@ -301,7 +322,7 @@ fn run() -> Result<(), String> {
         local_slot: SlotId::new(0).expect("zero is a valid slot"),
         options_schema,
     };
-    let core = ServerCore::new(
+    let mut core = ServerCore::new(
         NetConfig {
             bind: args.bind,
             spawn_count,
@@ -315,6 +336,9 @@ fn run() -> Result<(), String> {
         sessions,
     )
     .map_err(|error| format!("cannot initialize network server: {error}"))?;
+    if let Some(listener) = builtin_http_listener {
+        core.set_builtin_content_listener(listener);
+    }
     let result = if let Some(trace_ticks) = args.trace_ticks {
         let socket =
             UdpSocket::bind(args.bind).map_err(|error| format!("UDP bind failed: {error}"))?;
@@ -495,7 +519,69 @@ fn run_trace_limited(
         thread::sleep(sleep.max(Duration::from_millis(1)));
     }
 }
+fn normalize_map_entry(entry: &str) -> String {
+    entry
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_lowercase()
+}
+
+fn validate_map_entry(entry: &str) -> Result<String, String> {
+    let normalized = normalize_map_entry(entry);
+    let map_stem = normalized
+        .rsplit('/')
+        .next()
+        .and_then(|filename| filename.strip_suffix(".bsp"));
+    let safe = normalized.starts_with("maps/")
+        && normalized.ends_with(".bsp")
+        && !normalized
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        && !normalized.bytes().any(|byte| byte.is_ascii_control())
+        && map_stem.is_some_and(|stem| {
+            !stem.is_empty()
+                && stem != "."
+                && stem != ".."
+                && !stem
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+        });
+    if !safe {
+        return Err(format!("unsafe map entry {entry:?}"));
+    }
+    Ok(normalized)
+}
+
+fn read_verified_map_entry(
+    vfs: &Vfs,
+    exact_entry: &str,
+    selected_bytes: &[u8],
+) -> Result<(String, Vec<u8>), String> {
+    let map_entry = validate_map_entry(exact_entry)?;
+    let vfs_bytes = vfs.read(&map_entry).map_err(|error| {
+        format!(
+            "cannot resolve selected map BSP entry {exact_entry:?} through normalized VFS key {map_entry:?}: {error}"
+        )
+    })?;
+    let selected_sha256 = sha256_bytes(selected_bytes);
+    let vfs_sha256 = sha256_bytes(&vfs_bytes);
+    if vfs_bytes.as_slice() != selected_bytes || vfs_sha256 != selected_sha256 {
+        return Err(format!(
+            "normalized VFS resolution for selected map BSP entry {exact_entry:?} as {map_entry:?} differs from the exact selected entry (selected SHA-256 {}, VFS SHA-256 {})",
+            format_hex(&selected_sha256),
+            format_hex(&vfs_sha256),
+        ));
+    }
+    Ok((map_entry, vfs_bytes))
+}
+
 fn validate_args(args: &Args) -> Result<(), String> {
+    validate_pure_map(
+        args.pure,
+        args.map
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pk3")),
+    )?;
     if args.idle_timeout_ms == 0 {
         return Err("--idle-timeout-ms must be greater than zero".into());
     }
@@ -512,16 +598,40 @@ fn validate_args(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn distributable_paks(mounted: &[MountedPak]) -> Vec<MountedPak> {
+fn validate_pure_map(pure: bool, map_is_pk3: bool) -> Result<(), String> {
+    if pure && !map_is_pk3 {
+        return Err("--pure requires MAP to be a .pk3 archive; loose BSP maps cannot be served in pure mode".into());
+    }
+    Ok(())
+}
+
+fn distributable_paks(
+    mounted: &[MountedPak],
+    selected_map: Option<&MountedPak>,
+) -> Vec<MountedPak> {
     let mut names = HashSet::new();
     let mut digests = HashSet::new();
+    if let Some(map) = selected_map {
+        names.insert(map.pak_name.to_ascii_lowercase());
+        digests.insert(map.sha256);
+    }
     let mut selected = Vec::new();
     for pak in mounted.iter().rev() {
-        if names.insert(pak.pak_name.clone()) && digests.insert(pak.sha256) {
-            selected.push(pak.clone());
+        let name = pak.pak_name.to_ascii_lowercase();
+        if selected_map.is_some_and(|map| map.sha256 == pak.sha256) {
+            continue;
         }
+        if names.contains(&name) || digests.contains(&pak.sha256) {
+            continue;
+        }
+        names.insert(name);
+        digests.insert(pak.sha256);
+        selected.push(pak.clone());
     }
-    selected.sort_by(|left, right| left.pak_name.cmp(&right.pak_name));
+    selected.reverse();
+    if let Some(map) = selected_map {
+        selected.push(map.clone());
+    }
     selected
 }
 
@@ -536,12 +646,14 @@ fn random_network_secrets() -> Result<([u8; 16], [u8; 32]), String> {
 }
 
 fn validate_base_url(url: &str) -> Result<String, String> {
-    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        ("https://", rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        ("http://", rest)
+    let rest = if let Some(rest) = url.strip_prefix("http://") {
+        rest
+    } else if url.starts_with("https://") {
+        return Err(
+            "--content-base-url supports only http://; HTTPS mirrors are not supported".into(),
+        );
     } else {
-        return Err("--content-base-url must use http:// or https://".into());
+        return Err("--content-base-url must use http://".into());
     };
     if url
         .chars()
@@ -561,53 +673,7 @@ fn validate_base_url(url: &str) -> Result<String, String> {
     if host.is_empty() || host == "0.0.0.0" || host == "::" {
         return Err("--content-base-url must not advertise an unspecified address".into());
     }
-    Ok(format!("{scheme}{}", rest.trim_end_matches('/')))
-}
-
-fn advertised_http_addr(http: SocketAddr, udp: SocketAddr) -> Option<SocketAddr> {
-    advertised_http_addr_with_route(http, udp, route_local_ip)
-}
-
-fn advertised_http_addr_with_route(
-    http: SocketAddr,
-    udp: SocketAddr,
-    discover_route: impl FnOnce(bool) -> Option<IpAddr>,
-) -> Option<SocketAddr> {
-    if http.ip().is_loopback() {
-        return (udp.ip().is_loopback() && udp.is_ipv6() == http.is_ipv6()).then_some(http);
-    }
-    if !http.ip().is_unspecified() {
-        return Some(http);
-    }
-
-    let address_ip = if udp.ip().is_loopback() {
-        if udp.is_ipv6() == http.is_ipv6() {
-            udp.ip()
-        } else {
-            return None;
-        }
-    } else if !udp.ip().is_unspecified() && udp.is_ipv6() == http.is_ipv6() {
-        udp.ip()
-    } else {
-        let route_ip = discover_route(http.is_ipv6())?;
-        if route_ip.is_unspecified() || route_ip.is_loopback() {
-            return None;
-        }
-        route_ip
-    };
-    Some(SocketAddr::new(address_ip, http.port()))
-}
-
-fn route_local_ip(ipv6: bool) -> Option<IpAddr> {
-    let (bind, target) = if ipv6 {
-        ("[::]:0", "[2001:4860:4860::8888]:53")
-    } else {
-        ("0.0.0.0:0", "198.51.100.1:53")
-    };
-    let socket = UdpSocket::bind(bind).ok()?;
-    socket.connect(target).ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    Ok(url.to_owned())
 }
 
 #[cfg(feature = "profile")]
@@ -665,8 +731,218 @@ fn init_tracing(trace_path: Option<&Path>) -> Result<Option<TraceGuard>, String>
 mod binary_tests {
     use super::*;
 
-    fn addr(value: &str) -> SocketAddr {
-        value.parse().unwrap()
+    struct TestPk3(PathBuf);
+
+    impl TestPk3 {
+        fn new(entries: &[(&str, &[u8])]) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::current_dir().unwrap().join(format!(
+                ".qf-server-map-test-{}-{}.pk3",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            write_test_pk3(&path, entries);
+            Self(path)
+        }
+    }
+
+    impl Drop for TestPk3 {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_test_pk3(path: &Path, entries: &[(&str, &[u8])]) {
+        fn push_u16(bytes: &mut Vec<u8>, value: u16) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (0_u32.wrapping_sub(crc & 1)));
+                }
+            }
+            !crc
+        }
+
+        let mut archive = Vec::new();
+        let mut central_directory = Vec::new();
+        for (name, data) in entries {
+            let name = name.as_bytes();
+            let name_len = u16::try_from(name.len()).unwrap();
+            let size = u32::try_from(data.len()).unwrap();
+            let checksum = crc32(data);
+            let local_offset = u32::try_from(archive.len()).unwrap();
+
+            push_u32(&mut archive, 0x0403_4b50);
+            push_u16(&mut archive, 20);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u32(&mut archive, checksum);
+            push_u32(&mut archive, size);
+            push_u32(&mut archive, size);
+            push_u16(&mut archive, name_len);
+            push_u16(&mut archive, 0);
+            archive.extend_from_slice(name);
+            archive.extend_from_slice(data);
+
+            push_u32(&mut central_directory, 0x0201_4b50);
+            push_u16(&mut central_directory, 20);
+            push_u16(&mut central_directory, 20);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u32(&mut central_directory, checksum);
+            push_u32(&mut central_directory, size);
+            push_u32(&mut central_directory, size);
+            push_u16(&mut central_directory, name_len);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u16(&mut central_directory, 0);
+            push_u32(&mut central_directory, 0);
+            push_u32(&mut central_directory, local_offset);
+            central_directory.extend_from_slice(name);
+        }
+
+        let central_offset = u32::try_from(archive.len()).unwrap();
+        let central_size = u32::try_from(central_directory.len()).unwrap();
+        let entry_count = u16::try_from(entries.len()).unwrap();
+        archive.extend_from_slice(&central_directory);
+        push_u32(&mut archive, 0x0605_4b50);
+        push_u16(&mut archive, 0);
+        push_u16(&mut archive, 0);
+        push_u16(&mut archive, entry_count);
+        push_u16(&mut archive, entry_count);
+        push_u32(&mut archive, central_size);
+        push_u32(&mut archive, central_offset);
+        push_u16(&mut archive, 0);
+        fs::write(path, archive).unwrap();
+    }
+
+    #[test]
+    fn unsafe_pk3_entries_are_rejected_for_explicit_and_auto_selection_in_both_purity_modes() {
+        let cases = [
+            (Some("models/arena.bsp"), "models/arena.bsp"),
+            (None, "maps//arena.bsp"),
+            (None, "maps/../arena.bsp"),
+        ];
+        for pure in [false, true] {
+            validate_pure_map(pure, true).unwrap();
+            for &(requested_entry, archive_entry) in &cases {
+                let fixture = TestPk3::new(&[(archive_entry, b"invalid map BSP bytes")]);
+                let (exact_entry, exact_bytes) = read_pk3_bsp(&fixture.0, requested_entry).unwrap();
+
+                assert_eq!(exact_entry, archive_entry);
+
+                let mut vfs = Vfs::new();
+                vfs.mount_pk3(&fixture.0).unwrap();
+                let allowed = [vfs.mounted_paks()[0].sha256];
+                vfs.set_pure_paks(if pure { Some(&allowed) } else { None });
+                let error = read_verified_map_entry(&vfs, &exact_entry, &exact_bytes).unwrap_err();
+                assert!(error.contains("unsafe map entry"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn loose_map_stems_must_be_safe_after_entry_synthesis() {
+        for stem in ["", ".", "..", "arena level", "bad\u{0001}map"] {
+            let entry = qf_content::assets::paths::map_bsp(stem);
+            let error = validate_map_entry(&entry).unwrap_err();
+            assert!(error.contains("unsafe map entry"), "{error}");
+        }
+    }
+
+    #[test]
+    fn uppercase_maps_entry_is_normalized_and_verified_in_both_vfs_modes() {
+        let selected_bytes = b"uppercase map BSP bytes";
+        let fixture = TestPk3::new(&[("MAPS/arena.BSP", selected_bytes)]);
+        let (exact_entry, exact_bytes) = read_pk3_bsp(&fixture.0, None).unwrap();
+        assert_eq!(exact_entry, "MAPS/arena.BSP");
+        assert_eq!(normalize_map_entry(r"\MAPS\arena.BSP"), "maps/arena.bsp");
+
+        let mut vfs = Vfs::new();
+        vfs.mount_pk3(&fixture.0).unwrap();
+        let allowed = [vfs.mounted_paks()[0].sha256];
+        for pure in [false, true] {
+            vfs.set_pure_paks(if pure { Some(&allowed) } else { None });
+            let (map_entry, vfs_bytes) =
+                read_verified_map_entry(&vfs, &exact_entry, &exact_bytes).unwrap();
+            assert_eq!(map_entry, "maps/arena.bsp");
+            assert_eq!(vfs_bytes, exact_bytes);
+            assert_eq!(sha256_bytes(&vfs_bytes), sha256_bytes(&exact_bytes));
+        }
+    }
+
+    #[test]
+    fn colliding_normalized_case_variants_fail_in_pure_and_non_pure_modes() {
+        let selected_bytes = b"selected map BSP bytes";
+        let fixture = TestPk3::new(&[
+            ("MAPS/arena.BSP", selected_bytes),
+            ("maps/arena.bsp", b"colliding map BSP bytes"),
+        ]);
+        let (exact_entry, exact_bytes) = read_pk3_bsp(&fixture.0, Some("MAPS/arena.BSP")).unwrap();
+        let mut vfs = Vfs::new();
+        vfs.mount_pk3(&fixture.0).unwrap();
+        let allowed = [vfs.mounted_paks()[0].sha256];
+
+        for pure in [false, true] {
+            vfs.set_pure_paks(if pure { Some(&allowed) } else { None });
+            let error = read_verified_map_entry(&vfs, &exact_entry, &exact_bytes).unwrap_err();
+            assert!(error.contains("normalized VFS resolution"));
+            assert!(error.contains("MAPS/arena.BSP"));
+            assert!(error.contains("SHA-256"));
+        }
+    }
+
+    fn mounted_pak(pak_name: &str, path: &str, sha256: [u8; 32]) -> MountedPak {
+        MountedPak {
+            pak_name: pak_name.to_owned(),
+            path: PathBuf::from(path),
+            size_bytes: 1,
+            sha256,
+        }
+    }
+
+    #[test]
+    fn explicit_pure_requires_a_pk3_map() {
+        let error = validate_pure_map(true, false).unwrap_err();
+        assert!(error.contains("--pure"));
+        assert!(error.contains("loose BSP"));
+        assert!(validate_pure_map(false, false).is_ok());
+        assert!(validate_pure_map(true, true).is_ok());
+    }
+
+    #[test]
+    fn distributable_paks_keep_the_selected_map_last_and_unambiguous() {
+        let earlier = mounted_pak("map.pk3", "earlier/map.pk3", [1; 32]);
+        let other = mounted_pak("base.pk3", "base/base.pk3", [2; 32]);
+        let selected_map = mounted_pak("MAP.PK3", "selected/MAP.PK3", [3; 32]);
+        let mounted = [earlier, other, selected_map.clone()];
+
+        let paks = distributable_paks(&mounted, Some(&selected_map));
+
+        assert_eq!(paks.last(), Some(&selected_map));
+        assert_eq!(paks.len(), 2);
+        assert_eq!(paks[0].pak_name, "base.pk3");
+        assert_eq!(paks[1].sha256, [3; 32]);
+        assert_eq!(
+            paks.iter()
+                .filter(|pak| pak.pak_name.eq_ignore_ascii_case("map.pk3"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -680,76 +956,14 @@ mod binary_tests {
     }
 
     #[test]
-    fn loopback_udp_advertises_loopback_http() {
-        assert_eq!(
-            advertised_http_addr(addr("127.0.0.1:40123"), addr("127.0.0.1:27960")),
-            Some(addr("127.0.0.1:40123"))
-        );
-        assert_eq!(
-            advertised_http_addr(addr("0.0.0.0:40123"), addr("127.0.0.1:27960")),
-            Some(addr("127.0.0.1:40123"))
-        );
+    fn content_base_url_rejects_https() {
+        assert!(validate_base_url("https://example.invalid/paks").is_err());
+        assert!(validate_base_url("http://example.invalid/paks").is_ok());
     }
 
     #[test]
-    fn external_udp_does_not_advertise_loopback_http() {
-        assert_eq!(
-            advertised_http_addr(addr("127.0.0.1:40123"), addr("0.0.0.0:27960")),
-            None
-        );
-        assert_eq!(
-            advertised_http_addr(addr("127.0.0.1:40123"), addr("192.0.2.10:27960")),
-            None
-        );
-    }
-
-    #[test]
-    fn explicitly_bound_external_http_is_advertised() {
-        let http = addr("192.0.2.20:40123");
-        assert_eq!(
-            advertised_http_addr(http, addr("0.0.0.0:27960")),
-            Some(http)
-        );
-        assert_eq!(
-            advertised_http_addr(http, addr("127.0.0.1:27960")),
-            Some(http)
-        );
-    }
-
-    #[test]
-    fn external_udp_with_unspecified_http_advertises_udp_address() {
-        let udp = addr("192.0.2.10:27960");
-        assert_eq!(
-            advertised_http_addr(addr("0.0.0.0:40123"), udp),
-            Some(addr("192.0.2.10:40123"))
-        );
-    }
-
-    #[test]
-    fn route_discovery_external_http_is_advertised() {
-        assert_eq!(
-            advertised_http_addr_with_route(
-                addr("0.0.0.0:40123"),
-                addr("0.0.0.0:27960"),
-                |_| Some("192.0.2.20".parse().unwrap()),
-            ),
-            Some(addr("192.0.2.20:40123"))
-        );
-    }
-
-    #[test]
-    fn route_failure_does_not_advertise_loopback() {
-        assert_eq!(
-            advertised_http_addr_with_route(addr("0.0.0.0:40123"), addr("0.0.0.0:27960"), |_| None,),
-            None
-        );
-        assert_eq!(
-            advertised_http_addr_with_route(
-                addr("0.0.0.0:40123"),
-                addr("0.0.0.0:27960"),
-                |_| Some("127.0.0.1".parse().unwrap()),
-            ),
-            None
-        );
+    fn content_base_url_is_preserved_verbatim() {
+        let url = "http://content.example.invalid/qf/paks/?channel=stable";
+        assert_eq!(validate_base_url(url).unwrap(), url);
     }
 }

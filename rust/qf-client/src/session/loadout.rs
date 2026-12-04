@@ -1,7 +1,8 @@
 //! Bomb loadout choices and the script arguments used to synchronize them.
 //!
-//! The primary loadout is represented by one of three two-weapon pairs. The
-//! secondary is a single weapon name. These values are mirrored between the
+//! The primary loadout is one of three two-weapon combinations. Weapon order is meaningful
+//! and is preserved because the Bomb script selects the first weapon first.
+//! The secondary is a single weapon name. These values are mirrored between the
 //! local UI, this [`crate::session::Loadout`] value, and the game-host bomb script.
 
 /// Player-selected Bomb primary weapons, secondary weapon, and carrier preference.
@@ -32,9 +33,10 @@ impl Default for Loadout {
 }
 
 impl Loadout {
-    /// Valid two-weapon primary pairs accepted by the bomb script.
+    /// Primary weapon combinations exposed by the loadout menu.
     ///
-    /// Each pair contains distinct `"rl"`, `"lg"`, or `"eb"` script names.
+    /// Each pair contains distinct `"rl"`, `"lg"`, or `"eb"` script names. The order in a
+    /// selected loadout remains meaningful and is preserved by `primary_args`.
     pub const PRIMARY_PAIRS: [[&'static str; 2]; 3] = [["rl", "lg"], ["rl", "eb"], ["lg", "eb"]];
     /// Valid secondary weapon names accepted by the bomb script.
     pub const SECONDARIES: [&'static str; 5] = ["pg", "rg", "mg", "gl", "gb"];
@@ -42,7 +44,7 @@ impl Loadout {
     /// Formats a primary pair as the argument string for the `"primary"` command.
     ///
     /// The pair must contain two distinct supported weapon names. The returned
-    /// string is two space-separated script names, such as `"rl eb"`.
+    /// string preserves their supplied order, such as `"lg rl"`.
     /// Invalid or repeated names return [`None`] and are not sent by
     /// [`LocalGameSession::set_primary`](crate::session::LocalGameSession::set_primary).
     ///
@@ -66,6 +68,11 @@ impl Loadout {
     /// Returns the static array of supported primary pairs.
     pub fn primary_pairs() -> &'static [[&'static str; 2]; 3] {
         &Self::PRIMARY_PAIRS
+    }
+
+    /// Compares two primary pairs without regard to weapon order.
+    pub fn primary_pairs_match(left: [&str; 2], right: [&str; 2]) -> bool {
+        (left[0] == right[0] && left[1] == right[1]) || (left[0] == right[1] && left[1] == right[0])
     }
 
     /// Reports whether `weapon` is an accepted secondary script name.
@@ -94,8 +101,14 @@ mod tests {
             Loadout::primary_args(["rl", "eb"]).as_deref(),
             Some("rl eb")
         );
+        assert_eq!(
+            Loadout::primary_args(["lg", "rl"]).as_deref(),
+            Some("lg rl")
+        );
         assert_eq!(Loadout::primary_args(["rl", "rl"]), None);
         assert!(!Loadout::is_valid_secondary("rl"));
+        assert!(Loadout::primary_pairs_match(["lg", "rl"], ["rl", "lg"]));
+        assert!(!Loadout::primary_pairs_match(["lg", "rl"], ["rl", "eb"]));
         assert_eq!(Loadout::PRIMARY_PAIRS.len(), 3);
         assert_eq!(Loadout::default().primary_label(), "RL EB");
     }

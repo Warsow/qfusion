@@ -237,6 +237,7 @@ fn validate_pak_name(name: &str) -> Result<(), ProtocolError> {
         || name.contains('\\')
         || name.contains("..")
         || name.chars().any(|character| character.is_ascii_control())
+        || !name.to_ascii_lowercase().ends_with(".pk3")
     {
         return Err(invalid("pak_name"));
     }

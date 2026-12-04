@@ -94,6 +94,7 @@ fn local_snapshot(tick: u32, inventory: Option<Inventory>) -> SnapshotPacket {
             health: 85,
             armor: 32,
             can_shoot: true,
+            movement_locked: false,
             is_ready: true,
             can_ready: true,
             teleport_seq: 9,

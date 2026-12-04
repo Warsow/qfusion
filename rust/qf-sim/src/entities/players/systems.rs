@@ -82,12 +82,16 @@ pub(crate) fn step_noclip_players(
                 let changed = walker.0.state.origin != flier.position
                     || walker.0.state.velocity != Vec3::ZERO
                     || walker.0.view_angles != flier.view_angles
+                    || walker.0.state.view_angles
+                        != Vec3::from_array(flier.view_angles.to_entity().to_array())
                     || walker.0.ground_entity.is_some()
                     || !walker.0.touched.is_empty();
                 if changed {
                     walker.0.state.origin = flier.position;
                     walker.0.state.velocity = Vec3::ZERO;
                     walker.0.view_angles = flier.view_angles;
+                    walker.0.state.view_angles =
+                        Vec3::from_array(flier.view_angles.to_entity().to_array());
                     walker.0.ground_entity = None;
                     walker.0.touched.clear();
                 }

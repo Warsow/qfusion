@@ -134,6 +134,7 @@ fn build_snapshot() -> SnapshotPacket {
             health: 100,
             armor: 50,
             can_shoot: true,
+            movement_locked: false,
             is_ready: true,
             can_ready: false,
             teleport_seq: 9,

@@ -75,6 +75,10 @@ impl ServerCore {
     pub fn game(&self) -> &ServerMatch {
         self.inner.game()
     }
+
+    pub fn set_builtin_content_listener(&mut self, local_addr: SocketAddr) {
+        self.inner.set_builtin_content_listener(local_addr);
+    }
 }
 
 pub struct UdpServer {

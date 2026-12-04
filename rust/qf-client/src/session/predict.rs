@@ -11,7 +11,7 @@ use qf_math::{Angles, Vec3, ViewAngles, angle_to_short, short_to_angle};
 use qf_protocol::{LocalPlayerSnap, UserCmd, UserCmdBatch, sequence_is_newer};
 use qf_sim::movement::player::{NoclipPlayer, PlayerCommand, StepError};
 use qf_sim::movement::pmove::{PMF_NO_PREDICTION, PmType, PmoveState, PmoveWorld};
-use qf_sim::movement::walk::{TickLogEntry, WalkPlayer};
+use qf_sim::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
 
 use super::types::{RoleState, SpectatorMode};
 
@@ -101,6 +101,7 @@ pub struct ClientPrediction {
     teleport_seq: u8,
     baseline_pmove: PmoveState,
     authoritative_noclip: bool,
+    authoritative_movement_locked: bool,
 }
 
 impl ClientPrediction {
@@ -118,6 +119,7 @@ impl ClientPrediction {
             teleport_seq: initial.teleport_seq,
             baseline_pmove,
             authoritative_noclip: initial.noclip,
+            authoritative_movement_locked: initial.movement_locked,
         }
     }
 
@@ -125,13 +127,14 @@ impl ClientPrediction {
     pub fn predict<W: PmoveWorld>(
         &mut self,
         world: &W,
-        cmd: UserCmd,
+        mut cmd: UserCmd,
     ) -> Result<PredictionTick, PredictionError> {
         if let Some(latest) = self.latest_sent
             && !sequence_is_newer(cmd.cmd_seq, latest)
         {
             return Err(PredictionError::InvalidSequence);
         }
+        sanitize_walk_for_prediction(&mut cmd.walk, self.authoritative_movement_locked);
         if self.history.len() >= PREDICTION_HISTORY_LIMIT {
             return Err(PredictionError::HistoryFull);
         }
@@ -199,6 +202,7 @@ impl ClientPrediction {
         self.teleport_seq = snap.teleport_seq;
         self.baseline_pmove = snap.pmove;
         self.authoritative_noclip = snap.noclip;
+        self.authoritative_movement_locked = snap.movement_locked;
 
         match movement_policy(role, snap.noclip, &snap.pmove) {
             MovementPolicy::Walk => {
@@ -230,6 +234,7 @@ impl ClientPrediction {
 
         for cmd in &self.history {
             let mut replay = cmd.clone();
+            sanitize_walk_for_prediction(&mut replay.walk, snap.movement_locked);
             if teleport {
                 replay.walk.view_angles = replay_view_baseline(snap);
             }
@@ -570,6 +575,12 @@ fn snapshot_view(snap: &LocalPlayerSnap) -> ViewAngles {
     Angles::from_array(snap.pmove.view_angles.to_array()).to_view()
 }
 
+fn sanitize_walk_for_prediction(walk: &mut WalkCommand, movement_locked: bool) {
+    if movement_locked {
+        walk.up = walk.up.min(0.0);
+        walk.special = false;
+    }
+}
 fn movement_from_snapshot(
     snap: &LocalPlayerSnap,
     role: RoleState,
@@ -678,10 +689,11 @@ mod tests {
             health: 100,
             armor: 25,
             can_shoot: true,
+            movement_locked: false,
             is_ready: false,
             can_ready: false,
             teleport_seq: 0,
-            inventory: None,
+            inventory: qf_protocol::InventoryWire::Absent,
         }
     }
 
@@ -1373,6 +1385,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn movement_lock_sanitizes_fresh_and_replayed_noclip_commands() {
+        let world = OpenWorld;
+        let mut locked = snap(Vec3::ZERO);
+        locked.noclip = true;
+        locked.movement_locked = true;
+        let mut client = ClientPrediction::new(
+            &locked,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        client
+            .predict(
+                &world,
+                cmd(
+                    1,
+                    WalkCommand {
+                        up: 1.0,
+                        special: true,
+                        ..WalkCommand::default()
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(client.origin(), Vec3::ZERO);
+        let retained = client.usercmd_batch().unwrap();
+        assert_eq!(retained.cmds[0].walk.up, 0.0);
+        assert!(!retained.cmds[0].walk.special);
+
+        let mut unlocked = snap(Vec3::ZERO);
+        unlocked.noclip = true;
+        let mut replay = ClientPrediction::new(
+            &unlocked,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        replay
+            .predict(
+                &world,
+                cmd(
+                    1,
+                    WalkCommand {
+                        up: 1.0,
+                        ..WalkCommand::default()
+                    },
+                ),
+            )
+            .unwrap();
+        locked.teleport_seq = unlocked.teleport_seq;
+        replay
+            .reconcile(
+                &world,
+                &locked,
+                0,
+                RoleState::Playing {
+                    alive: true,
+                    can_shoot: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(replay.origin(), Vec3::ZERO);
+    }
     #[test]
     fn locked_stats_survive_reconciliation_and_ticks() {
         let world = OpenWorld;

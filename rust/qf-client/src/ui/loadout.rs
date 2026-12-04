@@ -63,7 +63,11 @@ pub fn loadout_menu(loadout: &Loadout, id: LoadoutMenuId) -> Menu {
                 .map(|pair| MenuItem {
                     label: format!(
                         "{}{} {}",
-                        if *pair == loadout.primary { "> " } else { "" },
+                        if Loadout::primary_pairs_match(*pair, loadout.primary) {
+                            "> "
+                        } else {
+                            ""
+                        },
                         pair[0].to_uppercase(),
                         pair[1].to_uppercase()
                     ),

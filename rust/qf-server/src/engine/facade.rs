@@ -7,7 +7,7 @@ use qf_content::bsp::{
     Bsp, Model, ModelPose,
     entities::{Entity, parse_entities},
 };
-use qf_math::{Angles, Vec3, ViewAngles};
+use qf_math::{Angles, Vec3, ViewAngles, angle_to_short, short_to_angle};
 use qf_protocol::{
     BombHudWire, GametypeHudWire, GametypeOptionDef, InventoryWire, LocalPlayerSnap, NetGameEvent,
     OptionKind, PlayerRosterEntry, PlayerRosterPose, S2CReliable, SlotId,
@@ -1218,6 +1218,11 @@ impl Impl {
         }
         for (&slot, record) in &self.slots {
             if record.kind == SlotKind::Human && !selected_slots.contains(&slot) {
+                let command = {
+                    let player = self.sim.map().player(slot);
+                    missing_walk_command(player, self.sim.noclip(slot))
+                };
+                self.sim.push_input(slot, command);
                 self.sim.push_weapon_input(slot, PlayerInput::default());
             }
         }
@@ -1442,6 +1447,8 @@ impl Impl {
                     health,
                     armor,
                     can_shoot,
+                    movement_locked: !projection.player.team.is_spectator()
+                        && (self.movement_locked || !projection.player.alive),
                     is_ready: ready,
                     can_ready,
                     teleport_seq: self.sim.player_teleport_seq(slot).unwrap_or(0),
@@ -2356,6 +2363,31 @@ fn sequence_newer(candidate: u32, previous: u32) -> bool {
     candidate != previous && candidate.wrapping_sub(previous) < (1_u32 << 31)
 }
 
+fn neutral_missing_walk_view_angles(player: &WalkPlayer) -> ViewAngles {
+    let replay_entity = std::array::from_fn(|index| {
+        let authority_short = angle_to_short(player.state.view_angles[index]) as i16;
+        let replay_short = authority_short.wrapping_sub(player.state.delta_angles[index]);
+        short_to_angle(replay_short)
+    });
+    Angles::from_array(replay_entity).to_view()
+}
+
+fn missing_walk_command(player: Option<&WalkPlayer>, noclip: bool) -> WalkCommand {
+    let view_angles = if noclip {
+        player.map_or(ViewAngles::ZERO, |player| player.view_angles)
+    } else {
+        player.map_or(ViewAngles::ZERO, neutral_missing_walk_view_angles)
+    };
+    WalkCommand {
+        forward: 0.0,
+        right: 0.0,
+        up: 0.0,
+        special: false,
+        zoom: false,
+        view_angles,
+    }
+}
+
 fn sanitize_walk(mut command: WalkCommand, fallback: ViewAngles, locked: bool) -> WalkCommand {
     if ![
         command.forward,
@@ -2557,16 +2589,16 @@ impl StateHasher {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_decision, sanitize_walk};
+    use super::{missing_walk_command, sanitize_decision, sanitize_walk};
     use crate::bot::{BotDecision, RhaiBotHost};
     use crate::gametype::RhaiGametypeHost;
     use crate::{ServerConfig, ServerMatch};
-    use qf_math::{Vec3, ViewAngles};
+    use qf_math::{Angles, Vec3, ViewAngles};
     use qf_protocol::{ServerFlags, SlotId};
     use qf_sim::combat::Team;
     use qf_sim::entities::BrushModels;
     use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
-    use qf_sim::movement::walk::WalkCommand;
+    use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
     use std::sync::Arc;
 
     #[derive(Default)]
@@ -2675,6 +2707,63 @@ mod tests {
         assert!(!game.drain_events().is_empty());
         assert_eq!(game.state_hash(), before);
     }
+    #[test]
+    fn missing_walking_commands_preserve_neutral_view_across_multiple_ticks() {
+        let raw_entity = [-15.0, 30.0, -5.0];
+        let authority_entity = [10.0, 120.0, 5.0];
+        let mut walker = WalkPlayer::from_noclip(&qf_sim::movement::player::NoclipPlayer {
+            position: Vec3::ZERO,
+            view_angles: ViewAngles::ZERO,
+        });
+        walker.state.view_angles = Vec3::from_array(authority_entity);
+        walker.view_angles = Angles::from_array(authority_entity).to_view();
+        walker.state.delta_angles = std::array::from_fn(|index| {
+            let authority_short = qf_math::angle_to_short(authority_entity[index]) as i16;
+            let raw_short = qf_math::angle_to_short(raw_entity[index]) as i16;
+            authority_short.wrapping_sub(raw_short)
+        });
+
+        let expected = Angles::from_array(raw_entity).to_view();
+        let mut first_view_angles = None;
+        for _ in 0..3 {
+            let command = missing_walk_command(Some(&walker), false);
+            assert_eq!(
+                (command.forward, command.right, command.up),
+                (0.0, 0.0, 0.0)
+            );
+            assert!(!command.special);
+            assert!(!command.zoom);
+            let actual_angles = command.view_angles.to_array();
+            if let Some(first) = first_view_angles {
+                assert_eq!(actual_angles, first);
+            } else {
+                first_view_angles = Some(actual_angles);
+            }
+            for (actual, wanted) in actual_angles.into_iter().zip(expected.to_array()) {
+                assert!((actual - wanted).abs() < 0.01, "{actual} != {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_noclip_commands_keep_walk_view_angles_across_multiple_ticks() {
+        let view_angles = ViewAngles::new(12.0, 315.0, 7.0);
+        let mut walker = WalkPlayer::from_noclip(&qf_sim::movement::player::NoclipPlayer {
+            position: Vec3::ZERO,
+            view_angles,
+        });
+        walker.state.delta_angles = [1234, -2345, 3456];
+
+        for _ in 0..3 {
+            let command = missing_walk_command(Some(&walker), true);
+            assert_eq!(
+                (command.forward, command.right, command.up),
+                (0.0, 0.0, 0.0)
+            );
+            assert_eq!(command.view_angles, view_angles);
+        }
+    }
+
     #[test]
     fn movement_sanitizers_preserve_special_button_state() {
         let walk = WalkCommand {

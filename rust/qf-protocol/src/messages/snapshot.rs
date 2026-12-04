@@ -126,6 +126,7 @@ pub struct LocalPlayerSnap {
     pub health: i16,
     pub armor: i16,
     pub can_shoot: bool,
+    pub movement_locked: bool,
     pub is_ready: bool,
     pub can_ready: bool,
     pub teleport_seq: u8,
@@ -380,6 +381,7 @@ fn write_local(w: &mut WireWriter<'_>, v: &LocalPlayerSnap) -> Result<(), Protoc
     w.write_i16(v.health)?;
     w.write_i16(v.armor)?;
     w.write_bool(v.can_shoot)?;
+    w.write_bool(v.movement_locked)?;
     w.write_bool(v.is_ready)?;
     w.write_bool(v.can_ready)?;
     w.write_u8(v.teleport_seq)?;
@@ -394,6 +396,7 @@ fn read_local(r: &mut WireReader<'_>) -> Result<LocalPlayerSnap, ProtocolError> 
         health: r.read_i16()?,
         armor: r.read_i16()?,
         can_shoot: r.read_bool()?,
+        movement_locked: r.read_bool()?,
         is_ready: r.read_bool()?,
         can_ready: r.read_bool()?,
         teleport_seq: r.read_u8()?,
@@ -988,6 +991,7 @@ mod tests {
                 health: 99,
                 armor: 40,
                 can_shoot: true,
+                movement_locked: false,
                 is_ready: false,
                 can_ready: true,
                 teleport_seq: 11,

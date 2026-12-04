@@ -208,7 +208,7 @@ impl MapEntities {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
             let alive = self.world.get::<Alive>(entity).is_some_and(|alive| alive.0);
             if let Some(mut walker) = self.world.get_mut::<players::Walker>(entity) {
-                walker.0.view_angles = ViewAngles::new(pitch, yaw, 0.0);
+                walker.0.adopt_view_angles(ViewAngles::new(pitch, yaw, 0.0));
                 if alive {
                     walker.0.state.origin = origin;
                     walker.0.state.velocity = velocity;

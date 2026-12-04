@@ -6,6 +6,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"QFNP";
+/// Canonical QF network protocol version. Version 2 is the complete greenfield wire contract:
+/// snapshot inventories use InventoryWire, roster identity/pose fields are optional, mover
+/// tombstones use movers_removed, local movement locking is explicit in LocalPlayerSnap,
+/// and snapshot deltas use CMP1-qualified baselines. No pre-version-2 deployments are supported.
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 28;
 pub const MAX_DATAGRAM: usize = 1200;

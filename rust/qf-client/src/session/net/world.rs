@@ -50,56 +50,41 @@ impl WorldHistory {
             return ApplySnapshot::Stale;
         }
 
-        let mut next = match packet.base_tick {
-            Some(base_tick) => {
-                let Some(base) = self.states.get(&base_tick) else {
-                    self.needs_full_snapshot = true;
-                    return ApplySnapshot::NeedFullSnapshot;
-                };
-                if !sequence_is_newer(packet.server_tick, base_tick) {
-                    return ApplySnapshot::Stale;
-                }
-                base.clone()
-            }
-            None => AuthoritativeWorldState {
-                spawn_count: packet.spawn_count,
-                server_tick: packet.server_tick,
-                acked_cmd_seq: packet.acked_cmd_seq,
-                local_player: packet.local_player.clone(),
-                players: BTreeMap::new(),
-                movers: BTreeMap::new(),
-                projectiles: BTreeMap::new(),
-                visibility: BTreeMap::new(),
-                dynamic_models: BTreeMap::new(),
-                gametype_hud: None,
-            },
-        };
-
-        if packet.base_tick.is_none() {
-            if !matches!(
-                packet.entity_visibility,
-                EntityVisibilityWire::FullBitset { .. }
-            ) {
+        let base = if let Some(base_tick) = packet.base_tick {
+            let Some(base) = self.states.get(&base_tick) else {
                 self.needs_full_snapshot = true;
                 return ApplySnapshot::NeedFullSnapshot;
+            };
+            if !sequence_is_newer(packet.server_tick, base_tick) {
+                return ApplySnapshot::Stale;
             }
-            next.players.clear();
-            next.movers.clear();
-            next.projectiles.clear();
-            next.visibility.clear();
-            next.dynamic_models.clear();
-            next.gametype_hud = None;
-        }
+            Some(base)
+        } else {
+            None
+        };
 
-        let mut visibility = next.visibility.clone();
+        let mut next = base.cloned().unwrap_or_else(|| AuthoritativeWorldState {
+            spawn_count: packet.spawn_count,
+            server_tick: packet.server_tick,
+            acked_cmd_seq: packet.acked_cmd_seq,
+            local_player: packet.local_player.clone(),
+            players: BTreeMap::new(),
+            movers: BTreeMap::new(),
+            projectiles: BTreeMap::new(),
+            visibility: BTreeMap::new(),
+            dynamic_models: BTreeMap::new(),
+            gametype_hud: None,
+        });
+
+        let mut visibility = if let Some(base) = base {
+            base.visibility.clone()
+        } else {
+            BTreeMap::new()
+        };
         match &packet.entity_visibility {
             EntityVisibilityWire::FullBitset { lump_count, bits } => {
-                if packet.base_tick.is_some() {
-                    self.needs_full_snapshot = true;
-                    return ApplySnapshot::NeedFullSnapshot;
-                }
                 let expected_len = usize::from(*lump_count).div_ceil(8);
-                if bits.len() != expected_len {
+                if base.is_some() || bits.len() != expected_len {
                     self.needs_full_snapshot = true;
                     return ApplySnapshot::NeedFullSnapshot;
                 }
@@ -110,7 +95,7 @@ impl WorldHistory {
                 }
             }
             EntityVisibilityWire::Delta(changes) => {
-                if packet.base_tick.is_none() {
+                if base.is_none() {
                     self.needs_full_snapshot = true;
                     return ApplySnapshot::NeedFullSnapshot;
                 }
@@ -120,19 +105,52 @@ impl WorldHistory {
             }
         }
 
+        let mut local_player = packet.local_player.clone();
+        if matches!(
+            local_player.inventory,
+            qf_protocol::InventoryWire::Unchanged
+        ) {
+            let Some(base) = base else {
+                self.needs_full_snapshot = true;
+                return ApplySnapshot::NeedFullSnapshot;
+            };
+            local_player.inventory = base.local_player.inventory.clone();
+        }
+
         for removed in &packet.roster_removed {
             next.players.remove(&removed.as_u8());
         }
-        for player in &packet.roster_upserts {
-            next.players.insert(player.slot.as_u8(), player.clone());
+        for incoming in &packet.roster_upserts {
+            let previous = base.and_then(|state| state.players.get(&incoming.slot.as_u8()));
+            let mut player = incoming.clone();
+            if player.name.is_none() {
+                let Some(name) = previous.and_then(|player| player.name.clone()) else {
+                    self.needs_full_snapshot = true;
+                    return ApplySnapshot::NeedFullSnapshot;
+                };
+                player.name = Some(name);
+            }
+            if let Some(pose) = &mut player.pose
+                && matches!(pose.inventory, qf_protocol::InventoryWire::Unchanged)
+            {
+                let Some(inventory) = previous
+                    .and_then(|player| player.pose.as_ref())
+                    .map(|pose| pose.inventory.clone())
+                else {
+                    self.needs_full_snapshot = true;
+                    return ApplySnapshot::NeedFullSnapshot;
+                };
+                pose.inventory = inventory;
+            }
+            next.players.insert(player.slot.as_u8(), player);
+        }
+
+        for id in &packet.movers_removed {
+            next.movers
+                .remove(&usize::try_from(*id).unwrap_or(usize::MAX));
         }
         for mover in &packet.movers {
             next.movers.insert(mover.entity, *mover);
-        }
-        for (&index, &visible) in &visibility {
-            if !visible {
-                next.movers.remove(&usize::from(index));
-            }
         }
         for id in &packet.projectiles_removed {
             next.projectiles.remove(id);
@@ -153,7 +171,7 @@ impl WorldHistory {
         next.spawn_count = packet.spawn_count;
         next.server_tick = packet.server_tick;
         next.acked_cmd_seq = packet.acked_cmd_seq;
-        next.local_player = packet.local_player.clone();
+        next.local_player = local_player;
 
         self.states.insert(packet.server_tick, next.clone());
         self.newest_tick = Some(packet.server_tick);
@@ -161,7 +179,6 @@ impl WorldHistory {
         self.prune_old_states();
         ApplySnapshot::Applied(next)
     }
-
     /// Drops retained materialized states and requests a fresh full baseline on next use.
     pub fn clear(&mut self) {
         self.states.clear();
@@ -195,7 +212,7 @@ impl WorldHistory {
 mod tests {
     use super::*;
     use qf_math::Vec3;
-    use qf_protocol::{LocalPlayerSnap, SlotId};
+    use qf_protocol::{LocalPlayerSnap, PlayerRosterPose, SlotId};
     use qf_sim::combat::Team;
     use qf_sim::movement::pmove::PmoveState;
     use std::num::NonZeroU32;
@@ -213,10 +230,11 @@ mod tests {
             health,
             armor: 25,
             can_shoot: true,
+            movement_locked: false,
             is_ready: false,
             can_ready: true,
             teleport_seq: 0,
-            inventory: Some(qf_sim::combat::Inventory::default()),
+            inventory: qf_protocol::InventoryWire::Present(qf_sim::combat::Inventory::default()),
         }
     }
 
@@ -235,6 +253,7 @@ mod tests {
             roster_upserts: Vec::new(),
             roster_removed: Vec::<SlotId>::new(),
             movers: Vec::new(),
+            movers_removed: Vec::new(),
             projectiles_upserted: Vec::new(),
             projectiles_removed: Vec::new(),
             entity_visibility: visibility,
@@ -403,6 +422,79 @@ mod tests {
     }
 
     #[test]
+    fn delta_inherits_only_from_the_exact_named_roster_baseline() {
+        let mut history = WorldHistory::new(spawn());
+        let mut full = packet(
+            10,
+            None,
+            100,
+            EntityVisibilityWire::FullBitset {
+                lump_count: 0,
+                bits: Vec::new(),
+            },
+        );
+        full.roster_upserts.push(qf_protocol::PlayerRosterEntry {
+            slot: SlotId::new(1).unwrap(),
+            name: Some("p".into()),
+            is_bot: false,
+            team: Team::Alpha,
+            alive: true,
+            ready: false,
+            is_carrier: false,
+            teleport_seq: 0,
+            pose: Some(PlayerRosterPose {
+                origin: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                firing_laser: false,
+                health: 100,
+                armor: 0,
+                inventory: qf_protocol::InventoryWire::Present(
+                    qf_sim::combat::Inventory::default(),
+                ),
+            }),
+        });
+        assert!(matches!(history.apply(&full), ApplySnapshot::Applied(_)));
+
+        let mut delta = packet(11, Some(10), 90, EntityVisibilityWire::Delta(Vec::new()));
+        delta.local_player.inventory = qf_protocol::InventoryWire::Unchanged;
+        delta.roster_upserts.push(qf_protocol::PlayerRosterEntry {
+            slot: SlotId::new(1).unwrap(),
+            name: None,
+            is_bot: false,
+            team: Team::Alpha,
+            alive: true,
+            ready: false,
+            is_carrier: false,
+            teleport_seq: 0,
+            pose: Some(PlayerRosterPose {
+                origin: Vec3::new(1.0, 0.0, 0.0),
+                velocity: Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                firing_laser: false,
+                health: 90,
+                armor: 0,
+                inventory: qf_protocol::InventoryWire::Unchanged,
+            }),
+        });
+        let world = match history.apply(&delta) {
+            ApplySnapshot::Applied(world) => world,
+            result => panic!("unexpected: {result:?}"),
+        };
+        let player = world.players.get(&1).unwrap();
+        assert_eq!(player.name.as_deref(), Some("p"));
+        assert!(matches!(
+            player.pose.as_ref().unwrap().inventory,
+            qf_protocol::InventoryWire::Present(_)
+        ));
+        assert!(matches!(
+            world.local_player.inventory,
+            qf_protocol::InventoryWire::Present(_)
+        ));
+    }
+    #[test]
     fn tombstones_and_visibility_removal_clear_materialized_entities() {
         let mut history = WorldHistory::new(spawn());
         let mut full = packet(
@@ -416,21 +508,23 @@ mod tests {
         );
         full.roster_upserts.push(qf_protocol::PlayerRosterEntry {
             slot: SlotId::new(1).unwrap(),
-            name: "p".into(),
+            name: Some("p".into()),
             is_bot: false,
             team: Team::Alpha,
             alive: true,
             ready: false,
             is_carrier: false,
-            firing_laser: false,
             teleport_seq: 0,
-            origin: Vec3::ZERO,
-            velocity: Vec3::ZERO,
-            yaw: 0.0,
-            pitch: 0.0,
-            health: 100,
-            armor: 0,
-            inventory: None,
+            pose: Some(PlayerRosterPose {
+                origin: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                firing_laser: false,
+                health: 100,
+                armor: 0,
+                inventory: qf_protocol::InventoryWire::Absent,
+            }),
         });
         full.movers.push(qf_sim::entities::MoverPose {
             entity: 0,
@@ -463,6 +557,7 @@ mod tests {
             EntityVisibilityWire::Delta(vec![(0, false)]),
         );
         delta.roster_removed.push(SlotId::new(1).unwrap());
+        delta.movers_removed.push(0);
         delta.projectiles_removed.push(8);
         delta.dynamic_models_removed.push(9);
         let world = match history.apply(&delta) {

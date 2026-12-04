@@ -4,10 +4,11 @@ pub mod world;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,54 @@ pub struct VerifiedClientContent {
     gametype: GametypeKind,
 }
 
+fn normalize_map_entry(entry: &str) -> String {
+    entry
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_lowercase()
+}
+
+fn validate_safe_map_entry(entry: &str) -> Result<String, String> {
+    let normalized = normalize_map_entry(entry);
+    let map_stem = normalized
+        .rsplit('/')
+        .next()
+        .and_then(|filename| filename.strip_suffix(".bsp"));
+    let safe = normalized.starts_with("maps/")
+        && normalized.ends_with(".bsp")
+        && !normalized
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        && !normalized.bytes().any(|byte| byte.is_ascii_control())
+        && map_stem.is_some_and(|stem| {
+            !stem.is_empty()
+                && stem != "."
+                && stem != ".."
+                && !stem
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+        });
+    if !safe {
+        return Err("unsafe map entry".into());
+    }
+    Ok(normalized)
+}
+
+fn map_matches_server_spec(map: &LoadedMap, spec: &ServerContentSpec) -> bool {
+    let normalized_map_entry = normalize_map_entry(&map.identity.entry);
+    let normalized_spec_entry = normalize_map_entry(&spec.map_entry);
+    let normalized_name_entry = normalize_map_entry(&format!("maps/{}.bsp", spec.map_name));
+    let canonical_client_name = Path::new(&normalized_map_entry).file_stem();
+    let canonical_spec_entry_name = Path::new(&normalized_spec_entry).file_stem();
+    let canonical_spec_name = Path::new(&normalized_name_entry).file_stem();
+
+    canonical_client_name.is_some_and(|client_name| {
+        canonical_spec_entry_name == Some(client_name) && canonical_spec_name == Some(client_name)
+    }) && normalized_map_entry == normalized_spec_entry
+        && Path::new(&map.identity.entry).file_stem() == Some(OsStr::new(&map.identity.name))
+        && map.identity.sha256 == spec.map_sha256
+}
+
 /// Verifies mounted archives and map bytes, then freezes content into a session witness.
 pub fn verify_server_content(
     spec: &ServerContentSpec,
@@ -132,6 +181,8 @@ pub fn verify_server_content(
     preloaded: Option<LoadedMap>,
 ) -> Result<VerifiedClientContent, ContentError> {
     validate_content_spec(spec)?;
+    let mut spec = spec.clone();
+    spec.map_entry = normalize_map_entry(&spec.map_entry);
     let gametype = match &spec.gametype {
         GametypeWire::Bomb => GametypeKind::Bomb,
         GametypeWire::Freeplay => GametypeKind::Freeplay,
@@ -152,23 +203,63 @@ pub fn verify_server_content(
         }
     }
 
-    let map = if !spec.flags.pure {
-        if let Some(map) = preloaded {
-            map
-        } else {
-            LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None)
-                .map_err(ContentError::MapLoad)?
+    let map_matches = |map: &LoadedMap| map_matches_server_spec(map, &spec);
+    let mut saw_mismatched_candidate = false;
+    let mut load_error: Option<String> = None;
+    let map = if spec.flags.pure {
+        let map = LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None)
+            .map_err(ContentError::MapLoad)?;
+        if !map_matches(&map) {
+            return Err(ContentError::MapHashMismatch);
         }
+        map
     } else {
-        LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None).map_err(ContentError::MapLoad)?
+        let mut map = match preloaded {
+            Some(candidate) if map_matches(&candidate) => Some(candidate),
+            Some(_) => {
+                saw_mismatched_candidate = true;
+                None
+            }
+            None => None,
+        };
+        if map.is_none() {
+            for descriptor in spec.content_manifest.iter().rev() {
+                let Some(mounted) = assets.vfs().pak_by_sha256(&descriptor.sha256) else {
+                    continue;
+                };
+                let map_path = mounted.path.clone();
+                // Resolve by the manifest digest instead of whichever same-name pack is mounted last.
+                let only_manifest_pak = [descriptor.sha256];
+                assets.set_pure_paks(Some(&only_manifest_pak));
+                let candidate = LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, Some(map_path));
+                assets.set_pure_paks(None);
+                match candidate {
+                    Ok(candidate) if map_matches(&candidate) => {
+                        map = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => saw_mismatched_candidate = true,
+                    Err(error) => load_error = Some(error),
+                }
+            }
+        }
+        if map.is_none() {
+            match LoadedMap::from_vfs(assets.vfs(), &spec.map_entry, None) {
+                Ok(candidate) if map_matches(&candidate) => map = Some(candidate),
+                Ok(_) => saw_mismatched_candidate = true,
+                Err(error) => load_error = Some(error),
+            }
+        }
+        match map {
+            Some(map) => map,
+            None if saw_mismatched_candidate => return Err(ContentError::MapHashMismatch),
+            None => {
+                return Err(ContentError::MapLoad(
+                    load_error.unwrap_or_else(|| "no BSP candidate could be loaded".to_owned()),
+                ));
+            }
+        }
     };
-    if map.identity.name != spec.map_name
-        || map.identity.entry != spec.map_entry
-        || map.identity.sha256 != spec.map_sha256
-    {
-        return Err(ContentError::MapHashMismatch);
-    }
-
     assets.load_shaders();
     let assets = Arc::new(assets);
     let gametype_rule = match gametype {
@@ -212,21 +303,23 @@ fn validate_content_spec(spec: &ServerContentSpec) -> Result<(), ContentError> {
     {
         return Err(ContentError::InvalidSpec("unsafe map name".into()));
     }
-    let normalized = spec.map_entry.replace('\\', "/");
-    if !normalized.starts_with("maps/")
-        || !normalized.to_ascii_lowercase().ends_with(".bsp")
-        || normalized
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        || normalized.bytes().any(|b| b.is_ascii_control())
-    {
-        return Err(ContentError::InvalidSpec("unsafe map entry".into()));
-    }
+    validate_safe_map_entry(&spec.map_entry).map_err(ContentError::InvalidSpec)?;
     if spec.max_clients == 0 || spec.local_slot.as_u8() >= spec.max_clients {
         return Err(ContentError::InvalidSpec(
             "local slot exceeds max clients".into(),
         ));
     }
+    if spec.content_http_url.as_deref().is_some_and(|url| {
+        !url.starts_with("http://")
+            || url
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+    }) {
+        return Err(ContentError::InvalidSpec(
+            "unsupported content URL; only http:// is allowed".into(),
+        ));
+    }
+
     let mut names = BTreeSet::new();
     let mut digests = BTreeSet::new();
     for pak in &spec.content_manifest {
@@ -347,6 +440,7 @@ pub struct Active {
     local_tick: u32,
     camera: SpectatorMode,
     initial_visibility_pending: bool,
+    presented_visibility: BTreeMap<u16, (bool, u32, bool)>,
 }
 
 /// User-visible connection phase and its owned typestate value.
@@ -795,10 +889,13 @@ impl ClientPhase {
             version: qf_protocol::PROTOCOL_VERSION,
             name: config.name.clone(),
         };
+        let mut user_info = config.user_info.clone();
+        user_info.retain(|(key, _)| key != "name");
+        user_info.push(("name".into(), config.name.clone()));
         let connect = HandshakeMsg::Connect {
             client_nonce: config.nonce,
             server_challenge: 1,
-            user_info: config.user_info.clone(),
+            user_info,
             password: config.password.clone(),
             initial_team: config.initial_team,
         };
@@ -1357,7 +1454,7 @@ fn server_content_spec(
         gametype,
         flags,
         map_name,
-        map_entry,
+        map_entry: normalize_map_entry(&map_entry),
         map_sha256,
         content_manifest,
         content_http_url,
@@ -1658,6 +1755,7 @@ fn advance_first_snapshot(
                     } = state;
                     let role = role_from_world(&world, camera);
                     let prediction = ClientPrediction::new(&world.local_player, role);
+                    let presented_visibility = initial_presented_visibility(&world);
                     let mut active = Active {
                         core,
                         spec,
@@ -1677,6 +1775,7 @@ fn advance_first_snapshot(
                         local_tick: 0,
                         camera,
                         initial_visibility_pending: true,
+                        presented_visibility,
                     };
                     active.next_cmd_seq = active.world.acked_cmd_seq.wrapping_add(1);
                     active.local_tick = active.world.server_tick;
@@ -1743,20 +1842,32 @@ fn process_active_reliable(active: &mut Active) {
                 }
                 active.prints.push_back((kind, text));
             }
-            S2CReliable::Events { events, .. } => {
+            S2CReliable::Events {
+                server_tick,
+                events,
+            } => {
                 for event in events {
                     apply_net_event(
                         &mut active.effects,
                         event,
                         usize::from(active.spec.local_slot.as_u8()),
+                        server_tick,
+                        &mut active.presented_visibility,
+                        !active.initial_visibility_pending,
                     );
                 }
             }
         }
     }
 }
-
-fn apply_net_event(output: &mut SessionStepOutput, event: NetGameEvent, local_slot: usize) {
+fn apply_net_event(
+    output: &mut SessionStepOutput,
+    event: NetGameEvent,
+    local_slot: usize,
+    server_tick: u32,
+    presented_visibility: &mut BTreeMap<u16, (bool, u32, bool)>,
+    emit_visibility_changes: bool,
+) {
     match event {
         NetGameEvent::Weapon(event) => output.events.weapons.push(event),
         NetGameEvent::Trigger(event) => {
@@ -1767,7 +1878,26 @@ fn apply_net_event(output: &mut SessionStepOutput, event: NetGameEvent, local_sl
                 qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => (*pickup, false),
                 qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => (*pickup, true),
             };
-            output.events.visibility.push((pickup, visible));
+            if let Ok(index) = u16::try_from(pickup) {
+                let previous = presented_visibility.get(&index).copied();
+                let applies = match previous {
+                    None => true,
+                    Some((_, tick, from_snapshot)) => {
+                        qf_protocol::sequence_is_newer(server_tick, tick)
+                            || (server_tick == tick && !from_snapshot)
+                    }
+                };
+                if applies {
+                    if emit_visibility_changes
+                        && (previous
+                            .is_some_and(|(previous_visible, _, _)| previous_visible != visible)
+                            || previous.is_none() && visible)
+                    {
+                        output.events.visibility.push((usize::from(index), visible));
+                    }
+                    presented_visibility.insert(index, (visible, server_tick, false));
+                }
+            }
             output.events.pickup_events.push(event);
             output
                 .events
@@ -1791,6 +1921,53 @@ fn apply_net_event(output: &mut SessionStepOutput, event: NetGameEvent, local_sl
     }
 }
 
+fn append_presented_visibility(
+    output: &mut Vec<(usize, bool)>,
+    presented: &BTreeMap<u16, (bool, u32, bool)>,
+) {
+    output.extend(
+        presented
+            .iter()
+            .map(|(index, (visible, _, _))| (usize::from(*index), *visible)),
+    );
+}
+
+fn initial_presented_visibility(
+    world: &AuthoritativeWorldState,
+) -> BTreeMap<u16, (bool, u32, bool)> {
+    world
+        .visibility
+        .iter()
+        .map(|(&index, &visible)| (index, (visible, world.server_tick, true)))
+        .collect()
+}
+
+fn reconcile_presented_visibility(
+    output: &mut Vec<(usize, bool)>,
+    presented: &mut BTreeMap<u16, (bool, u32, bool)>,
+    authoritative: &BTreeMap<u16, bool>,
+    server_tick: u32,
+    emit_changes: bool,
+) {
+    for (&index, &visible) in authoritative {
+        match presented.get(&index).copied() {
+            Some((_, tick, _)) if qf_protocol::sequence_is_newer(tick, server_tick) => {}
+            Some((previous, _, _)) => {
+                if emit_changes && previous != visible {
+                    output.push((usize::from(index), visible));
+                }
+                presented.insert(index, (visible, server_tick, true));
+            }
+            None => {
+                if emit_changes && visible {
+                    output.push((usize::from(index), true));
+                }
+                presented.insert(index, (visible, server_tick, true));
+            }
+        }
+    }
+}
+
 fn project_loadout(
     schema: &[qf_protocol::GametypeOptionDef],
     values: &BTreeMap<String, String>,
@@ -1805,11 +1982,21 @@ fn project_loadout(
         };
         match option.command.as_str() {
             "primary" => {
-                if let Some(pair) = crate::session::Loadout::PRIMARY_PAIRS
-                    .iter()
-                    .find(|pair| value == &format!("{} {}", pair[0], pair[1]))
-                {
-                    loadout.primary = *pair;
+                let mut selected = value.split_ascii_whitespace();
+                let (Some(first), Some(second), None) =
+                    (selected.next(), selected.next(), selected.next())
+                else {
+                    continue;
+                };
+                if let Some(pair) = crate::session::Loadout::PRIMARY_PAIRS.iter().find(|pair| {
+                    (pair[0] == first && pair[1] == second)
+                        || (pair[0] == second && pair[1] == first)
+                }) {
+                    loadout.primary = if pair[0] == first {
+                        *pair
+                    } else {
+                        [pair[1], pair[0]]
+                    };
                 }
             }
             "secondary" if crate::session::Loadout::is_valid_secondary(value) => {
@@ -1819,8 +2006,12 @@ fn project_loadout(
                     .find(|weapon| *weapon == value)
                     .unwrap_or(loadout.secondary);
             }
-            "carrier_pref" => {
-                loadout.carrier_pref = matches!(value.as_str(), "1" | "true" | "yes");
+            "carrier" | "carrier_pref" => {
+                if matches!(value.as_str(), "on" | "1" | "true" | "yes") {
+                    loadout.carrier_pref = true;
+                } else if matches!(value.as_str(), "off" | "0" | "false" | "no") {
+                    loadout.carrier_pref = false;
+                }
             }
             _ => {}
         }
@@ -1843,30 +2034,19 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), Co
                 }
             }
             world::ApplySnapshot::Applied(world) => {
-                if !active.initial_visibility_pending {
-                    let mut indices: BTreeSet<u16> =
-                        active.world.visibility.keys().copied().collect();
-                    indices.extend(world.visibility.keys().copied());
-                    for index in indices {
-                        let previous = active
-                            .world
-                            .visibility
-                            .get(&index)
-                            .copied()
-                            .unwrap_or(false);
-                        let current = world.visibility.get(&index).copied().unwrap_or(false);
-                        if previous != current {
-                            active
-                                .effects
-                                .events
-                                .visibility
-                                .push((usize::from(index), current));
-                        }
-                    }
+                if world.local_player.team != Team::Spectator {
+                    active.camera = SpectatorMode::FreeFly;
                 }
+                reconcile_presented_visibility(
+                    &mut active.effects.events.visibility,
+                    &mut active.presented_visibility,
+                    &world.visibility,
+                    world.server_tick,
+                    !active.initial_visibility_pending,
+                );
                 active.core.tick = world.server_tick;
                 active.core.full_snapshot_requested = false;
-                let mover_poses: Vec<MoverPose> = world.movers.values().cloned().collect();
+                let mover_poses = visible_mover_poses(&world);
                 let bsp_world = BspWorld::new(&active.content.map.bsp);
                 let collision =
                     MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &mover_poses);
@@ -1891,6 +2071,21 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), Co
     }
     active.presentation = active.interp.sample(now);
     Ok(())
+}
+
+fn visible_mover_poses(world: &AuthoritativeWorldState) -> Vec<MoverPose> {
+    world
+        .movers
+        .iter()
+        .filter(|(entity, _)| {
+            world.movers.contains_key(*entity)
+                && world
+                    .visibility
+                    .get(&u16::try_from(**entity).unwrap_or(u16::MAX))
+                    != Some(&false)
+        })
+        .map(|(_, mover)| *mover)
+        .collect()
 }
 
 fn apply_local_player_prediction(
@@ -1931,14 +2126,16 @@ impl ClientConn<Active> {
         };
         let role = role_from_world(&active.world, active.camera);
         active.effects.view_rewritten |= active.prediction.set_role_and_report_view_rewrite(role);
-        let movers: Vec<MoverPose> = active.world.movers.values().cloned().collect();
+        let movers = visible_mover_poses(&active.world);
         let bsp_world = BspWorld::new(&active.content.map.bsp);
         let collision = MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &movers);
         let mut fresh_events = Vec::new();
         let mut records = Vec::new();
         let mut completed_ticks = 0_usize;
         let mut command_walk = walk;
-        if matches!(active.camera, SpectatorMode::Chase { .. }) {
+        if active.world.local_player.team == Team::Spectator
+            && matches!(active.camera, SpectatorMode::Chase { .. })
+        {
             command_walk = WalkCommand::default();
         }
         for index in 0..ticks {
@@ -1988,12 +2185,9 @@ impl ClientConn<Active> {
         output.events.ticks = output.events.ticks.saturating_add(ticks);
         output.events.movement.extend(fresh_events);
         if active.initial_visibility_pending {
-            output.events.visibility.extend(
-                active
-                    .world
-                    .visibility
-                    .iter()
-                    .map(|(index, visible)| (usize::from(*index), *visible)),
+            append_presented_visibility(
+                &mut output.events.visibility,
+                &active.presented_visibility,
             );
             active.initial_visibility_pending = false;
         }
@@ -2011,15 +2205,21 @@ impl ClientConn<Active> {
             .unwrap_or_else(|| active.world.players.values().cloned().collect());
         let mut players: Vec<SessionPlayer> = players_wire
             .iter()
-            .map(|player| SessionPlayer {
-                slot: usize::from(player.slot.as_u8()),
-                name: player.name.clone(),
-                team: player.team,
-                origin: player.origin,
-                yaw: player.yaw,
-                pitch: player.pitch,
-                alive: player.alive,
-                is_local: player.slot.as_u8() == active.spec.local_slot.as_u8(),
+            .filter_map(|player| {
+                let pose = player.pose.as_ref()?;
+                Some(SessionPlayer {
+                    slot: usize::from(player.slot.as_u8()),
+                    name: player
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("PLAYER {}", player.slot.as_u8())),
+                    team: player.team,
+                    origin: pose.origin,
+                    yaw: pose.yaw,
+                    pitch: pose.pitch,
+                    alive: player.alive,
+                    is_local: player.slot.as_u8() == active.spec.local_slot.as_u8(),
+                })
             })
             .collect();
         if !players.iter().any(|player| player.is_local) {
@@ -2037,7 +2237,9 @@ impl ClientConn<Active> {
         }
         let mut counts = (0_usize, 0_usize);
         let mut alive_counts = (0_i32, 0_i32);
-        for player in &players {
+        let mut has_local = false;
+        for player in active.world.players.values() {
+            has_local |= player.slot == active.spec.local_slot;
             match player.team {
                 Team::Alpha => {
                     counts.0 += 1;
@@ -2054,28 +2256,42 @@ impl ClientConn<Active> {
                 Team::Spectator => {}
             }
         }
+        if !has_local {
+            match local.team {
+                Team::Alpha => {
+                    counts.0 += 1;
+                    alive_counts.0 += i32::from(local.alive);
+                }
+                Team::Beta => {
+                    counts.1 += 1;
+                    alive_counts.1 += i32::from(local.alive);
+                }
+                Team::Spectator => {}
+            }
+        }
         let local_slot = usize::from(active.spec.local_slot.as_u8());
         let chase = match active.camera {
             SpectatorMode::Chase { target } => active
                 .world
                 .players
                 .get(&(target as u8))
-                .filter(|player| player.alive),
+                .filter(|player| player.alive && player.pose.is_some()),
             SpectatorMode::FreeFly => None,
         };
         let (predicted_eye, predicted_angles) = active.prediction.view();
         let (eye, view_angles, velocity, health, armor, alive, inventory) = if let Some(target) =
             chase
         {
-            let eye = target.origin + Vec3::new(0.0, 0.0, 30.0);
+            let pose = target.pose.as_ref().expect("chase target has a pose");
+            let eye = pose.origin + Vec3::new(0.0, 0.0, 30.0);
             (
                 eye.to_array(),
-                [target.pitch, target.yaw, 0.0],
-                target.velocity,
-                i32::from(target.health),
-                i32::from(target.armor),
+                [pose.pitch, pose.yaw, 0.0],
+                pose.velocity,
+                i32::from(pose.health),
+                i32::from(pose.armor),
                 target.alive,
-                target.inventory.clone(),
+                pose.inventory.as_ref().cloned(),
             )
         } else if local.team == Team::Spectator && matches!(active.camera, SpectatorMode::FreeFly) {
             (
@@ -2095,7 +2311,7 @@ impl ClientConn<Active> {
                 i32::from(local.health),
                 i32::from(local.armor),
                 local.alive,
-                local.inventory.clone(),
+                local.inventory.as_ref().cloned(),
             )
         };
         if let Some(local_player) = players.iter_mut().find(|player| player.is_local) {
@@ -2116,9 +2332,22 @@ impl ClientConn<Active> {
         let projectiles = interpolated
             .map(|p| p.projectiles.clone())
             .unwrap_or_else(|| active.world.projectiles.values().cloned().collect());
-        let movers = interpolated
-            .map(|p| p.movers.clone())
-            .unwrap_or_else(|| active.world.movers.values().cloned().collect());
+        let movers = match interpolated {
+            Some(p) => p
+                .movers
+                .iter()
+                .copied()
+                .filter(|mover| {
+                    active.world.movers.contains_key(&mover.entity)
+                        && active
+                            .world
+                            .visibility
+                            .get(&u16::try_from(mover.entity).unwrap_or(u16::MAX))
+                            != Some(&false)
+                })
+                .collect(),
+            None => visible_mover_poses(&active.world),
+        };
         let dynamic_models = active
             .world
             .dynamic_models
@@ -2248,26 +2477,28 @@ impl ClientConn<Active> {
             .world
             .players
             .values()
-            .map(|p| NetPlayerView {
-                slot: p.slot.as_u8(),
-                is_bot: p.is_bot,
-                is_carrier: p.is_carrier,
-                firing_laser: p.firing_laser,
-                teleport_seq: p.teleport_seq,
-                velocity: p.velocity,
-                health: p.health,
-                armor: p.armor,
-                inventory: p.inventory.clone(),
+            .filter_map(|p| {
+                let pose = p.pose.as_ref()?;
+                Some(NetPlayerView {
+                    slot: p.slot.as_u8(),
+                    is_bot: p.is_bot,
+                    is_carrier: p.is_carrier,
+                    firing_laser: pose.firing_laser,
+                    teleport_seq: p.teleport_seq,
+                    velocity: pose.velocity,
+                    health: pose.health,
+                    armor: pose.armor,
+                    inventory: pose.inventory.as_ref().cloned(),
+                })
             })
             .collect()
     }
     /// Returns complete current entity visibility, not only the latest delta.
     pub fn visibility(&self) -> Vec<(usize, bool)> {
         self.state
-            .world
-            .visibility
+            .presented_visibility
             .iter()
-            .map(|(index, visible)| (usize::from(*index), *visible))
+            .map(|(index, (visible, _, _))| (usize::from(*index), *visible))
             .collect()
     }
     /// Loaded, server-verified map.
@@ -2286,7 +2517,7 @@ impl ClientConn<Active> {
         maxs: Vec3,
         end: Vec3,
     ) -> qf_sim::movement::pmove::PmTrace {
-        let movers: Vec<MoverPose> = self.state.world.movers.values().cloned().collect();
+        let movers = visible_mover_poses(&self.state.world);
         let bsp_world = BspWorld::new(&self.state.content.map.bsp);
         MoverWorld::new(&bsp_world, self.state.content.map.bsp.as_ref(), &movers).trace(
             start,
@@ -2666,6 +2897,235 @@ mod tests {
     use qf_sim::movement::walk::WalkCommand;
     use std::num::NonZeroU32;
 
+    #[test]
+    fn preloaded_unicode_loose_map_matches_server_name_and_entry() {
+        struct FixtureFile {
+            path: std::path::PathBuf,
+            directory: std::path::PathBuf,
+        }
+
+        impl Drop for FixtureFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = std::fs::remove_dir(&self.directory);
+            }
+        }
+
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(format!("round5-unicode-map-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let file = FixtureFile {
+            path: directory.join("Ärena.bsp"),
+            directory,
+        };
+        let entities = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 0\"\n}\n\0";
+        let mut model = Vec::new();
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            model.extend_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..4 {
+            model.extend_from_slice(&0_i32.to_le_bytes());
+        }
+        let mut lumps = vec![Vec::<u8>::new(); 18];
+        lumps[0] = entities.to_vec();
+        lumps[7] = model;
+        let header_len = 8 + 18 * 8;
+        let mut bytes = b"IBSP".to_vec();
+        bytes.extend_from_slice(&46_i32.to_le_bytes());
+        let mut body = Vec::new();
+        for lump in lumps {
+            let offset = header_len + body.len();
+            bytes.extend_from_slice(&(offset as i32).to_le_bytes());
+            bytes.extend_from_slice(&(lump.len() as i32).to_le_bytes());
+            body.extend_from_slice(&lump);
+        }
+        bytes.extend_from_slice(&body);
+        std::fs::write(&file.path, bytes).unwrap();
+
+        let map = LoadedMap::load(&file.path, None).unwrap();
+        assert_eq!(map.identity.name, "Ärena");
+
+        let token = SessionToken(NonZeroU32::new(19).unwrap());
+        let client_id = ClientId(NonZeroU32::new(4).unwrap());
+        let spec = ServerContentSpec {
+            spawn_count: SpawnCount(NonZeroU32::new(1).unwrap()),
+            gametype: GametypeWire::Freeplay,
+            flags: qf_protocol::ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+            map_name: "ärena".into(),
+            map_entry: "maps/ärena.bsp".into(),
+            map_sha256: map.identity.sha256,
+            content_manifest: Vec::new(),
+            content_http_url: None,
+            server_info: Vec::new(),
+            max_clients: 8,
+            local_slot: SlotId::new(2).unwrap(),
+            options_schema: Vec::new(),
+        };
+
+        let result = verify_server_content(&spec, client_id, token, AssetManager::new(), Some(map));
+        assert!(result.is_ok(), "verification failed: {:?}", result.err());
+    }
+
+    #[test]
+    fn preloaded_greek_final_sigma_loose_map_matches_server_name_and_entry() {
+        struct FixtureFile {
+            path: std::path::PathBuf,
+            directory: std::path::PathBuf,
+        }
+
+        impl Drop for FixtureFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = std::fs::remove_dir(&self.directory);
+            }
+        }
+
+        let directory = std::env::current_dir().unwrap().join(format!(
+            "round5-greek-final-sigma-map-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let file = FixtureFile {
+            path: directory.join("ΟΣ.bsp"),
+            directory,
+        };
+        let entities = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 0\"\n}\n\0";
+        let mut model = Vec::new();
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            model.extend_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..4 {
+            model.extend_from_slice(&0_i32.to_le_bytes());
+        }
+        let mut lumps = vec![Vec::<u8>::new(); 18];
+        lumps[0] = entities.to_vec();
+        lumps[7] = model;
+        let header_len = 8 + 18 * 8;
+        let mut bytes = b"IBSP".to_vec();
+        bytes.extend_from_slice(&46_i32.to_le_bytes());
+        let mut body = Vec::new();
+        for lump in lumps {
+            let offset = header_len + body.len();
+            bytes.extend_from_slice(&(offset as i32).to_le_bytes());
+            bytes.extend_from_slice(&(lump.len() as i32).to_le_bytes());
+            body.extend_from_slice(&lump);
+        }
+        bytes.extend_from_slice(&body);
+        std::fs::write(&file.path, bytes).unwrap();
+
+        let map = LoadedMap::load(&file.path, None).unwrap();
+        assert_eq!(map.identity.name, "ΟΣ");
+        assert_eq!(map.identity.entry, "maps/ΟΣ.bsp");
+
+        let token = SessionToken(NonZeroU32::new(19).unwrap());
+        let client_id = ClientId(NonZeroU32::new(4).unwrap());
+        let spec = ServerContentSpec {
+            spawn_count: SpawnCount(NonZeroU32::new(1).unwrap()),
+            gametype: GametypeWire::Freeplay,
+            flags: qf_protocol::ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+            map_name: "οσ".into(),
+            map_entry: "maps/οσ.bsp".into(),
+            map_sha256: map.identity.sha256,
+            content_manifest: Vec::new(),
+            server_info: Vec::new(),
+            content_http_url: None,
+            max_clients: 8,
+            local_slot: SlotId::new(2).unwrap(),
+            options_schema: Vec::new(),
+        };
+
+        let mut mismatched_name = LoadedMap::load(&file.path, None).unwrap();
+        mismatched_name.identity.name = "οσ".to_owned();
+        assert!(!map_matches_server_spec(&mismatched_name, &spec));
+        let mismatch_result = verify_server_content(
+            &spec,
+            client_id,
+            token,
+            AssetManager::new(),
+            Some(mismatched_name),
+        );
+        assert!(matches!(
+            mismatch_result,
+            Err(ContentError::MapHashMismatch)
+        ));
+
+        let result = verify_server_content(&spec, client_id, token, AssetManager::new(), Some(map));
+        assert!(result.is_ok(), "verification failed: {:?}", result.err());
+    }
+
+    #[test]
+    fn altered_map_identity_name_is_rejected() {
+        let mut active = snapshot_fixture();
+        active.state.content.map.identity.name.push_str("-altered");
+        let map = &active.state.content.map;
+        let spec = &active.state.spec;
+        assert!(!map_matches_server_spec(map, spec));
+    }
+
+    #[test]
+    fn loaded_map_must_match_the_server_entry_and_bsp_digest() {
+        let active = snapshot_fixture();
+        let loaded = &active.state.content.map;
+        let spec = &active.state.spec;
+        assert!(map_matches_server_spec(loaded, spec));
+
+        let mut wrong_digest = spec.clone();
+        wrong_digest.map_sha256[0] ^= 1;
+        assert!(!map_matches_server_spec(loaded, &wrong_digest));
+
+        let mut wrong_entry = spec.clone();
+        wrong_entry.map_entry.push_str("-other");
+        assert!(!map_matches_server_spec(loaded, &wrong_entry));
+
+        let mut case_variant = spec.clone();
+        case_variant.map_name = case_variant.map_name.to_ascii_uppercase();
+        case_variant.map_entry = format!(
+            "\\{}\\{}.BSP",
+            case_variant
+                .map_entry
+                .split('/')
+                .next()
+                .unwrap()
+                .to_ascii_uppercase(),
+            case_variant
+                .map_entry
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .trim_end_matches(".bsp")
+        );
+        assert!(map_matches_server_spec(loaded, &case_variant));
+    }
+    #[test]
+    fn visible_mover_poses_require_membership_and_visible_authority() {
+        let mut world = snapshot_fixture().state.world;
+        let mover = MoverPose {
+            entity: 7,
+            model: 1,
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            angles: Vec3::ZERO,
+        };
+        world.movers.insert(7, mover);
+
+        assert_eq!(visible_mover_poses(&world), vec![mover]);
+
+        world.visibility.insert(7, false);
+        assert!(visible_mover_poses(&world).is_empty());
+
+        world.visibility.insert(7, true);
+        world.movers.clear();
+        assert!(visible_mover_poses(&world).is_empty());
+    }
+
     #[derive(Clone, Copy)]
     struct OpenWorld;
 
@@ -2754,10 +3214,11 @@ mod tests {
             health: 100,
             armor: 0,
             can_shoot: true,
+            movement_locked: false,
             is_ready: false,
             can_ready: false,
             teleport_seq: 0,
-            inventory: None,
+            inventory: qf_protocol::InventoryWire::Absent,
         };
         let world = AuthoritativeWorldState {
             spawn_count: spec.spawn_count,
@@ -2771,6 +3232,7 @@ mod tests {
             dynamic_models: BTreeMap::new(),
             gametype_hud: None,
         };
+        let presented_visibility = initial_presented_visibility(&world);
         ClientConn {
             state: Active {
                 core: established_core(token, MonoTime::ZERO),
@@ -2797,6 +3259,7 @@ mod tests {
                 local_tick: 0,
                 camera: SpectatorMode::FreeFly,
                 initial_visibility_pending: false,
+                presented_visibility,
             },
         }
     }
@@ -2809,10 +3272,11 @@ mod tests {
             health: 100,
             armor: 0,
             can_shoot: true,
+            movement_locked: false,
             is_ready: false,
             can_ready: false,
             teleport_seq: 0,
-            inventory: None,
+            inventory: qf_protocol::InventoryWire::Absent,
         };
         let mut prediction = ClientPrediction::new(
             &snapshot,
@@ -2921,10 +3385,11 @@ mod tests {
             health: 100,
             armor: 0,
             can_shoot: true,
+            movement_locked: false,
             is_ready: false,
             can_ready: false,
             teleport_seq: 0,
-            inventory: None,
+            inventory: qf_protocol::InventoryWire::Absent,
         };
         let mut prediction = ClientPrediction::new(
             &snapshot,
@@ -3091,10 +3556,11 @@ mod tests {
                 health: 100,
                 armor: 0,
                 can_shoot: true,
+                movement_locked: false,
                 is_ready: false,
                 can_ready: false,
                 teleport_seq: 0,
-                inventory: None,
+                inventory: qf_protocol::InventoryWire::Absent,
             };
             conn.state.world.local_player = local_player.clone();
             conn.state.prediction = ClientPrediction::new(
@@ -3353,9 +3819,284 @@ mod tests {
         }
     }
 
+    fn pickup_event(pickup: u16, visible: bool) -> NetGameEvent {
+        let event = if visible {
+            qf_sim::combat::pickups::PickupEvent::Respawned {
+                pickup: usize::from(pickup),
+                item: qf_sim::combat::ItemId(0),
+            }
+        } else {
+            qf_sim::combat::pickups::PickupEvent::PickedUp {
+                pickup: usize::from(pickup),
+                item: qf_sim::combat::ItemId(0),
+                player: 0,
+            }
+        };
+        NetGameEvent::Pickup {
+            event,
+            origin: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn pickup_visibility_reconciles_queued_snapshots_by_tick() {
+        let mut presented = BTreeMap::from([(5, (true, 10, true))]);
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            11,
+            &mut presented,
+            true,
+        );
+        reconcile_presented_visibility(
+            &mut output.events.visibility,
+            &mut presented,
+            &BTreeMap::from([(5, true)]),
+            12,
+            true,
+        );
+
+        assert_eq!(output.events.visibility, vec![(5, false), (5, true)]);
+        assert_eq!(presented.get(&5), Some(&(true, 12, true)));
+
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            12,
+            &mut presented,
+            true,
+        );
+        assert_eq!(output.events.visibility, vec![(5, false), (5, true)]);
+        assert_eq!(output.events.pickup_events.len(), 2);
+        assert_eq!(output.events.pickup_sounds.len(), 2);
+
+        let mut initial_visibility = Vec::new();
+        append_presented_visibility(&mut initial_visibility, &presented);
+        assert_eq!(initial_visibility, vec![(5, true)]);
+    }
+
+    #[test]
+    fn pickup_visibility_accepts_equal_snapshot_ticks_and_suppresses_redundant_events() {
+        let mut presented = BTreeMap::from([(5, (false, 10, true))]);
+        let mut visibility = Vec::new();
+        reconcile_presented_visibility(
+            &mut visibility,
+            &mut presented,
+            &BTreeMap::from([(5, true)]),
+            10,
+            true,
+        );
+        assert_eq!(visibility, vec![(5, true)]);
+        assert_eq!(presented.get(&5), Some(&(true, 10, true)));
+
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            11,
+            &mut presented,
+            true,
+        );
+        assert_eq!(output.events.visibility, Vec::new());
+        assert_eq!(presented.get(&5), Some(&(true, 11, false)));
+        assert_eq!(output.events.pickup_events.len(), 1);
+        assert_eq!(output.events.pickup_sounds.len(), 1);
+    }
+
+    #[test]
+    fn pickup_event_before_first_snapshot_tracks_initial_visibility() {
+        let mut presented = BTreeMap::new();
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            11,
+            &mut presented,
+            false,
+        );
+        assert_eq!(output.events.visibility, Vec::new());
+        assert_eq!(presented.get(&5), Some(&(false, 11, false)));
+
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            12,
+            &mut presented,
+            false,
+        );
+        assert_eq!(output.events.visibility, Vec::new());
+        assert_eq!(presented.get(&5), Some(&(true, 12, false)));
+        assert_eq!(output.events.pickup_events.len(), 2);
+        assert_eq!(output.events.pickup_sounds.len(), 2);
+        let mut initial_visibility = Vec::new();
+        append_presented_visibility(&mut initial_visibility, &presented);
+        assert_eq!(initial_visibility, vec![(5, true)]);
+    }
+
+    #[test]
+    fn early_pickup_visibility_survives_older_snapshot_then_is_corrected() {
+        let mut presented = BTreeMap::from([(5, (true, 10, true))]);
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            12,
+            &mut presented,
+            true,
+        );
+        reconcile_presented_visibility(
+            &mut output.events.visibility,
+            &mut presented,
+            &BTreeMap::from([(5, true)]),
+            11,
+            true,
+        );
+        assert_eq!(presented.get(&5), Some(&(false, 12, false)));
+        assert_eq!(output.events.visibility, vec![(5, false)]);
+
+        reconcile_presented_visibility(
+            &mut output.events.visibility,
+            &mut presented,
+            &BTreeMap::from([(5, true)]),
+            13,
+            true,
+        );
+        assert_eq!(presented.get(&5), Some(&(true, 13, true)));
+        assert_eq!(output.events.visibility, vec![(5, false), (5, true)]);
+    }
+
+    #[test]
+    fn same_tick_pickups_cannot_overwrite_snapshot_before_them() {
+        let mut presented = BTreeMap::from([(5, (false, 10, true))]);
+        let mut output = SessionStepOutput::default();
+
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            10,
+            &mut presented,
+            true,
+        );
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            10,
+            &mut presented,
+            true,
+        );
+
+        assert_eq!(presented.get(&5), Some(&(false, 10, true)));
+        assert_eq!(output.events.visibility, Vec::new());
+    }
+
+    #[test]
+    fn ordered_same_tick_pickups_continue_then_snapshot_after_them_is_authoritative() {
+        let mut presented = BTreeMap::new();
+        let mut output = SessionStepOutput::default();
+
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            10,
+            &mut presented,
+            true,
+        );
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            10,
+            &mut presented,
+            true,
+        );
+
+        assert_eq!(presented.get(&5), Some(&(false, 10, false)));
+        reconcile_presented_visibility(
+            &mut output.events.visibility,
+            &mut presented,
+            &BTreeMap::from([(5, true)]),
+            10,
+            true,
+        );
+
+        assert_eq!(presented.get(&5), Some(&(true, 10, true)));
+        assert_eq!(
+            output.events.visibility,
+            vec![(5, true), (5, false), (5, true)]
+        );
+    }
+
+    #[test]
+    fn pickup_visibility_uses_strict_wrapping_tick_order() {
+        let mut presented = BTreeMap::from([(5, (true, u32::MAX - 1, true))]);
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            u32::MAX,
+            &mut presented,
+            true,
+        );
+        apply_net_event(
+            &mut output,
+            pickup_event(5, true),
+            0,
+            0,
+            &mut presented,
+            true,
+        );
+        apply_net_event(
+            &mut output,
+            pickup_event(5, false),
+            0,
+            u32::MAX,
+            &mut presented,
+            true,
+        );
+
+        assert_eq!(presented.get(&5), Some(&(true, 0, false)));
+        assert_eq!(output.events.visibility, vec![(5, false), (5, true)]);
+        assert_eq!(output.events.pickup_events.len(), 3);
+        assert_eq!(output.events.pickup_sounds.len(), 3);
+    }
+
+    #[test]
+    fn projected_loadout_preserves_order_of_primary_weapons() {
+        let schema = [qf_protocol::GametypeOptionDef {
+            id: "primary".into(),
+            label: "Primary".into(),
+            command: "primary".into(),
+            kind: qf_protocol::OptionKind::MultiSelect { count: 2 },
+            choices: Vec::new(),
+        }];
+        for pair in [
+            ["rl", "lg"],
+            ["lg", "rl"],
+            ["rl", "eb"],
+            ["eb", "rl"],
+            ["lg", "eb"],
+            ["eb", "lg"],
+        ] {
+            let values = BTreeMap::from([("primary".into(), format!("{} {}", pair[0], pair[1]))]);
+            assert_eq!(project_loadout(&schema, &values).primary, pair);
+        }
+    }
+
     #[test]
     fn broadcast_teleport_trigger_does_not_claim_a_local_camera_rewrite() {
         let mut output = SessionStepOutput::default();
+        let mut presented_visibility = BTreeMap::new();
         apply_net_event(
             &mut output,
             NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::Teleport {
@@ -3367,6 +4108,9 @@ mod tests {
                 velocity: Vec3::ZERO,
             }),
             0,
+            0,
+            &mut presented_visibility,
+            true,
         );
         assert!(!output.view_rewritten);
         assert_eq!(output.events.triggers.len(), 1);

@@ -1,6 +1,7 @@
 //! Deterministic interpolation of fully materialized authoritative snapshots.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use qf_protocol::{MonoTime, PlayerRosterEntry};
@@ -56,6 +57,22 @@ impl SnapshotInterpolator {
             }
         }
 
+        for entry in &mut self.history {
+            for (&slot, player) in &mut entry.world.players {
+                if world
+                    .players
+                    .get(&slot)
+                    .is_none_or(|current| current.pose.is_none())
+                {
+                    player.pose = None;
+                }
+            }
+            entry.world.movers.retain(|&entity, _| {
+                let lump = u16::try_from(entity).unwrap_or(u16::MAX);
+                world.movers.contains_key(&entity) && world.visibility.get(&lump) != Some(&false)
+            });
+        }
+
         self.history.push(HistoryEntry {
             arrival: now,
             world: world.clone(),
@@ -75,46 +92,43 @@ impl SnapshotInterpolator {
 
         let render_time = MonoTime(now.0.saturating_sub(self.interpolation_delay()));
         let anchor = self.history.first()?;
+        let newest = self.history.last()?;
 
-        if self.history.len() == 1 {
+        let mut sampled = if self.history.len() == 1 {
             if render_time.0 < anchor.arrival.0 {
                 return None;
             }
             let elapsed = render_time.0.saturating_sub(anchor.arrival.0);
-            return Some(sample_at_or_after(
-                &anchor.world,
-                elapsed,
-                self.snapshot_interval(),
-            ));
-        }
+            sample_at_or_after(&anchor.world, elapsed, self.snapshot_interval())
+        } else {
+            let oldest_virtual = tick_time(anchor, anchor);
+            let newest_virtual = tick_time(anchor, newest);
 
-        let oldest_virtual = tick_time(anchor, anchor);
-        let newest = self.history.last()?;
-        let newest_virtual = tick_time(anchor, newest);
-
-        if render_time.0 < oldest_virtual.0 {
-            return None;
-        }
-        if render_time.0 >= newest_virtual.0 {
-            let elapsed = render_time.0.saturating_sub(newest_virtual.0);
-            return Some(sample_at_or_after(
-                &newest.world,
-                elapsed,
-                self.snapshot_interval(),
-            ));
-        }
-
-        for pair in self.history.windows(2) {
-            let older = &pair[0];
-            let newer = &pair[1];
-            let older_virtual = tick_time(anchor, older);
-            let newer_virtual = tick_time(anchor, newer);
-            if render_time.0 >= older_virtual.0 && render_time.0 < newer_virtual.0 {
-                let t = fraction(render_time.0, older_virtual.0, newer_virtual.0);
-                return Some(interpolate_world(&older.world, &newer.world, t));
+            if render_time.0 < oldest_virtual.0 {
+                return None;
             }
-        }
-        None
+            if render_time.0 >= newest_virtual.0 {
+                let elapsed = render_time.0.saturating_sub(newest_virtual.0);
+                sample_at_or_after(&newest.world, elapsed, self.snapshot_interval())
+            } else {
+                let mut sample = None;
+                for pair in self.history.windows(2) {
+                    let older = &pair[0];
+                    let newer = &pair[1];
+                    let older_virtual = tick_time(anchor, older);
+                    let newer_virtual = tick_time(anchor, newer);
+                    if render_time.0 >= older_virtual.0 && render_time.0 < newer_virtual.0 {
+                        let t = fraction(render_time.0, older_virtual.0, newer_virtual.0);
+                        sample = Some(interpolate_world(&older.world, &newer.world, t));
+                        break;
+                    }
+                }
+                sample?
+            }
+        };
+
+        self.filter_to_latest_authority(&mut sampled, anchor, newest, render_time);
+        Some(sampled)
     }
 
     /// Drops all retained snapshots.
@@ -141,6 +155,47 @@ impl SnapshotInterpolator {
         }
         let half_millis = (nominal.as_millis() / 2).clamp(16, 24);
         Duration::from_millis(half_millis as u64)
+    }
+
+    fn filter_to_latest_authority(
+        &self,
+        sampled: &mut InterpolatedWorld,
+        anchor: &HistoryEntry,
+        newest: &HistoryEntry,
+        render_time: MonoTime,
+    ) {
+        let mut player_segment_starts = BTreeMap::new();
+        for (&slot, player) in &newest.world.players {
+            if player.pose.is_none() {
+                continue;
+            }
+
+            let mut segment_start = tick_time(anchor, newest);
+            for entry in self.history.iter().rev() {
+                if entry
+                    .world
+                    .players
+                    .get(&slot)
+                    .is_some_and(|player| player.pose.is_some())
+                {
+                    segment_start = tick_time(anchor, entry);
+                } else {
+                    break;
+                }
+            }
+            player_segment_starts.insert(slot, segment_start);
+        }
+
+        sampled.players.retain(|player| {
+            player_segment_starts
+                .get(&player.slot.as_u8())
+                .is_some_and(|segment_start| render_time.0 >= segment_start.0)
+        });
+        sampled.movers.retain(|mover| {
+            let lump = u16::try_from(mover.entity).unwrap_or(u16::MAX);
+            newest.world.movers.contains_key(&mover.entity)
+                && newest.world.visibility.get(&lump) != Some(&false)
+        });
     }
 }
 
@@ -224,10 +279,16 @@ fn interpolate_world(
                     continue;
                 }
                 let mut player = new_player.clone();
-                player.origin = lerp_vec3(old_player.origin, new_player.origin, t);
-                player.velocity = lerp_vec3(old_player.velocity, new_player.velocity, t);
-                player.pitch = old_player.pitch + (new_player.pitch - old_player.pitch) * t;
-                player.yaw = interpolate_angle_component(old_player.yaw, new_player.yaw, t);
+                let (Some(old_pose), Some(new_pose)) = (&old_player.pose, &new_player.pose) else {
+                    players.push(player);
+                    continue;
+                };
+                if let Some(pose) = &mut player.pose {
+                    pose.origin = lerp_vec3(old_pose.origin, new_pose.origin, t);
+                    pose.velocity = lerp_vec3(old_pose.velocity, new_pose.velocity, t);
+                    pose.pitch = old_pose.pitch + (new_pose.pitch - old_pose.pitch) * t;
+                    pose.yaw = interpolate_angle_component(old_pose.yaw, new_pose.yaw, t);
+                }
                 players.push(player);
             }
         }
@@ -361,7 +422,7 @@ fn sample_at_or_after(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qf_protocol::{LocalPlayerSnap, SlotId, SpawnCount};
+    use qf_protocol::{LocalPlayerSnap, PlayerRosterPose, SlotId, SpawnCount};
     use qf_sim::combat::{Inventory, Team, WeaponId};
     use qf_sim::movement::pmove::PmoveState;
     use std::collections::BTreeMap;
@@ -380,10 +441,11 @@ mod tests {
             health: 100,
             armor: 50,
             can_shoot: true,
+            movement_locked: false,
             is_ready: true,
             can_ready: true,
             teleport_seq: 0,
-            inventory: Some(Inventory::default()),
+            inventory: qf_protocol::InventoryWire::Present(Inventory::default()),
         }
     }
 
@@ -405,24 +467,25 @@ mod tests {
     fn player(slot: u8, origin: qf_math::Vec3, yaw: f32, teleport_seq: u8) -> PlayerRosterEntry {
         PlayerRosterEntry {
             slot: SlotId::new(slot).unwrap(),
-            name: format!("p{slot}"),
+            name: Some(format!("p{slot}")),
             is_bot: false,
             team: Team::Alpha,
             alive: true,
             ready: true,
             is_carrier: false,
-            firing_laser: false,
             teleport_seq,
-            origin,
-            velocity: qf_math::Vec3::ZERO,
-            yaw,
-            pitch: 0.0,
-            health: 100,
-            armor: 50,
-            inventory: Some(Inventory::default()),
+            pose: Some(PlayerRosterPose {
+                origin,
+                velocity: qf_math::Vec3::ZERO,
+                yaw,
+                pitch: 0.0,
+                firing_laser: false,
+                health: 100,
+                armor: 50,
+                inventory: qf_protocol::InventoryWire::Present(Inventory::default()),
+            }),
         }
     }
-
     fn projectile(id: u32, origin: qf_math::Vec3, velocity: qf_math::Vec3) -> Projectile {
         Projectile {
             id,
@@ -461,7 +524,7 @@ mod tests {
         interpolator.push(mt(150), &b);
 
         let sampled = interpolator.sample(mt(200)).unwrap();
-        let yaw = sampled.players[0].yaw;
+        let yaw = sampled.players[0].pose.as_ref().unwrap().yaw;
         assert!((yaw - 179.0).abs() < 1.0);
     }
 
@@ -478,10 +541,10 @@ mod tests {
 
         let sampled = interpolator.sample(mt(200)).unwrap();
         assert_eq!(
-            sampled.players[0].origin,
+            sampled.players[0].pose.as_ref().unwrap().origin,
             qf_math::Vec3::new(500.0, 0.0, 0.0)
         );
-        assert_eq!(sampled.players[0].yaw, 90.0);
+        assert_eq!(sampled.players[0].pose.as_ref().unwrap().yaw, 90.0);
     }
 
     #[test]
@@ -501,6 +564,204 @@ mod tests {
         interpolator.push(mt(200), &c);
         let sampled = interpolator.sample(mt(200)).unwrap();
         assert!(sampled.players.iter().any(|entry| entry.slot.as_u8() == 2));
+    }
+
+    #[test]
+    fn latest_pose_redaction_filters_bursty_historical_samples() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.players.insert(1, player(1, qf_math::Vec3::ZERO, 0.0, 0));
+        let mut b = world(106);
+        b.players
+            .insert(1, player(1, qf_math::Vec3::new(100.0, 0.0, 0.0), 0.0, 0));
+        let mut c = world(112);
+        let mut redacted = player(1, qf_math::Vec3::new(200.0, 0.0, 0.0), 0.0, 0);
+        redacted.pose = None;
+        c.players.insert(1, redacted);
+
+        for snapshot in [&a, &b, &c] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert!(interpolator.sample(mt(160)).unwrap().players.is_empty());
+    }
+
+    #[test]
+    fn reentry_after_redaction_does_not_interpolate_pre_redaction_pose() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.players.insert(1, player(1, qf_math::Vec3::ZERO, 0.0, 0));
+        let mut b = world(106);
+        b.players
+            .insert(1, player(1, qf_math::Vec3::new(100.0, 0.0, 0.0), 0.0, 0));
+        let mut c = world(112);
+        let mut redacted = player(1, qf_math::Vec3::new(200.0, 0.0, 0.0), 0.0, 0);
+        redacted.pose = None;
+        c.players.insert(1, redacted);
+        let mut d = world(118);
+        d.players
+            .insert(1, player(1, qf_math::Vec3::new(500.0, 0.0, 0.0), 90.0, 0));
+
+        for snapshot in [&a, &b, &c, &d] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert!(interpolator.sample(mt(160)).unwrap().players.is_empty());
+        let after_reentry = interpolator.sample(mt(280)).unwrap();
+        assert_eq!(after_reentry.players.len(), 1);
+        assert_eq!(
+            after_reentry.players[0].pose.as_ref().unwrap().origin,
+            qf_math::Vec3::new(500.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn mover_tombstone_filters_bursty_historical_samples() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::ZERO,
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        let mut b = world(106);
+        b.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(100.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        let c = world(112);
+
+        for snapshot in [&a, &b, &c] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert!(interpolator.sample(mt(160)).unwrap().movers.is_empty());
+    }
+
+    #[test]
+    fn mover_removal_purges_older_snapshots_in_four_snapshot_burst() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::ZERO,
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        let mut b = world(106);
+        b.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(100.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        let c = world(112);
+        let mut d = world(118);
+        d.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(500.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+
+        for snapshot in [&a, &b, &c, &d] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert_eq!(interpolator.history.len(), 4);
+        assert!(
+            interpolator.history[..3]
+                .iter()
+                .all(|entry| !entry.world.movers.contains_key(&3))
+        );
+        assert!(interpolator.sample(mt(160)).unwrap().movers.is_empty());
+        let after_reentry = interpolator.sample(mt(280)).unwrap();
+        assert_eq!(after_reentry.movers.len(), 1);
+        assert_eq!(
+            after_reentry.movers[0].origin,
+            qf_math::Vec3::new(500.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn reentered_mover_does_not_resurrect_pose_from_before_visibility_redaction() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::ZERO,
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        a.visibility.insert(3, true);
+        let mut b = world(106);
+        b.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(100.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        b.visibility.insert(3, true);
+        let mut c = world(112);
+        c.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(200.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        c.visibility.insert(3, false);
+        let mut d = world(118);
+        d.movers.insert(
+            3,
+            MoverPose {
+                entity: 3,
+                model: 1,
+                origin: qf_math::Vec3::new(500.0, 0.0, 0.0),
+                angles: qf_math::Vec3::ZERO,
+            },
+        );
+        d.visibility.insert(3, true);
+
+        for snapshot in [&a, &b, &c, &d] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert!(interpolator.history[0].world.movers.is_empty());
+        assert!(interpolator.history[1].world.movers.is_empty());
+        assert!(interpolator.sample(mt(160)).unwrap().movers.is_empty());
+        let after_reentry = interpolator.sample(mt(280)).unwrap();
+        assert_eq!(after_reentry.movers.len(), 1);
+        assert_eq!(
+            after_reentry.movers[0].origin,
+            qf_math::Vec3::new(500.0, 0.0, 0.0)
+        );
     }
 
     #[test]

@@ -267,6 +267,7 @@ mod tests {
                 health: 100,
                 armor: 0,
                 can_shoot: true,
+                movement_locked: false,
                 is_ready: false,
                 can_ready: true,
                 teleport_seq: 0,
