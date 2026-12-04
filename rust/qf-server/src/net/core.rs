@@ -354,12 +354,21 @@ impl Impl {
             self.next_tick = now.checked_add(SIM_STEP);
             return Ok(());
         };
-        while deadline.0 <= now.0 {
+        const MAX_CATCHUP_TICKS: usize = 8;
+        let mut stepped = 0;
+        while deadline.0 <= now.0 && stepped < MAX_CATCHUP_TICKS {
             self.step_game_tick()?;
             deadline = deadline
                 .checked_add(SIM_STEP)
                 .ok_or_else(|| ServerError::new("simulation clock overflow"))?;
             self.next_tick = Some(deadline);
+            stepped += 1;
+        }
+        if deadline.0 <= now.0 {
+            self.next_tick = Some(
+                now.checked_add(SIM_STEP)
+                    .ok_or_else(|| ServerError::new("simulation clock overflow"))?,
+            );
         }
         Ok(())
     }
@@ -928,7 +937,9 @@ impl Impl {
                 };
                 self.run_game_command(addr, slot, "join", args, true)?;
             }
-            C2SReliable::ToggleReady => self.run_game_command(addr, slot, "ready", "", true)?,
+            C2SReliable::ToggleReady => {
+                self.run_game_command(addr, slot, "toggleready", "", true)?
+            }
             C2SReliable::SetOption { command, args } => {
                 self.run_game_command(addr, slot, &command, &args, true)?
             }

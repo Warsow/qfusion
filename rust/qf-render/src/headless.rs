@@ -14,7 +14,7 @@ use std::sync::Arc;
 use qf_content::assets::{AssetManager, AssetReference};
 use qf_content::bsp::{Bsp, WorldMesh};
 use qf_sim::combat::Projectile;
-use qf_sim::entities::{EntityAssetRequirements, Gametype, MapEntities, MoverPose};
+use qf_sim::entities::{EntityAssetRequirements, MapEntities, MapSpawnFilter, MoverPose};
 
 use crate::DynamicLight;
 use crate::camera::{CameraView, begin_world_pass_with_timestamps, create_depth_view};
@@ -25,15 +25,22 @@ use crate::fx::FxRenderer;
 #[cfg(feature = "profile")]
 use crate::gpu_profile::GpuProfiler;
 use crate::map::RenderMapData;
+use crate::model::DynamicProp;
 use crate::overlay::OverlayRenderer;
 use crate::scene::{SceneFrame, SceneRenderer};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+fn bomb_spawn_filter() -> MapSpawnFilter {
+    let mut filter = MapSpawnFilter::new("bomb", true, false);
+    filter.max_players_in_team = 5;
+    filter
+}
+
 /// Simulation snapshot data needed to reproduce the scene for a HUD screenshot.
 ///
-/// Unlike [`crate::headless::screenshot`], which derives map entities for a gametype internally,
-/// [`crate::headless::screenshot_with_hud`] uses these exact mover poses and asset requirements.
+/// Unlike [`crate::headless::screenshot`], which derives map entities for a spawn policy internally,
+/// [`crate::headless::screenshot_with_hud`] uses these exact snapshot presentation fields.
 ///
 /// # Example
 /// ```
@@ -45,8 +52,12 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 ///     mover_poses: Vec::new(),
 ///     entity_assets: Vec::new(),
 ///     static_assets: Arc::<[AssetReference]>::from(Vec::new()),
+///     dynamic_props: Vec::new(),
+///     visibility: Vec::new(),
+///     projectiles: Vec::new(),
 /// };
 /// assert!(world.mover_poses.is_empty());
+/// assert!(world.projectiles.is_empty());
 /// ```
 pub struct ScreenshotWorld {
     /// Mover/submodel poses to build and animate in the screenshot scene.
@@ -55,6 +66,12 @@ pub struct ScreenshotWorld {
     pub entity_assets: Vec<EntityAssetRequirements>,
     /// Static model asset references to preload for the scene.
     pub static_assets: Arc<[AssetReference]>,
+    /// Owned dynamic model props retained from the simulation snapshot.
+    pub dynamic_props: Vec<DynamicProp>,
+    /// Full authoritative entity visibility retained from the simulation snapshot.
+    pub visibility: Vec<(usize, bool)>,
+    /// Owned in-flight projectiles retained from the simulation snapshot.
+    pub projectiles: Vec<Projectile>,
 }
 
 /// Renders a world-only PNG at the requested pixel size.
@@ -98,9 +115,9 @@ pub fn screenshot(
         &Fx::default(),
         dynamic_lights,
         if freeplay {
-            Gametype::free_for_all()
+            MapSpawnFilter::free_for_all()
         } else {
-            Gametype::bomb()
+            bomb_spawn_filter()
         },
         None,
         None,
@@ -145,7 +162,7 @@ pub fn screenshot_with_hud(
         &[],
         &Fx::default(),
         dynamic_lights,
-        Gametype::bomb(),
+        bomb_spawn_filter(),
         Some(world),
         Some((Arc::clone(&content), hud_canvas)),
     )
@@ -165,7 +182,7 @@ fn screenshot_scene_inner(
     projectiles: &[Projectile],
     fx: &Fx,
     dynamic_lights: &[DynamicLight],
-    gametype: Gametype,
+    spawn_filter: MapSpawnFilter,
     sim_snapshot: Option<ScreenshotWorld>,
     hud: Option<(Arc<AssetManager>, &Canvas)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -174,22 +191,30 @@ fn screenshot_scene_inner(
     let mut gpu_profile =
         GpuProfiler::new(&context.device, &context.queue, context.supported_features);
 
-    let (mover_poses, entity_assets, static_assets) = match sim_snapshot {
-        Some(snapshot) => (
-            snapshot.mover_poses,
-            snapshot.entity_assets,
-            snapshot.static_assets,
-        ),
-        None => {
-            let map_entities =
-                MapEntities::spawn_for_gametype(&bsp.parsed_entities, bsp, &gametype);
-            (
-                map_entities.mover_poses().to_vec(),
-                map_entities.entity_asset_requirements(),
-                map_entities.static_asset_references().unwrap_or_default(),
-            )
-        }
-    };
+    let (mover_poses, entity_assets, static_assets, dynamic_props, visibility, projectiles) =
+        match sim_snapshot {
+            Some(snapshot) => (
+                snapshot.mover_poses,
+                snapshot.entity_assets,
+                snapshot.static_assets,
+                snapshot.dynamic_props,
+                snapshot.visibility,
+                snapshot.projectiles,
+            ),
+            None => {
+                let map_entities =
+                    MapEntities::spawn_with_filter(&bsp.parsed_entities, bsp, &spawn_filter);
+                (
+                    map_entities.mover_poses().to_vec(),
+                    map_entities.entity_asset_requirements(),
+                    map_entities.static_asset_references().unwrap_or_default(),
+                    Vec::new(),
+                    Vec::new(),
+                    projectiles.to_vec(),
+                )
+            }
+        };
+
     let map = RenderMapData::from_bsp(bsp, mesh, &mover_poses);
     let mut scene = SceneRenderer::new(
         &context.device,
@@ -201,6 +226,8 @@ fn screenshot_scene_inner(
         &static_assets,
         true,
     )?;
+    scene.set_entities_visible(&visibility);
+    scene.set_dynamic_props(&context.device, &context.queue, content, &dynamic_props);
 
     let target = context.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("screenshot"),
@@ -226,7 +253,7 @@ fn screenshot_scene_inner(
         fov_x,
         zoom_time: 0,
     };
-    let mut frame = SceneFrame::new(camera, time, &mover_poses, projectiles, fx);
+    let mut frame = SceneFrame::new(camera, time, &mover_poses, &projectiles, fx);
     frame.dynamic_lights = dynamic_lights;
     let mut uploads = crate::upload::create_staging_belt(&context.device);
     let mut encoder = context.device.create_command_encoder(&Default::default());

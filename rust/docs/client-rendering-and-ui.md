@@ -1,37 +1,44 @@
 # Client Runtime, Rendering, and UI
 
-## Crate boundaries
+## Runtime boundary
 
-- `rust/qf-render/` owns GPU and presentation, with `world/`, `model/`, `fx/`, `canvas/`, `overlay/`, plus `renderer.rs`, `scene.rs`, `camera.rs`, `map.rs`, and `headless.rs`.
-- `rust/qf-client/` owns platform/application state. Its layout includes `session/local.rs`, `session/hud_sync.rs`, `hud/runtime/exec/`, `hud/runtime/env/`, `frame.rs`, `app_commands.rs`, plus `app.rs`, `main.rs`, `cli.rs`, `content.rs`, `command.rs`, `config/`, `input/`, `hud/`, `ui/`, `audio.rs`, and `screenshot.rs`.
-- `qf-render` has no `winit`, `qf-client`, or desktop UI dependency. `qf-client` remains the `winit`, filesystem, configuration, and audio integration shell.
+`qf-client` owns the `winit` window, input, `NetworkSession`, status UI, in-game menus, HUD, audio glue and screenshots. `qf-render` owns `wgpu` world/model/effect rendering and the Canvas/overlay passes. The client does not own a local gameplay simulation host: a local map launch manages a separate `qf-server` process; a remote launch supplies only `--connect`.
 
-## Five future-ready architectural seams
+## Two-stage renderer lifecycle
 
-1. **`ClientSession` multiplayer seam** — `session/mod.rs` provides `ClientSession`, `ActiveSession`, `SessionSnapshot`, and `SessionPlayer`. Freeplay and Bomb sessions share one backend-independent step contract; future `NetworkSession` code can add UDP prediction and snapshot reconciliation.
-2. **`ClientCommand` bus** — `command.rs` and `input/` route keyboard, mouse, menu, keybind, and recorder actions through `CommandQueue`. This is the future seam for console/cvar/Rhai commands and `+action` / `-action` bindings.
-3. **`LoadedMap` / `RenderMapData` `MapIr` seam** — `qf-client::content::LoadedMap` hides raw BSP/entity/lightgrid details. `qf-render::map::RenderMapData` supplies world meshes, submodels, and light/material access for a format-independent `MapIr::RenderAdapter`.
-4. **`SceneFrame` / `SceneRenderer` / `Frustum` seam** — `scene.rs` unifies world, model, and fx preparation/drawing. `camera.rs` provides `CameraView` and a future `Frustum` seam for PVS/culling, dynamic lights, viewweapons, and skeletal models.
-5. **`OverlayRenderer` / `HudController` / `UiManager` seam** — `qf-render::canvas` and `qf-render::overlay` provide 2D draw IR and 3D HUD passes. `qf-client::hud` owns Warsow layouts/presets/runtime state; `qf-client::ui` owns menus/editor modal state.
+The client opens a single surface and status-capable overlay before the network handshake is complete. While connecting, downloading, validating/loading the map or waiting for the first snapshot, it draws a status/error panel. After verified content and an authoritative baseline make the session Active, it attaches the BSP scene, HUD and audio to the existing renderer/surface. The initial scene visibility is applied before its first draw. Resize and scene attachment do not require a second surface.
 
-## Rendering pipeline
+Connection statuses include the endpoint, current PK3 download progress, map load, waiting for snapshot and visible errors. Escape cancels before activation; Enter/Escape exits an error screen. Closing the window and bounded trace exit shut down the network session and local child.
 
-`Renderer` (`qf-render/src/renderer.rs`) owns the window surface and frame submission. It asks `SceneRenderer` to prepare/draw world, model, and fx content, then uses `OverlayRenderer` for `Canvas` and optional overlay extensions.
+## World projection
 
-### 3D scene
+- Static map geometry and assets come from `LoadedMap` and the session's verified `AssetManager`.
+- Full snapshot visibility and subsequent deltas update entity visibility. Full bitsets cover the server's encoded range; candidate map entities beyond that range start hidden. A delta can reveal or hide an indexed entity.
+- Movers, projectiles, dynamic models and players use server snapshots/interpolation. Dynamic model skins are preserved.
+- Remote player and carrier props are projected only for living snapshot players with an authoritative pose. The roster decorates a pose; it cannot manufacture one. Redacted enemy poses do not render at `[0,0,0]`.
+- Remote laser beams use the visible player's pose plus replicated firing metadata and stop when that player becomes redacted or disappears. The local weapon retains its immediate local trace path.
+- Visibility updates change model visibility; mover geometry remains driven by authoritative mover poses.
 
-- `world/` batches BSP shaders, stage uniforms, reversed-Z depth, and skyboxes. Material and sky implementations are split into `world/material.rs` and `world/sky.rs`.
-- `model/` renders MD3 and baked IQM props. Loading, skins, GPU surfaces, `strip_extension`, `surface_looks`, and `tag_matrix` live in `model/mesh.rs`; `model/mod.rs` owns prop placement and `ModelRenderer`.
-- `fx/` owns CPU effect state and GPU effects. Stock projectile/hit/sprite/beam assets and math live in `fx/assets.rs`; state/update logic remains in `fx/mod.rs` and GPU upload/draw in `fx/render.rs`. Bomb explosion events also add a warm, 0.6-second render-only light; the four brightest active lights are applied to the BSP lightmap stage and lit model surfaces without entering simulation state.
+For custom gametypes, the server sends `GametypeWire::Custom` but does not send its arbitrary spawn filter. The client prepares a presentation-only candidate projection, defaults candidates to hidden and applies the server baseline/deltas. This is not a client simulation or gametype authority.
 
-### Overlay and headless output
+## HUD, menus and audio
 
-`canvas/` contains pixel-space draw primitives and typography. `overlay/` combines `HudModelPass` and `HudPass` over the scene. `HudController` in `qf-client` builds the same `Canvas` for live frames and `--screenshot`; `headless.rs` consumes it without a window.
+`HudController` builds the same Canvas for windowed and screenshot output. Server-provided gametype HUD data and option schema feed presentation; menu actions become network commands and values remain server-authoritative. See [menu inventory](./menu-ui-inventory.md).
 
-## Application and session flow
+The engine audio backend is implemented, and QFNP v2 carries typed sound events. The active client also initializes map-bound audio from verified content. However, custom gametype speaker/ambient initialization is not present in the server metadata; the client deliberately leaves those custom initial lists empty. Full authoritative custom ambient/loop behavior is therefore not claimed.
 
-`main.rs` is a thin binary entrypoint and `lib.rs` exposes testable client subsystems. `app.rs` routes winit events and redraw ticks while `session/` owns the active freeplay or Bomb session and fixed-tick accumulator. `input/router.rs` emits `InputState` updates and `ClientCommand`s, keeping UI and recorder state out of session-rule bypasses.
+## Screenshots
 
-## Configuration and screenshots
+`qf-client --screenshot FILE` has three relevant modes:
 
-`config/` owns shared config paths, HUD layout persistence, and keybind parsing. `content.rs` mounts game archives and returns `LoadedMap`. `screenshot.rs` builds a session and `Canvas`, then delegates PNG rendering to `qf_render::headless`. Repeatable `--shot-light x,y,z` arguments inject static full-intensity explosion lights for headless visual checks.
+1. Positional map + no `--hud`: direct headless world rendering; no network session or server process.
+2. Positional map + `--hud`: managed local server, verified network session, first active snapshot, then HUD/world rendering.
+3. `--connect HOST:PORT`: remote network screenshot, with optional HUD. Without `--hud`, an empty overlay is used; there is no local-map fallback.
+
+Network screenshots use the same visible-player/carrier projection, authoritative mover/projectile state and visibility inputs as the window renderer. They have bounded activation, Bomb-start and cleanup behavior.
+
+## Generation handling and known limits
+
+`ClientRenderer` keys attached map-bound scene state by server `spawn_count` and can replace a scene when a different generation becomes Active, while retaining the window surface. This only describes renderer-side capability: the current client phase machine does not accept a new `ServerData` during an already Active session, so live map changes have not been established.
+
+PVS/frustum culling, full skeletal player animation/viewweapons, all legacy QML screens and complete custom-gametype ambient authority are not implied by the implemented renderer.

@@ -3,7 +3,7 @@
 //! The primary loadout is one of three two-weapon combinations. Weapon order is meaningful
 //! and is preserved because the Bomb script selects the first weapon first.
 //! The secondary is a single weapon name. These values are mirrored between the
-//! local UI, this [`crate::session::Loadout`] value, and the game-host bomb script.
+//! local UI, this [`crate::session::Loadout`] value, and the authoritative Bomb option schema.
 
 /// Player-selected Bomb primary weapons, secondary weapon, and carrier preference.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,7 +46,7 @@ impl Loadout {
     /// The pair must contain two distinct supported weapon names. The returned
     /// string preserves their supplied order, such as `"lg rl"`.
     /// Invalid or repeated names return [`None`] and are not sent by
-    /// [`LocalGameSession::set_primary`](crate::session::LocalGameSession::set_primary).
+    /// the active network session.
     ///
     /// # Example
     ///

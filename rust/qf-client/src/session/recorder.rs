@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use qf_protocol::SpawnCount;
 use qf_sim::movement::pmove::PmoveState;
 use qf_sim::movement::walk::TickLogEntry;
 use qf_sim::recording::{MapIdentity, Recorder};
@@ -30,6 +31,7 @@ pub enum RecorderEvent {
 pub struct MovementRecorder {
     recorder: Option<Recorder>,
     path: Option<PathBuf>,
+    spawn_count: Option<SpawnCount>,
 }
 
 impl MovementRecorder {
@@ -70,6 +72,27 @@ impl MovementRecorder {
         initial: Option<PmoveState>,
         path: Option<PathBuf>,
     ) -> RecorderEvent {
+        self.start_with_generation(map, initial, path, None)
+    }
+
+    /// Starts a recording associated with the active server generation.
+    pub fn start_for_generation(
+        &mut self,
+        map: MapIdentity,
+        initial: Option<PmoveState>,
+        path: Option<PathBuf>,
+        spawn_count: SpawnCount,
+    ) -> RecorderEvent {
+        self.start_with_generation(map, initial, path, Some(spawn_count))
+    }
+
+    fn start_with_generation(
+        &mut self,
+        map: MapIdentity,
+        initial: Option<PmoveState>,
+        path: Option<PathBuf>,
+        spawn_count: Option<SpawnCount>,
+    ) -> RecorderEvent {
         let Some(initial) = initial else {
             return RecorderEvent::NeedWalkMode;
         };
@@ -81,6 +104,7 @@ impl MovementRecorder {
             &initial,
         ));
         self.path = Some(path.unwrap_or_else(default_recording_path));
+        self.spawn_count = spawn_count;
         RecorderEvent::Started
     }
 
@@ -97,6 +121,11 @@ impl MovementRecorder {
             .as_ref()
             .map(Recorder::tick_count)
             .unwrap_or(0)
+    }
+
+    /// Returns the server generation captured when this recording started.
+    pub fn spawn_count(&self) -> Option<SpawnCount> {
+        self.spawn_count
     }
 
     /// Starts a recording with a required initial Pmove state.
@@ -154,6 +183,7 @@ impl MovementRecorder {
     /// [`crate::session::RecorderEvent::Saved`]. A second stop attempt therefore fails as saved
     /// state was consumed.
     pub fn stop(&mut self) -> RecorderEvent {
+        self.spawn_count = None;
         let (Some(recorder), Some(path)) = (self.recorder.take(), self.path.take()) else {
             return RecorderEvent::SaveFailed;
         };
@@ -186,6 +216,7 @@ pub fn default_recording_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qf_sim::recording::Recording;
 
     #[test]
     fn needs_walk_state_before_starting() {
@@ -219,5 +250,97 @@ mod tests {
             path.extension().and_then(|extension| extension.to_str()),
             Some("qfrec")
         );
+    }
+
+    #[test]
+    fn started_recording_round_trips_the_complete_initial_pmove_state() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct RecordingFile(PathBuf);
+
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "qf-client-recording-test-{}-{}.qfrec",
+            std::process::id(),
+            NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _file = RecordingFile(path.clone());
+
+        let mut initial = PmoveState::new(qf_math::Vec3::new(1.25, -2.5, 64.75));
+        initial.velocity = qf_math::Vec3::new(321.5, -98.25, 17.75);
+        initial.flags =
+            qf_sim::movement::pmove::PMF_ON_GROUND | qf_sim::movement::pmove::PMF_DASHING;
+        initial.pm_time = 17;
+        initial.gravity = 925;
+        initial.delta_angles = [128, -256, 512];
+        initial.view_angles = qf_math::Vec3::new(-8.5, 147.25, 2.0);
+        initial.stats.features = 0x1234;
+        initial.stats.no_user_control = 2;
+        initial.stats.knockback = 3;
+        initial.stats.crouch_time = 4;
+        initial.stats.zoom_time = 5;
+        initial.stats.dash_time = 6;
+        initial.stats.wall_jump_time = 7;
+        initial.stats.no_auto_attack = 8;
+        initial.stats.stun = 9;
+        initial.stats.max_speed = 320;
+        initial.stats.jump_speed = 270;
+        initial.stats.dash_speed = 500;
+        initial.stats.forward_time = 11;
+        initial.stats.crouch_slide_time = 12;
+
+        let mut recorder = MovementRecorder::default();
+        assert_eq!(
+            recorder.start(
+                qf_sim::recording::MapIdentity::default(),
+                Some(initial),
+                Some(path.clone()),
+            ),
+            RecorderEvent::Started,
+        );
+        assert_eq!(recorder.path(), Some(&path));
+        assert_eq!(recorder.stop_recording(), RecorderEvent::Saved);
+
+        let text = std::fs::read_to_string(path).unwrap();
+        let recording = Recording::from_text(&text).unwrap();
+        assert_eq!(recording.initial.state, initial);
+    }
+
+    #[test]
+    fn generation_is_cleared_when_recording_stops() {
+        struct RecordingFile(PathBuf);
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut recorder = MovementRecorder::default();
+        let generation = SpawnCount(std::num::NonZeroU32::new(1).unwrap());
+        let path = std::env::temp_dir().join(format!(
+            "qf-client-generation-recording-{}-{}.qfrec",
+            std::process::id(),
+            NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _file = RecordingFile(path.clone());
+        assert_eq!(
+            recorder.start_for_generation(
+                MapIdentity::default(),
+                Some(PmoveState::new(qf_math::Vec3::new(1.0, 2.0, 3.0))),
+                Some(path),
+                generation,
+            ),
+            RecorderEvent::Started
+        );
+        assert_eq!(recorder.spawn_count(), Some(generation));
+        let _ = recorder.stop();
+        assert_eq!(recorder.spawn_count(), None);
     }
 }

@@ -262,9 +262,7 @@ pub struct Sim {
 impl Sim {
     /// Creates a fixed-tick simulation over `map`.
     ///
-    /// `seed` is written into the entity world's deterministic random resources. It also
-    /// retains no script RNG in the ECS; legacy script state is non-ECS scratch
-    /// and the simulation tick without sharing consumption state.
+    /// `seed` initializes the entity world's deterministic random resources.
     pub fn new(mut map: MapEntities, seed: u64) -> Self {
         map.set_seed(seed);
         Self {
@@ -402,40 +400,6 @@ impl Sim {
                     .map(|amount| (usize::from(slot), amount))
             })
             .collect()
-    }
-
-    /// Finds the first bomb-plant site overlapped or visible from `player_origin`.
-    ///
-    /// The result is the bomb-site lump index understood by the objective system. Returns
-    /// `None` when no sites exist or none satisfy the trigger and line-of-sight rules.
-    #[doc(hidden)]
-    #[doc(hidden)]
-    pub fn find_plant_site(
-        &self,
-        collision: &dyn PmoveWorld,
-        models: &dyn BrushModels,
-        player_origin: Vec3,
-    ) -> Option<usize> {
-        self.map.find_plant_site(collision, models, player_origin)
-    }
-
-    /// Returns player slots near the bomb in one team and collision-radius selection.
-    ///
-    /// `team` is the exact engine team index (`0` Alpha, `1` Beta, `2` Spectator), and
-    /// `radius` is in engine world units. Only alive registered players whose team index
-    /// matches `team` and are within `radius` of the bomb center are included. The result
-    /// is ordered by ascending slot. An empty vector is returned if the bomb or slot resources
-    /// do not exist.
-    #[doc(hidden)]
-    #[doc(hidden)]
-    pub fn players_near_bomb(
-        &self,
-        collision: &dyn PmoveWorld,
-        models: &dyn BrushModels,
-        team: i64,
-        radius: f32,
-    ) -> Vec<u8> {
-        self.map.players_near_bomb(collision, models, team, radius)
     }
 
     /// Applies `amount` of combat damage to the player at `slot`.

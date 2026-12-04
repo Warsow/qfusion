@@ -2190,7 +2190,6 @@ dependencies = [
  "profiling",
  "qf-audio",
  "qf-content",
- "qf-game",
  "qf-math",
  "qf-protocol",
  "qf-render",
@@ -2215,18 +2214,6 @@ dependencies = [
  "texture2ddecoder",
  "tracing",
  "zip",
-]
-
-[[package]]
-name = "qf-game"
-version = "0.1.0"
-dependencies = [
- "profiling",
- "qf-content",
- "qf-math",
- "qf-sim",
- "rhai",
- "tracing",
 ]
 
 [[package]]

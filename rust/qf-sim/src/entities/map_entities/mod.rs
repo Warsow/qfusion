@@ -10,14 +10,13 @@ use super::hash;
 use super::logic;
 use super::schedule;
 use super::{
-    BrushModels, Gametype, MapSpawnFilter, MoverPose, Occupant, PushedPlayer, SpawnWarning,
-    TriggerEvent, Victim, movers, players, spawn,
+    BrushModels, MapSpawnFilter, MoverPose, Occupant, PushedPlayer, SpawnWarning, TriggerEvent,
+    Victim, movers, players, spawn,
 };
 use crate::combat::{DamageCause, DamageRequest};
 use crate::movement::pmove::PmoveWorld;
 
 mod assets_audio;
-mod objectives_api;
 mod players_api;
 mod replication_api;
 mod timers_api;
@@ -30,16 +29,6 @@ mod timers_api;
 /// Use [`Self::spawn`] for the default policy or [`Self::spawn_with_filter`] to apply a transient [`MapSpawnFilter`].
 pub struct MapEntities {
     pub(super) world: World,
-    #[doc(hidden)]
-    pub(super) bomb_objective: Option<super::BombObjectiveState>,
-    #[doc(hidden)]
-    pub(super) bomb_sites: BTreeMap<u8, super::BombSiteSpec>,
-    #[doc(hidden)]
-    pub(super) script_rng: crate::rng::Rng,
-    #[doc(hidden)]
-    pub(super) hud_state: BTreeMap<usize, BTreeMap<String, crate::value::Value>>,
-    #[doc(hidden)]
-    pub(super) legacy_timer_id: u32,
     pub(super) warnings: Vec<SpawnWarning>,
     pub(super) unsupported: BTreeMap<String, usize>,
     pub(super) speaker_warnings: Vec<crate::sound::SpeakerWarning>,
@@ -75,28 +64,12 @@ impl MapEntities {
         Self::from_spawned(spawn::spawn_all(entities, models, filter))
     }
 
-    /// Temporary game compatibility bridge; it retains no mode state in ECS.
-    #[doc(hidden)]
-    pub fn spawn_for_gametype<M: BrushModels + ?Sized>(
-        entities: &[Entity],
-        models: &M,
-        gametype: &Gametype,
-    ) -> Self {
-        let filter = MapSpawnFilter::from(gametype);
-        Self::from_spawned(spawn::spawn_all(entities, models, &filter))
-    }
-
     fn from_spawned(spawned: spawn::Spawned) -> Self {
         Self {
             world: spawned.world,
             warnings: spawned.warnings,
             unsupported: spawned.unsupported,
             speaker_warnings: spawned.speaker_warnings,
-            bomb_objective: None,
-            bomb_sites: BTreeMap::new(),
-            script_rng: crate::rng::Rng::new(0),
-            hud_state: BTreeMap::new(),
-            legacy_timer_id: 0,
         }
     }
     /// Returns the current level gravity in legacy world units per second squared.
@@ -115,23 +88,12 @@ impl MapEntities {
         self.world.resource::<Level>().tick
     }
 
-    /// Sets the match seed used by tick/purpose streams and the hidden script compatibility bridge.
+    /// Sets the seed used by deterministic tick/purpose streams.
     ///
     /// [`Self::rng_stream`] derives a substream from this seed; changing the seed
-    /// therefore affects subsequent draws from the stream API and legacy script bridge.
+    /// therefore affects subsequent draws from the stream API.
     pub fn set_seed(&mut self, seed: u64) {
         self.world.resource_mut::<components::SimRng>().seed = seed;
-        self.script_rng = crate::rng::Rng::new(seed);
-    }
-
-    /// Advances the scripted gametype RNG and returns an integer in `0..count`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `count` is zero.
-    #[doc(hidden)]
-    pub fn script_rng_below(&mut self, count: usize) -> usize {
-        self.script_rng.below(count)
     }
 
     /// Deterministic generator for `(current tick, purpose)`; independent of any

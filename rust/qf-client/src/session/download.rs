@@ -605,6 +605,8 @@ pub struct PackDownloadWorker {
     cancel_state: Arc<CancelState>,
 
     progress: mpsc::Receiver<DownloadProgress>,
+
+    cancel_fallback_consumed: bool,
 }
 
 impl PackDownloadWorker {
@@ -648,10 +650,15 @@ impl PackDownloadWorker {
         Ok(Self {
             cancel_state,
             progress: progress_rx,
+            cancel_fallback_consumed: false,
         })
     }
 
     pub fn poll(&mut self) -> DownloadPoll {
+        if self.cancel_fallback_consumed {
+            return DownloadPoll::Failed(DownloadError::TerminalResultConsumed);
+        }
+
         match self.cancel_state.state.try_lock() {
             Ok(mut state) => {
                 if let Some(poll) = state.terminal.clone() {
@@ -662,8 +669,17 @@ impl PackDownloadWorker {
                     state.consumed = true;
                     return poll;
                 }
+                if self.cancel_state.is_cancelled() {
+                    self.cancel_fallback_consumed = true;
+                    return DownloadPoll::Failed(DownloadError::Canceled);
+                }
             }
-            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::WouldBlock) => {
+                if self.cancel_state.is_cancelled() {
+                    self.cancel_fallback_consumed = true;
+                    return DownloadPoll::Failed(DownloadError::Canceled);
+                }
+            }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut state = poisoned.into_inner();
                 if let Some(poll) = state.terminal.clone() {
@@ -672,6 +688,10 @@ impl PackDownloadWorker {
                     }
                     state.consumed = true;
                     return poll;
+                }
+                if self.cancel_state.is_cancelled() {
+                    self.cancel_fallback_consumed = true;
+                    return DownloadPoll::Failed(DownloadError::Canceled);
                 }
             }
         }
@@ -2051,6 +2071,7 @@ mod tests {
         let mut worker = PackDownloadWorker {
             cancel_state: Arc::clone(&cancel),
             progress,
+            cancel_fallback_consumed: false,
         };
 
         let publisher_cancel = Arc::clone(&cancel);
@@ -2178,6 +2199,7 @@ mod tests {
         let mut worker = PackDownloadWorker {
             cancel_state: Arc::clone(&cancel),
             progress,
+            cancel_fallback_consumed: false,
         };
         let poll_start = std::time::Instant::now();
         assert!(matches!(worker.poll(), DownloadPoll::Pending(_)));

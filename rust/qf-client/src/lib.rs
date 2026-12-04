@@ -1,37 +1,33 @@
-//! QFusion's native game client.
+//! QFusion's native network client.
 //!
-//! `qf-client` owns the windowed application loop, command-line parsing, local simulation
-//! session, input and configuration, audio, rendering orchestration, and in-game UI.  It
-//! separates the pieces that outlive a frame:
+//! `qf-client` owns the windowed application loop, command-line parsing, network session,
+//! input and configuration, audio, rendering orchestration, and in-game UI. It separates the
+//! pieces that outlive a frame:
 //!
 //! - [`crate::cli`] translates process arguments into a [`crate::cli::CliOptions`] run request.
 //! - [`crate::content`] reads BSP or PK3 maps and mounts Warsow content packs.
-//! - [`crate::session`] advances the local or spectated simulation.
-//! - [`crate::input`] converts Winit keyboard, pointer, and mouse-wheel events into held state and
-//!   [`crate::command::ClientCommand`] values.
+//! - [`crate::session`] owns the network-authoritative session and its local-server child.
+//! - [`crate::input`] converts Winit events into held state and client commands.
 //! - [`crate::config`] resolves user configuration paths and parses key bindings.
 //! - [`crate::ui`] contains menu and HUD-layout-editor state drawn through the renderer's canvas.
-//! - [`crate::audio`] bridges simulation events to the audio system.
+//! - [`crate::audio`] bridges authoritative network events to the audio system.
 //! - [`crate::telemetry`] initializes console and optional Chrome tracing.
-//! - [`crate::app`] ties the window, renderer, map, session, input, HUD, UI, and effects together.
+//! - [`crate::app`] ties the window, renderer, session, input, HUD, UI, and effects together.
 //!
 //! # Lifecycle
 //!
-//! The executable first parses trace options, initializes tracing, and parses the normal CLI
-//! options. Local runs load a BSP or PK3 map, optionally render a headless screenshot, or
-//! create a [`crate::session::LocalGameSession`] and hand it to [`crate::app::App`]. Remote
-//! connection options currently produce a clear not-yet-wired error before map loading.
-//! For local runs, Winit creates the
-//! native window and renderer when the event loop resumes, then each redraw advances the
-//! simulation, updates audio and effects, synchronizes the HUD, builds a canvas, and renders a
-//! scene.  Window close and event-loop exit stop recording and release event-loop resources.
+//! The executable parses tracing and CLI options, then either loads a local BSP/PK3 and starts a
+//! managed `qf-server`, or connects directly to a remote server. Both paths construct a
+//! [`crate::session::net::NetworkSession`]. The client verifies server content before entering
+//! the active phase; active state, visibility, and player poses come from authoritative network
+//! snapshots. Window close and event-loop exit shut down the network session and local child.
 //!
 //! # Units
 //!
-//! Frame and elapsed values use [`std::time::Duration`].  Audio and HUD timestamps use
-//! floating-point seconds.  View angles are engine pitch/yaw/roll values in degrees.  Canvas,
+//! Frame and elapsed values use [`std::time::Duration`]. Audio and HUD timestamps use
+//! floating-point seconds. View angles are engine pitch/yaw/roll values in degrees. Canvas,
 //! cursor, and menu coordinates are screen pixels; DPI scaling is carried separately by
-//! [`qf_render::canvas::Screen::scale`].  The units are not converted automatically.
+//! [`qf_render::canvas::Screen::scale`].
 //!
 //! # Examples
 //!
@@ -80,6 +76,8 @@ pub mod app_commands;
 pub mod audio;
 /// Command-line parsing and option data for the executable.
 pub mod cli;
+/// One-surface renderer with deferred network-scene attachment.
+pub mod client_renderer;
 /// Input contexts, queued commands, and loadout/team choices.
 pub mod command;
 /// User key binding and configuration-path support.
@@ -94,12 +92,16 @@ pub mod hud;
 pub mod input;
 /// Headless screenshot generation.
 pub mod screenshot;
-/// Local and active game-session lifecycle.
+/// Network session, content verification, and recording.
 pub mod session;
+/// Local/remote network-only session construction.
+pub mod session_factory;
 /// Console logging and optional profiling trace setup.
 pub mod telemetry;
 /// Menus and the legacy HUD layout editor.
 pub mod ui;
+/// Snapshot-to-scene dynamic prop and player projection.
+pub mod world_props;
 
 /// Re-export of the canvas font module used by both the HUD and UI.
 pub use qf_render::canvas::font;

@@ -85,11 +85,6 @@ fn churned(lump: &[Entity]) -> MapEntities {
     let spawned = spawn::spawn_all_into(world, lump, &Models, &MapSpawnFilter::free_for_all());
     MapEntities {
         world: spawned.world,
-        bomb_objective: None,
-        bomb_sites: std::collections::BTreeMap::new(),
-        script_rng: crate::rng::Rng::new(0),
-        hud_state: std::collections::BTreeMap::new(),
-        legacy_timer_id: 0,
         warnings: spawned.warnings,
         unsupported: spawned.unsupported,
         speaker_warnings: spawned.speaker_warnings,

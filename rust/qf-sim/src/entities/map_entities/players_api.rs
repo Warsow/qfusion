@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use qf_math::{Vec3, ViewAngles};
 
 use super::MapEntities;
@@ -15,7 +13,6 @@ use crate::entities::{
 use crate::movement::player::StepError;
 use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent, TouchContext};
 use crate::movement::walk::{TickOutcome, WalkCommand, WalkPlayer};
-use crate::value::Value;
 
 impl MapEntities {
     /// Inserts or replaces the walking state for `slot`.
@@ -455,32 +452,6 @@ impl MapEntities {
             .collect()
     }
 
-    /// Temporary bomb compatibility wrapper over the generic spatial LOS query.
-    #[doc(hidden)]
-    pub fn players_near_bomb(
-        &self,
-        collision: &dyn PmoveWorld,
-        models: &dyn BrushModels,
-        team: i64,
-        radius: f32,
-    ) -> Vec<u8> {
-        let Some(bomb) = self.bomb_objective.as_ref() else {
-            return Vec::new();
-        };
-        let team = match team {
-            0 => Some(crate::combat::player::Team::Alpha),
-            1 => Some(crate::combat::player::Team::Beta),
-            2 => Some(crate::combat::player::Team::Spectator),
-            _ => return Vec::new(),
-        };
-        self.players_in_los_radius(
-            collision,
-            models,
-            bomb.origin + Vec3::new(0.0, 0.0, 8.0),
-            radius,
-            team,
-        )
-    }
     /// Counts registered roster slots; sparse gaps are not counted.
     pub fn player_count(&self) -> usize {
         players::player_count(&self.world)
@@ -489,7 +460,7 @@ impl MapEntities {
     /// Adds a roster-only player on `team` and returns its stable slot.
     ///
     /// Roster insertion chooses the lowest unoccupied slot from 0 through 63.
-    /// The new entry is alive only if the caller later updates its gametype
+    /// The new entry is alive only if the caller later updates its mode
     /// state; Alpha and Beta entries created here start dead.
     ///
     /// # Panics
@@ -556,7 +527,7 @@ impl MapEntities {
         result
     }
 
-    /// Reports whether movement input is locked by the gametype.
+    /// Reports whether movement input is locked by the active mode rules.
     ///
     /// If roster resources are absent, this reports `false`.
     pub fn movement_locked(&self) -> bool {
@@ -565,31 +536,12 @@ impl MapEntities {
 
     /// Locks or unlocks player movement input for the ECS schedule.
     ///
-    /// This changes the gametype-facing movement resource without changing
+    /// This changes the mode-rule movement resource without changing
     /// player positions or noclip state.
     pub fn set_movement_locked(&mut self, locked: bool) {
         if !self.world.contains_resource::<players::MovementLock>() {
             self.init_roster();
         }
         players::set_movement_lock(&mut self.world, locked);
-    }
-    /// Publishes a complete set of free-form HUD values for `slot`.
-    ///
-    /// Values replace the slot's previous map; gametype code owns the key names.
-    #[doc(hidden)]
-    pub fn publish_hud(&mut self, slot: usize, values: BTreeMap<String, Value>) {
-        self.hud_state.insert(slot, values);
-    }
-
-    /// Removes HUD values for every player slot.
-    #[doc(hidden)]
-    pub fn clear_hud(&mut self) {
-        self.hud_state.clear();
-    }
-
-    /// Returns the HUD value map for `slot`, or `None` if it has no published values.
-    #[doc(hidden)]
-    pub fn hud(&self, slot: usize) -> Option<&BTreeMap<String, Value>> {
-        self.hud_state.get(&slot)
     }
 }

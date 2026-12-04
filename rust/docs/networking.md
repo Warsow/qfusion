@@ -1,104 +1,77 @@
-# Networking Architecture and Protocol Plan
+# Networking and QFNP v2
 
-The Rust port defines a **new custom UDP protocol** rather than interoperating with legacy Qfusion / Warsow network traffic. This allows clean packet framing, typed ECS snapshot/delta serialization, and modern prediction/reconciliation without inheriting legacy wire quirks.
+## Implemented topology
 
----
+`qf-protocol` is the bounded Sans-I/O contract; `qf-server` owns UDP sockets and authoritative match execution; `qf-client` owns a nonblocking UDP socket and a `NetworkSession`. Local play starts a `qf-server` child on loopback. `qf-client --connect HOST:PORT` connects to an already-running server. Both paths use the same handshake and activation flow; the client never embeds the server host.
 
-## Target Multiplayer Architecture
+The protocol is new and custom; it is not compatible with legacy Qfusion/Warsow packets.
 
-### Initial Multiplayer Scope
+## Timing and state
 
-- **Mode & map**: **Bomb and Defuse** first, validated initially on `wbomb1` before expanding the official map pool.
-- **Topology**: Headless, authoritative **Linux dedicated server** first (listen servers deferred).
-- **Discovery & identity**: Direct IP / hostname connect with accountless player names and optional server passwords; server browsers, matchmaking, accounts, and external anti-cheat are out of scope for the initial release.
-- **Tick & snapshot rates**: Fixed **125 Hz** (8 ms) server simulation tick and a **125 Hz** target snapshot rate, configured and measured independently so snapshot frequency can be tuned without altering physics.
+- **Simulation:** fixed 125 Hz (8 ms) in the server.
+- **Snapshots:** default 125 Hz, independently configured by `qf-server --snapshot-hz` (valid 1–125 Hz).
+- **Commands:** bounded batches of up to four user commands with sequence acknowledgement and retransmission/redundancy support in the session driver.
+- **Snapshots:** full baselines and acknowledged-baseline deltas carry local-player state, roster, movers, projectiles, dynamic models, gametype HUD values and visibility. Missing-baseline recovery requests a full snapshot.
+- **Presentation:** the client predicts local movement and reconciles acknowledgements; remote poses are interpolated. A roster entry with no pose is explicitly non-renderable, not an origin position.
 
-### Authority, Prediction, and Lag Compensation
+## QFNP v2 wire envelope
 
-```mermaid
-flowchart LR
-  subgraph Client["qf-client"]
-    IN["Sample WalkCommand + PlayerInput (125 Hz)"]
-    PRED["Local Prediction Sub-schedule (pmove + touches + movers)"]
-    INTERP["Remote Entity Interpolation"]
-  end
+The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 
-  subgraph Server["Dedicated Server (Authoritative)"]
-    AUTH["GameHost + Sim (125 Hz Schedule + Rhai Rules)"]
-    HIST["Pose History Ring Buffer (<= 75 ms Rewind)"]
-    SNAP["Snapshot & Delta Encoder"]
-  end
+| Property | Value |
+|---|---:|
+| Magic / version | `QFNP` / 2 |
+| Header | 28 bytes |
+| Maximum UDP datagram | 1,200 bytes including header |
+| Maximum payload | 1,172 bytes |
+| User-command batch | 1–4 commands |
+| Snapshot fragments | At most 4 datagrams |
+| Reliable message | At most 65,536 bytes |
 
-  IN -->|"Unreliable sequenced UserCmd batch"| AUTH
-  IN --> PRED
-  AUTH --> HIST
-  HIST -.->|"Hitscan rewind"| AUTH
-  AUTH --> SNAP
-  SNAP -->|"Unreliable delta/full Snapshots + acked cmd seq"| PRED
-  SNAP --> INTERP
+Integers and floating-point bit patterns use big-endian wire order. Decoders reject unknown tags, invalid UTF-8, trailing bytes, malformed lengths and invalid values. The crate provides codecs and deterministic session logic, not sockets or cryptographic authentication.
+
+Reliable messages include server/map/content metadata and gametype option schema, option status, server prints and typed gameplay events. Snapshot state is bounded and may use a `CMP1`-qualified delta-body encoding. Entity visibility is a full bitset on a full snapshot and an indexed change list on deltas; visibility indices not included by the server are not implicitly visible.
+
+## Server and client commands
+
+The following `qf-server --help` output was checked from the existing built executable in this worktree. The server requires `<MAP>` (raw BSP or PK3). Key options include `--bind` (default `0.0.0.0:27960`), `--entry`, repeatable `--game-dir`, `--gametype bomb|freeplay`, `--gametype-script`, `--bots 0..63`, `--enemy`, `--bot-script`, `--max-clients 1..64`, `--snapshot-hz 1..125`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`.
+
+A PK3 map is pure by default unless `--no-pure` is selected; `--pure` requires a PK3 input. In pure mode the server advertises the allowed pack set as required and constrains its VFS to that set. `--no-pure` does not mean “no map verification”: the selected map pack and map bytes are still checked by the client.
+
+Example dedicated server (built-in HTTP serving remains enabled):
+
+```powershell
+qf-server.exe 'C:\Warsow\basewsw\map_wbomb1.pk3' --game-dir 'C:\Warsow\basewsw' --bind 0.0.0.0:27960 --pure
 ```
 
-1. **Server authority**: Only the server executes `GameHost` Rhai hooks, weapon damage, objective timers, round transitions, and movement-limit validation.
-2. **Client-side prediction & reconciliation**:
-   - The client maintains a ring buffer of unacknowledged `(cmd_seq, WalkCommand)` inputs and predicts its own slot locally using the exact shared `pmove`, trigger-touch, and mover collision code in `qf-sim`.
-   - On receiving a server snapshot acknowledging `cmd_seq`, the client restores its authoritative player/mover state from the snapshot and replays buffered commands `> cmd_seq`. Deterministic `pmove` ensures zero visual correction under loss-free, unmodified movement.
-3. **Remote player & projectile interpolation**: Other players, movers, and projectiles render from an interpolation buffer between recent authoritative server snapshots rather than extrapolating rules client-side.
-4. **Hitscan lag compensation**: The server records a bounded per-tick player bounding-box history and rewinds target hitboxes to the shooter's estimated view time during `Weapons::step`, clamped to a hard maximum rewind window of **75 ms**.
+Then connect a client from another terminal:
 
-### Transport & Wire Principles
-
-- **MTU budget**: Every UDP datagram stays `<= 1200` bytes to prevent IP-layer fragmentation.
-- **Unreliable latest-wins state**: High-frequency `UserCmd` packets (carrying a small redundant window of recent unacknowledged commands to absorb single-packet drops) and `Snapshot` packets are sequenced and never retransmitted once superseded.
-- **Delta snapshots & baselines**: Snapshots delta-compress typed ECS components (`Slot` players, `Mover`s, `Shot` projectiles, `Bomb`/`BombSite` state, `HudState`) against the latest snapshot baseline acknowledged by that client, falling back to periodic or reconnect full baselines when ack history expires.
-- **Separate reliable control channel**: Low-frequency match events (connect/handshake, map/config strings, team/loadout commands, round announcements, disconnect) ride a lightweight sequenced reliable sub-channel inside the UDP session.
-- **Telemetry & impairment gates**: The server tracks per-client bandwidth, packet loss, snapshot byte size, and prediction-correction rates, validated under automated impairment tests up to **200 ms RTT** and **3% packet loss**.
-
----
-
-## Standalone Protocol Spike (`networking-poc`)
-
-`networking-poc/` is a self-contained crate (`qfusion-networking-poc`, binary `net-poc`) outside the main Cargo workspace that proves out datagram framing, wrap-safe sequence tracking, malformed-input hardening, and decoupled simulation/snapshot loops ahead of full `Sim` integration.
-
-### `QFNP` v1 Datagram Layout
-
-Every datagram carries one big-endian (network byte order) message capped at `1200` bytes (`HEADER_LEN = 16`):
-
-| Byte Offset | Size | Field |
-|---:|---:|---|
-| `0` | `4` | Magic bytes `QFNP` |
-| `4` | `1` | Protocol version (`1`) |
-| `5` | `1` | Message type (`1..=6`) |
-| `6` | `2` | Payload length in bytes (`u16`) |
-| `8` | `4` | Direction-local sequence number (`u32`, serial-number arithmetic) |
-| `12` | `4` | Sender tick number (`u32`) |
-| `16` | `N` | Message payload |
-
-| Type | ID | Payload | Purpose |
-|---|---:|---|---|
-| `HELLO` | `1` | `nonce: u64` | Client initiates handshake (`seq = 1`, `tick = 0`). |
-| `WELCOME` | `2` | `client_id: u32`, `nonce: u64` | Server binds peer address and echoes correlation `nonce`. |
-| `INPUT` | `3` | `move_x: i16`, `move_y: i16`, `buttons: u16` | Client input frame (`axes` validated in `-1000..=1000`, `buttons == 0`). |
-| `SNAPSHOT` | `4` | `client_id: u32`, `acknowledged_input: u32`, `x: i32`, `y: i32` | Authoritative server state + last processed input sequence. |
-| `DISCONNECT` | `5` | `client_id: u32` | Client requests session teardown. |
-| `DISCONNECTED` | `6` | `client_id: u32` | Server acknowledges clean session close. |
-
-Decoders reject truncated, oversized, bad-magic, bad-version, unknown-type, mismatched-length, out-of-range, stale-sequence, and wrong-peer packets without panicking or terminating the server.
-
-### Simulation Seam in the Spike
-
-`networking-poc/src/main.rs` interacts with state stepping solely through `networking_poc::simulation::{InputFrame, AuthoritativeState, step}` (currently a placeholder integer accumulator). Replacing this placeholder with `qf-game`'s `GameHost` / `qf-sim`'s `Sim`—feeding `WalkCommand` + `PlayerInput` at 125 Hz and encoding `SimView` + ECS components into snapshots—is the planned bridge into production multiplayer.
-
-### Running and Testing `networking-poc`
-
-From `networking-poc/`:
-
-```sh
-# Run the 11 protocol unit tests and local subprocess lifecycle integration test
-cargo test --all-targets
-
-# Terminal 1: start the headless server (independent sim and snapshot rates)
-cargo run -- server --bind 127.0.0.1:27960 --sim-hz 125 --snapshot-hz 60
-
-# Terminal 2: run the mock client for 1 second at 125 Hz input rate
-cargo run -- mock-client 127.0.0.1:27960 --duration-ms 1000 --input-hz 125 --move-x 1000
+```powershell
+qf-client.exe --connect 127.0.0.1:27960 --name Ada --game-dir 'C:\Warsow\basewsw'
 ```
+
+`qf-server --help` and `qf-swarm --help` are the CLI authority. `qf-client` requires exactly one positional map or `--connect`; its generated `--help` includes `--name`, `--password`, `--no-downloads`, `--team`, repeatable `--game-dir`, `--hud`, `--screenshot` and rendering/profiling flags. The executable parser is in `qf-client/src/cli.rs`.
+
+## HTTP content and pure VFS
+
+When the server has distributable PK3s, it starts its built-in HTTP content service unless `--no-http-content` is set. `--http-bind` selects its bind address (otherwise the UDP bind IP with an ephemeral port). The server binds each transfer to an active session and serves only indexed archives; `--content-base-url` advertises an external HTTP mirror instead of starting the built-in listener.
+
+The client accepts only safe `.pk3` manifest entries, checks file size and SHA-256, mounts verified packs, then verifies map name/entry and BSP SHA-256 before `Begin`. Downloads use the managed Qfusion cache; `--no-downloads` turns a missing required pack into a connection failure. Pure VFS lookup is limited to the server's allowed archive digests, so loose/unapproved overrides do not replace verified pure content.
+
+## Gametype options and bot seam
+
+`qf-protocol` carries `GametypeOptionDef` schemas (`Toggle`, `SingleSelect`, `MultiSelect`) and authoritative option values. Menus issue a `SetOption` command; displayed values update from server status rather than optimistic client state. A custom gametype's wire identity is its script-derived name, and its behavior remains server-authoritative.
+
+`--gametype-script` and `--bot-script` configure separate server-side sandbox hosts. The client CLI can request built-in local Bomb/Freeplay and bots, but it does not supply a custom script to the managed child. Run a separately configured `qf-server` for custom scripts, then connect with `--connect`.
+
+## Verification commands
+
+Use an isolated `CARGO_TARGET_DIR` and run Cargo commands serially when sharing a target directory:
+
+```powershell
+cargo test --locked -p qf-protocol
+cargo test --locked -p qf-server --test virtual_net --test live_udp --test http_content --test snapshot_consistency --test gametype_host --test gametype_sandbox --test bot_seam
+cargo test --locked -p qf-client
+```
+
+No latency-compensation, Internet-scale impairment, discovery, account or matchmaking guarantee is implied by these tests.

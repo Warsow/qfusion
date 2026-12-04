@@ -871,6 +871,7 @@ impl Impl {
         self.sim.remove_player(slot);
         self.unlocked_stats.remove(&slot);
         self.slots.remove(&slot);
+        self.unready_bots_without_active_human()?;
         Ok(())
     }
 
@@ -881,15 +882,76 @@ impl Impl {
         }
         let name = command.name;
         let mut args = command.args;
+        let is_bot = self
+            .slots
+            .get(&slot)
+            .is_some_and(|record| record.kind == SlotKind::Bot);
+        if is_bot
+            && (name.eq_ignore_ascii_case("ready") || name.eq_ignore_ascii_case("toggleready"))
+        {
+            let has_active_human = self.slots.iter().any(|(&human_slot, record)| {
+                record.kind == SlotKind::Human
+                    && self
+                        .sim
+                        .map()
+                        .get_player(usize::from(human_slot))
+                        .is_some_and(|player| matches!(player.team, Team::Alpha | Team::Beta))
+            });
+            if !has_active_human {
+                return Ok(false);
+            }
+        }
         if name == "join" && args.trim().eq_ignore_ascii_case("any") {
             let Some(team) = self.choose_any_team(slot) else {
                 return Ok(false);
             };
             args = if team == Team::Alpha { "alpha" } else { "beta" }.to_owned();
         }
-        self.with_gametype_access(None, false, move |program, context| {
+        let accepted = self.with_gametype_access(None, false, move |program, context| {
             program.on_command(context, slot, &name, &args)
-        })
+        })?;
+        if accepted && !is_bot {
+            self.unready_bots_without_active_human()?;
+        }
+        Ok(accepted)
+    }
+
+    fn unready_bots_without_active_human(&mut self) -> ServerResult<()> {
+        let has_active_human = self.slots.iter().any(|(&slot, record)| {
+            record.kind == SlotKind::Human
+                && self
+                    .sim
+                    .map()
+                    .get_player(usize::from(slot))
+                    .is_some_and(|player| matches!(player.team, Team::Alpha | Team::Beta))
+        });
+        if has_active_human {
+            return Ok(());
+        }
+
+        let bot_slots = self
+            .slots
+            .iter()
+            .filter_map(|(&slot, record)| (record.kind == SlotKind::Bot).then_some(slot))
+            .collect::<Vec<_>>();
+        for slot in bot_slots {
+            let hud = self.with_gametype_access_for(
+                Some(slot),
+                None,
+                true,
+                false,
+                |program, context| program.hud(context, slot),
+            )?;
+            if !hud_bool(&hud, "ready")
+                || !matches!(hud_string(&hud, "match_state"), "warmup" | "countdown")
+            {
+                continue;
+            }
+            let _ = self.with_gametype_access(None, false, |program, context| {
+                program.on_command(context, slot, "notready", "")
+            })?;
+        }
+        Ok(())
     }
 
     fn choose_any_team(&self, joining: u8) -> Option<Team> {
@@ -1091,7 +1153,7 @@ impl Impl {
                 "can_ready".into(),
                 ScriptValue::Bool(
                     !recipient.player.team.is_spectator()
-                        && hud_string(&values, "match_state") == "warmup",
+                        && matches!(hud_string(&values, "match_state"), "warmup" | "countdown"),
                 ),
             );
             snapshot
@@ -1431,7 +1493,10 @@ impl Impl {
             );
             let ready = hud_bool(&hud_values, "ready");
             let can_ready = !projection.player.team.is_spectator()
-                && hud_string(&hud_values, "match_state") == "warmup";
+                && matches!(
+                    hud_string(&hud_values, "match_state"),
+                    "warmup" | "countdown"
+                );
             let slot_id =
                 SlotId::new(slot).map_err(|_| ServerError::new("invalid published slot"))?;
             let health = wire_stat(projection.player.health);
@@ -1914,7 +1979,10 @@ impl Impl {
         values.insert("is_ready".into(), ScriptValue::Bool(hud_bool(hud, "ready")));
         values.insert(
             "can_ready".into(),
-            ScriptValue::Bool(!team.is_spectator() && hud_string(hud, "match_state") == "warmup"),
+            ScriptValue::Bool(
+                !team.is_spectator()
+                    && matches!(hud_string(hud, "match_state"), "warmup" | "countdown"),
+            ),
         );
         values.insert("inventory".into(), ScriptValue::Array(inventory));
         values.insert(

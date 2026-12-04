@@ -1,7 +1,7 @@
 name: rust-determinism
 
 # The simulation must be bit-identical across platforms. The golden state-hash checkpoints
-# in rust/qf-game/tests/bomb_synthetic.rs and the pmove trace harness (rust/qf-sim) fail on any drift.
+# in rust/qf-server/tests/bomb_synthetic.rs and the pmove trace harness (rust/qf-sim) fail on any drift.
 on:
   push:
     branches: [master]
@@ -22,4 +22,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p qf-sim --test pmove_traces
-      - run: cargo test -p qf-game --test bomb_synthetic --test game_host --test game_sandbox
+      - run: cargo test --locked -p qf-server --test bomb_synthetic --test gametype_host --test gametype_sandbox --test bot_seam
+      - run: cargo test --locked -p qf-protocol

@@ -643,7 +643,12 @@ fn encode_client_handshake(message: &HandshakeMsg) -> Vec<u8> {
     bytes[..len].to_vec()
 }
 
-fn bomb_server(defenders_near_site: bool, seed: u64, cheats: bool, bomb_timer: f32) -> VirtualNet {
+fn bomb_game(
+    defenders_near_site: bool,
+    seed: u64,
+    bomb_timer: f32,
+    countdown_seconds: f32,
+) -> ServerMatch {
     let site = Vec3::new(0.0, 0.0, 24.0);
     let defend = if defenders_near_site {
         vec![Vec3::new(50.0, 0.0, 24.0), Vec3::new(60.0, 0.0, 24.0)]
@@ -671,7 +676,7 @@ fn bomb_server(defenders_near_site: bool, seed: u64, cheats: bool, bomb_timer: f
         )
         .replace(
             "cvar_float(g, \"g_countdown_time\", 5.0)",
-            "cvar_float(g, \"g_countdown_time\", 0.016)",
+            &format!("cvar_float(g, \"g_countdown_time\", {countdown_seconds:.3})"),
         )
         .replace(
             "now - this.state_since >= 5000",
@@ -686,15 +691,28 @@ fn bomb_server(defenders_near_site: bool, seed: u64, cheats: bool, bomb_timer: f
             "now - this.state_since >= 16",
         );
     let models = world_models(false);
-    let game = test_match(
+    test_match(
         &fast_script,
         &entities,
         &models,
         common::SyntheticWorld::default(),
         seed,
-    );
+    )
+}
+
+fn bomb_server(defenders_near_site: bool, seed: u64, cheats: bool, bomb_timer: f32) -> VirtualNet {
+    bomb_server_with_countdown(defenders_near_site, seed, cheats, bomb_timer, 0.016)
+}
+
+fn bomb_server_with_countdown(
+    defenders_near_site: bool,
+    seed: u64,
+    cheats: bool,
+    bomb_timer: f32,
+    countdown_seconds: f32,
+) -> VirtualNet {
     VirtualNet::new(
-        game,
+        bomb_game(defenders_near_site, seed, bomb_timer, countdown_seconds),
         seed ^ 0xA55A,
         LossProfile::CLEAN,
         cheats,
@@ -741,6 +759,236 @@ fn add_two_by_two_bomb_clients(net: &mut VirtualNet) {
     }
     let first_slot = net.clients[0].slot.unwrap();
     net.wait_bomb(first_slot, 400, |hud| hud.match_state == "countdown");
+}
+
+const AUTO_READY_BOT: &str = r#"
+fn init_bot(b) { }
+fn tick_bot(b) {
+    if b.can_ready() { b.command("ready", ""); }
+}
+"#;
+
+#[test]
+fn bots_wait_for_an_active_human_before_readying_or_restarting_warmup() {
+    let seed = 0x000B_0701;
+    let mut game = bomb_game(false, seed, 0.08, 0.5);
+    let bot_slot = SlotId::new(0).unwrap();
+    game.add_bot(
+        bot_slot,
+        "auto-ready".into(),
+        Box::new(RhaiBotHost::compile(AUTO_READY_BOT).unwrap()),
+    )
+    .unwrap();
+    let mut net = VirtualNet::new(
+        game,
+        seed ^ 0xA55A,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Bomb,
+    );
+    net.wait_until(50, |net| net.core.game().published_tick() >= 20);
+    let bot_hud = net.bomb_hud(bot_slot).unwrap();
+    assert_eq!(bot_hud.match_state, "warmup");
+    assert!(!bot_hud.ready, "a bot cannot ready a bot-only match");
+
+    net.add_client(0, Team::Alpha, "last-human");
+    net.wait_for_clients(1);
+    net.wait_until(500, |net| {
+        net.bomb_hud(bot_slot).is_some_and(|hud| hud.ready)
+    });
+    assert_eq!(net.bomb_hud(bot_slot).unwrap().match_state, "warmup");
+
+    let human_slot = net.clients[0].slot.unwrap();
+    net.queue_reliable(0, C2SReliable::JoinTeam(TeamChoiceWire::Spectator));
+    net.wait_until(500, |net| {
+        net.core.game().frame(None).is_ok_and(|frame| {
+            frame
+                .locals
+                .iter()
+                .any(|(slot, local)| *slot == human_slot && local.team == Team::Spectator)
+        })
+    });
+    let spectator = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(slot, local)| (slot == human_slot).then_some(local))
+        .unwrap();
+    assert!(!spectator.can_ready);
+    let tick = net.core.game().published_tick();
+    net.wait_until(50, |net| net.core.game().published_tick() >= tick + 10);
+    assert_eq!(
+        net.bomb_hud(bot_slot).unwrap().match_state,
+        "warmup",
+        "the bot must not restart warmup after the last human spectates",
+    );
+    net.add_client(1, Team::Alpha, "countdown-human");
+    net.wait_until(500, |net| {
+        net.clients[1].slot.is_some_and(|slot| {
+            net.core.game().slot_kind(slot) == SlotKind::Human
+                && net.core.game().frame(None).is_ok_and(|frame| {
+                    frame
+                        .locals
+                        .iter()
+                        .any(|(local_slot, _)| *local_slot == slot)
+                })
+        })
+    });
+    let countdown_human = net.clients[1].slot.unwrap();
+    net.queue_reliable(1, C2SReliable::ToggleReady);
+    net.wait_bomb(bot_slot, 500, |hud| hud.match_state == "countdown");
+    net.disconnect(1);
+    net.wait_until(500, |net| {
+        net.core.game().slot_kind(countdown_human) == SlotKind::Empty
+    });
+    net.wait_bomb(bot_slot, 500, |hud| {
+        hud.match_state == "warmup" && !hud.ready
+    });
+
+    net.add_client(2, Team::Alpha, "replacement-human");
+    net.wait_until(500, |net| net.clients[2].slot.is_some());
+    net.wait_until(500, |net| {
+        net.bomb_hud(bot_slot).is_some_and(|hud| hud.ready)
+    });
+    net.queue_reliable(2, C2SReliable::ToggleReady);
+    net.wait_bomb(bot_slot, 500, |hud| hud.match_state == "countdown");
+}
+
+const AUTO_TOGGLE_READY_BOT: &str = r#"
+fn init_bot(b) { }
+fn tick_bot(b) {
+    if b.can_ready() && !b.is_ready() { b.command("toggleready", ""); }
+}
+"#;
+
+#[test]
+fn bot_toggle_ready_cannot_start_a_bot_only_match() {
+    let mut game = bomb_game(false, 0x000B_0704, 0.08, 0.016);
+    let bot_slot = SlotId::new(0).unwrap();
+    game.add_bot(
+        bot_slot,
+        "toggle-ready-bot".into(),
+        Box::new(RhaiBotHost::compile(AUTO_TOGGLE_READY_BOT).unwrap()),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        game.tick(&[]).unwrap();
+    }
+    let frame = game.frame(None).unwrap();
+    let hud = frame
+        .hud
+        .into_iter()
+        .find_map(|(slot, hud)| (slot == bot_slot).then_some(hud))
+        .unwrap();
+    let GametypeHudWire::Bomb(hud) = hud else {
+        panic!("expected bomb HUD")
+    };
+    assert_eq!(hud.match_state, "warmup");
+    assert!(!hud.ready);
+}
+
+#[test]
+fn client_toggle_ready_handles_countdown_and_rejects_spectators() {
+    let mut net = bomb_server_with_countdown(false, 0x000B_0702, false, 0.08, 5.0);
+    net.add_client(0, Team::Alpha, "ready-toggle");
+    net.wait_for_clients(1);
+    let slot = net.clients[0].slot.unwrap();
+    let local = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(candidate, local)| (candidate == slot).then_some(local))
+        .unwrap();
+    assert!(local.can_ready);
+    assert!(!local.is_ready);
+
+    net.queue_reliable(0, C2SReliable::ToggleReady);
+    net.wait_bomb(slot, 500, |hud| hud.match_state == "countdown" && hud.ready);
+    let during_countdown = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(candidate, local)| (candidate == slot).then_some(local))
+        .unwrap();
+    assert!(during_countdown.can_ready);
+    assert!(during_countdown.is_ready);
+
+    net.queue_reliable(0, C2SReliable::ToggleReady);
+    net.wait_bomb(slot, 500, |hud| hud.match_state == "warmup" && !hud.ready);
+    let warmup = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(candidate, local)| (candidate == slot).then_some(local))
+        .unwrap();
+    assert!(warmup.can_ready);
+
+    net.queue_reliable(0, C2SReliable::JoinTeam(TeamChoiceWire::Spectator));
+    net.wait_until(500, |net| {
+        net.core.game().frame(None).is_ok_and(|frame| {
+            frame
+                .locals
+                .iter()
+                .any(|(candidate, local)| *candidate == slot && local.team == Team::Spectator)
+        })
+    });
+    net.queue_reliable(0, C2SReliable::ToggleReady);
+    net.wait_until(500, |net| {
+        net.clients[0].reliable.iter().any(|message| {
+            matches!(
+                message,
+                S2CReliable::ServerPrint { kind: PrintKind::CommandError, text }
+                    if text.contains("game command was rejected")
+            )
+        })
+    });
+    let spectator = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(candidate, local)| (candidate == slot).then_some(local))
+        .unwrap();
+    assert!(!spectator.can_ready);
+    assert!(!spectator.is_ready);
+}
+
+#[test]
+fn admin_start_match_bypasses_bot_ready_gate() {
+    let mut game = bomb_game(false, 0x000B_0703, 0.08, 0.016);
+    let bot_slot = SlotId::new(0).unwrap();
+    game.add_bot(
+        bot_slot,
+        "admin-start-bot".into(),
+        Box::new(RhaiBotHost::compile(AUTO_READY_BOT).unwrap()),
+    )
+    .unwrap();
+    game.start_match().unwrap();
+    game.tick(&[]).unwrap();
+    let frame = game.frame(None).unwrap();
+    let hud = frame
+        .hud
+        .into_iter()
+        .find_map(|(slot, hud)| (slot == bot_slot).then_some(hud))
+        .unwrap();
+    let GametypeHudWire::Bomb(hud) = hud else {
+        panic!("expected bomb HUD")
+    };
+    assert_eq!(hud.match_state, "countdown");
 }
 
 #[test]
