@@ -1,7 +1,6 @@
 //! Deterministic interpolation of fully materialized authoritative snapshots.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use qf_protocol::{MonoTime, PlayerRosterEntry};
@@ -127,7 +126,7 @@ impl SnapshotInterpolator {
             }
         };
 
-        self.filter_to_latest_authority(&mut sampled, anchor, newest, render_time);
+        self.filter_to_latest_authority(&mut sampled, newest);
         Some(sampled)
     }
 
@@ -157,39 +156,14 @@ impl SnapshotInterpolator {
         Duration::from_millis(half_millis as u64)
     }
 
-    fn filter_to_latest_authority(
-        &self,
-        sampled: &mut InterpolatedWorld,
-        anchor: &HistoryEntry,
-        newest: &HistoryEntry,
-        render_time: MonoTime,
-    ) {
-        let mut player_segment_starts = BTreeMap::new();
-        for (&slot, player) in &newest.world.players {
-            if player.pose.is_none() {
-                continue;
-            }
-
-            let mut segment_start = tick_time(anchor, newest);
-            for entry in self.history.iter().rev() {
-                if entry
+    fn filter_to_latest_authority(&self, sampled: &mut InterpolatedWorld, newest: &HistoryEntry) {
+        sampled.players.retain(|player| {
+            player.pose.is_some()
+                && newest
                     .world
                     .players
-                    .get(&slot)
+                    .get(&player.slot.as_u8())
                     .is_some_and(|player| player.pose.is_some())
-                {
-                    segment_start = tick_time(anchor, entry);
-                } else {
-                    break;
-                }
-            }
-            player_segment_starts.insert(slot, segment_start);
-        }
-
-        sampled.players.retain(|player| {
-            player_segment_starts
-                .get(&player.slot.as_u8())
-                .is_some_and(|segment_start| render_time.0 >= segment_start.0)
         });
         sampled.movers.retain(|mover| {
             let lump = u16::try_from(mover.entity).unwrap_or(u16::MAX);
@@ -265,6 +239,9 @@ fn interpolate_world(
     let mut players = Vec::new();
 
     for (&slot, new_player) in &newer.players {
+        if new_player.pose.is_none() {
+            continue;
+        }
         match older.players.get(&slot) {
             None => {
                 players.push(new_player.clone());
@@ -382,6 +359,7 @@ fn sample_at_or_after(
     let mut players = world
         .players
         .values()
+        .filter(|player| player.pose.is_some())
         .cloned()
         .collect::<Vec<PlayerRosterEntry>>();
     players.sort_by_key(|player| player.slot.as_u8());

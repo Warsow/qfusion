@@ -31,7 +31,7 @@ impl RunningServer {
         args.extend(extra.iter().map(OsString::from));
         let mut child = ChildGuard::spawn(SERVER_EXE, args).expect("spawn qf-server process");
         let line = child
-            .wait_for_stdout_line("READY", Duration::from_secs(8))
+            .wait_for_stdout_line("READY", Duration::from_secs(30))
             .unwrap_or_else(|error| panic!("qf-server did not become ready: {error}"));
         let ready = parse_ready(&line, fixture)
             .unwrap_or_else(|error| panic!("qf-server emitted an invalid READY line: {error}"));

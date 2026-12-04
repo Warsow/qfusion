@@ -2896,6 +2896,7 @@ mod tests {
     use qf_sim::movement::pmove::{PMF_NO_PREDICTION, PmTrace, PmType, PmoveState, PmoveWorld};
     use qf_sim::movement::walk::WalkCommand;
     use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn preloaded_unicode_loose_map_matches_server_name_and_entry() {
@@ -3147,6 +3148,8 @@ mod tests {
     }
 
     fn snapshot_fixture() -> ClientConn<Active> {
+        static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
         struct FixtureFile(std::path::PathBuf);
 
         impl Drop for FixtureFile {
@@ -3155,11 +3158,11 @@ mod tests {
             }
         }
 
-        let file = FixtureFile(
-            std::env::current_dir()
-                .unwrap()
-                .join(format!("round5-snapshot-{}.bsp", std::process::id())),
-        );
+        let fixture_id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let file = FixtureFile(std::env::temp_dir().join(format!(
+            "round5-snapshot-{}-{fixture_id}.bsp",
+            std::process::id(),
+        )));
         let entities = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 0\"\n}\n\0";
         let mut model = Vec::new();
         for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {

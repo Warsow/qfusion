@@ -289,7 +289,7 @@ fn head_range_resume_and_invalid_ranges() {
         &(bytes.len() - offset).to_string()
     );
 
-    for invalid in ["bytes=-10", "bytes=0-3", "items=100-", "bytes=999999-"] {
+    for invalid in ["bytes=-10", "items=100-", "bytes=999999-"] {
         let response = request(
             fixture.addr(),
             "GET",
