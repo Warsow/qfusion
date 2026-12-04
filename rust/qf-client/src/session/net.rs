@@ -24,10 +24,11 @@ use qf_protocol::{
 };
 use qf_sim::combat::{PlayerInput, Team};
 use qf_sim::entities::MoverWorld;
-use qf_sim::entities::{DynamicModelView, Gametype, MoverPose};
+use qf_sim::entities::{DynamicModelView, MapSpawnFilter, MoverPose};
 use qf_sim::movement::bsp_world::BspWorld;
-use qf_sim::movement::pmove::PmoveWorld;
+use qf_sim::movement::pmove::{PmoveRules, PmoveState, PmoveWorld, pmove};
 use qf_sim::movement::walk::WalkCommand;
+use qf_sim::recording::TickResult;
 
 use crate::content::LoadedMap;
 use crate::session::download::{
@@ -92,8 +93,6 @@ pub enum ContentError {
     StaleWitness,
     /// Invalid or unsafe content metadata.
     InvalidSpec(String),
-    /// The server requested a gametype this client cannot present.
-    UnsupportedGametype(String),
 }
 
 impl fmt::Display for ContentError {
@@ -105,7 +104,6 @@ impl fmt::Display for ContentError {
             Self::MapHashMismatch => f.write_str("loaded BSP does not match the server map digest"),
             Self::StaleWitness => f.write_str("verified content belongs to a different session"),
             Self::InvalidSpec(message) => write!(f, "invalid server content spec: {message}"),
-            Self::UnsupportedGametype(name) => write!(f, "unsupported gametype: {name}"),
         }
     }
 }
@@ -122,6 +120,7 @@ pub struct VerifiedClientContent {
     audio: AudioInitData,
     entity_assets: Vec<qf_sim::entities::EntityAssetRequirements>,
     gametype: GametypeKind,
+    candidate_lump_indices: Vec<usize>,
 }
 
 fn normalize_map_entry(entry: &str) -> String {
@@ -186,7 +185,7 @@ pub fn verify_server_content(
     let gametype = match &spec.gametype {
         GametypeWire::Bomb => GametypeKind::Bomb,
         GametypeWire::Freeplay => GametypeKind::Freeplay,
-        GametypeWire::Custom(name) => return Err(ContentError::UnsupportedGametype(name.clone())),
+        GametypeWire::Custom(name) => GametypeKind::Custom(name.clone()),
     };
 
     let allowed: Vec<[u8; 32]> = spec.content_manifest.iter().map(|pak| pak.sha256).collect();
@@ -262,25 +261,56 @@ pub fn verify_server_content(
     };
     assets.load_shaders();
     let assets = Arc::new(assets);
-    let gametype_rule = match gametype {
-        GametypeKind::Bomb => Gametype::bomb(),
-        GametypeKind::Freeplay => Gametype::freeplay(),
+    let custom_gametype = matches!(&gametype, GametypeKind::Custom(_));
+    let mut entities = match &gametype {
+        GametypeKind::Bomb => {
+            let mut filter = MapSpawnFilter::new("bomb", true, false);
+            filter.max_players_in_team = 5;
+            map.spawn_filter_entities(&filter)
+        }
+        GametypeKind::Freeplay => {
+            map.spawn_filter_entities(&MapSpawnFilter::new("freeplay", true, true))
+        }
+        GametypeKind::Custom(_) => map.spawn_custom_candidate_entities(),
     };
-    let mut entities = map.spawn_gametype_entities(&gametype_rule);
     entities.set_asset_manager(Arc::clone(&assets));
     let static_assets: Arc<[AssetReference]> = entities
         .static_asset_references()
         .unwrap_or_else(|| Arc::from(Vec::<AssetReference>::new()));
+    // ServerData omits custom spawn filters and ambient state; never invent their audio.
     let audio = AudioInitData {
         assets: Arc::clone(&assets),
         static_assets,
-        speaker_sounds: entities.speaker_sounds(),
-        initial_speaker_events: entities.initial_speaker_events(),
-        speaker_warnings: entities.speaker_warnings().to_vec(),
-        mover_specs: entities.mover_sound_specs(),
+        speaker_sounds: if custom_gametype {
+            Vec::new()
+        } else {
+            entities.speaker_sounds()
+        },
+        initial_speaker_events: if custom_gametype {
+            Vec::new()
+        } else {
+            entities.initial_speaker_events()
+        },
+        speaker_warnings: if custom_gametype {
+            Vec::new()
+        } else {
+            entities.speaker_warnings().to_vec()
+        },
+        mover_specs: if custom_gametype {
+            Vec::new()
+        } else {
+            entities.mover_sound_specs()
+        },
     };
     let entity_assets = entities.entity_asset_requirements();
-
+    let candidate_lump_indices = if custom_gametype {
+        entity_assets
+            .iter()
+            .map(|requirements| requirements.lump_index)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(VerifiedClientContent {
         client_id,
         token,
@@ -290,6 +320,7 @@ pub fn verify_server_content(
         audio,
         entity_assets,
         gametype,
+        candidate_lump_indices,
     })
 }
 
@@ -438,6 +469,7 @@ pub struct Active {
     accumulator: Duration,
     next_cmd_seq: u32,
     local_tick: u32,
+    recording_discontinuity_pending: bool,
     camera: SpectatorMode,
     initial_visibility_pending: bool,
     presented_visibility: BTreeMap<u16, (bool, u32, bool)>,
@@ -671,8 +703,6 @@ impl ClientResources {
 pub enum ConnectionError {
     /// Required content is missing and cannot be downloaded.
     MissingContent,
-    /// The server negotiated a gametype not presented by this client.
-    UnsupportedGametype(String),
     /// The managed local server exited unexpectedly.
     LocalServerCrashed(String),
     /// The server rejected the handshake.
@@ -698,6 +728,13 @@ pub enum ConnectionError {
     Io(String),
     /// Caller-supplied monotonic time moved backwards.
     ClockRegression,
+    /// The server advanced to a different authenticated spawn generation.
+    GenerationChanged {
+        /// Generation owned by this active client phase.
+        expected: SpawnCount,
+        /// Generation announced by the newest authenticated server packet.
+        received: SpawnCount,
+    },
     /// The configured simulation or snapshot rate is unsupported.
     UnsupportedRate { sim_hz: u16, snapshot_hz: u16 },
     /// The server did not send ServerData or the data is inconsistent.
@@ -708,7 +745,6 @@ impl fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingContent => f.write_str("required server content is unavailable"),
-            Self::UnsupportedGametype(name) => write!(f, "unsupported gametype: {name}"),
             Self::LocalServerCrashed(message) => write!(f, "local server crashed: {message}"),
             Self::Rejected { reason, message } => {
                 write!(f, "server rejected connection ({reason:?}): {message}")
@@ -721,6 +757,10 @@ impl fmt::Display for ConnectionError {
             Self::Prediction(error) => write!(f, "prediction error: {error}"),
             Self::Io(message) => write!(f, "network I/O error: {message}"),
             Self::ClockRegression => f.write_str("caller supplied a regressing monotonic time"),
+            Self::GenerationChanged { expected, received } => write!(
+                f,
+                "server spawn generation changed ({expected:?} -> {received:?})"
+            ),
             Self::UnsupportedRate {
                 sim_hz,
                 snapshot_hz,
@@ -1064,6 +1104,11 @@ impl ClientPhase {
                     *self = Self::Failed(error);
                     return Err(returned);
                 }
+                if let Some(error) = active_generation_error(&conn.state) {
+                    let returned = error.clone();
+                    *self = Self::Failed(error);
+                    return Err(returned);
+                }
                 Self::Active(conn)
             }
             other => other,
@@ -1237,6 +1282,26 @@ impl ClientPhase {
     }
 }
 
+fn active_generation_error(active: &Active) -> Option<ConnectionError> {
+    let expected = active.spec.spawn_count;
+    let received =
+        active
+            .core
+            .reliable
+            .iter()
+            .find_map(|message| match message {
+                S2CReliable::ServerData { spawn_count, .. } if *spawn_count != expected => {
+                    Some(*spawn_count)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                active.core.snapshots.iter().find_map(|packet| {
+                    (packet.spawn_count != expected).then_some(packet.spawn_count)
+                })
+            })?;
+    Some(ConnectionError::GenerationChanged { expected, received })
+}
 impl EstablishedCore {
     fn receive_datagram(&mut self, now: MonoTime, bytes: &[u8]) -> Result<(), ConnectionError> {
         if now.0 < self.last_now.0 {
@@ -1464,9 +1529,6 @@ fn server_content_spec(
         options_schema,
     };
     validate_content_spec(&spec)?;
-    if let GametypeWire::Custom(name) = &spec.gametype {
-        return Err(ConnectionError::UnsupportedGametype(name.clone()));
-    }
     Ok(spec)
 }
 
@@ -1676,19 +1738,14 @@ fn advance_loading(
         ))
     })?;
     let preloaded = resources.preloaded.take();
-    let verified = match verify_server_content(
+    let verified = verify_server_content(
         &conn.state.spec,
         conn.state.core.client_id,
         conn.state.core.token,
         assets,
         preloaded,
-    ) {
-        Ok(content) => content,
-        Err(ContentError::UnsupportedGametype(name)) => {
-            return Err(ConnectionError::UnsupportedGametype(name));
-        }
-        Err(error) => return Err(ConnectionError::Content(error)),
-    };
+    )
+    .map_err(ConnectionError::Content)?;
     conn.send_begin(verified)
         .map(ClientPhase::ReadyForFirstSnap)
 }
@@ -1755,7 +1812,8 @@ fn advance_first_snapshot(
                     } = state;
                     let role = role_from_world(&world, camera);
                     let prediction = ClientPrediction::new(&world.local_player, role);
-                    let presented_visibility = initial_presented_visibility(&world);
+                    let presented_visibility =
+                        initial_presented_visibility(&world, &content.candidate_lump_indices);
                     let mut active = Active {
                         core,
                         spec,
@@ -1773,6 +1831,7 @@ fn advance_first_snapshot(
                         accumulator: Duration::ZERO,
                         next_cmd_seq: 0,
                         local_tick: 0,
+                        recording_discontinuity_pending: false,
                         camera,
                         initial_visibility_pending: true,
                         presented_visibility,
@@ -1803,8 +1862,8 @@ fn advance_active(
     {
         return Err(ConnectionError::Timeout);
     }
-    process_active_reliable(&mut conn.state);
-    process_active_snapshots(&mut conn.state, now)?;
+    process_active_reliable(&mut conn.state)?;
+    let _ = process_active_snapshots(&mut conn.state, now)?;
     conn.state.presentation = conn.state.interp.sample(now);
     Ok(ClientPhase::Active(conn))
 }
@@ -1820,10 +1879,17 @@ fn catchup_weapon(first: &PlayerInput, tick_index: usize) -> PlayerInput {
     }
 }
 
-fn process_active_reliable(active: &mut Active) {
+fn process_active_reliable(active: &mut Active) -> Result<(), ConnectionError> {
     while let Some(message) = active.core.reliable.pop_front() {
         match message {
-            S2CReliable::ServerData { .. } => {}
+            S2CReliable::ServerData { spawn_count, .. } => {
+                if spawn_count != active.spec.spawn_count {
+                    return Err(ConnectionError::GenerationChanged {
+                        expected: active.spec.spawn_count,
+                        received: spawn_count,
+                    });
+                }
+            }
             S2CReliable::ServerInfoUpdate { changed } => {
                 for (key, value) in changed {
                     if value.is_empty() {
@@ -1859,6 +1925,7 @@ fn process_active_reliable(active: &mut Active) {
             }
         }
     }
+    Ok(())
 }
 fn apply_net_event(
     output: &mut SessionStepOutput,
@@ -1934,14 +2001,18 @@ fn append_presented_visibility(
 
 fn initial_presented_visibility(
     world: &AuthoritativeWorldState,
+    candidate_lump_indices: &[usize],
 ) -> BTreeMap<u16, (bool, u32, bool)> {
-    world
-        .visibility
+    let mut presented: BTreeMap<_, _> = candidate_lump_indices
         .iter()
-        .map(|(&index, &visible)| (index, (visible, world.server_tick, true)))
-        .collect()
+        .filter_map(|&index| u16::try_from(index).ok())
+        .map(|index| (index, (false, world.server_tick, true)))
+        .collect();
+    for (&index, &visible) in &world.visibility {
+        presented.insert(index, (visible, world.server_tick, true));
+    }
+    presented
 }
-
 fn reconcile_presented_visibility(
     output: &mut Vec<(usize, bool)>,
     presented: &mut BTreeMap<u16, (bool, u32, bool)>,
@@ -2018,8 +2089,15 @@ fn project_loadout(
     }
     loadout
 }
-fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), ConnectionError> {
+fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, ConnectionError> {
+    let mut discontinuity = false;
     while let Some(packet) = active.core.snapshots.pop_front() {
+        if packet.spawn_count != active.spec.spawn_count {
+            return Err(ConnectionError::GenerationChanged {
+                expected: active.spec.spawn_count,
+                received: packet.spawn_count,
+            });
+        }
         match active.history.apply(&packet) {
             world::ApplySnapshot::Stale => {}
             world::ApplySnapshot::NeedFullSnapshot => {
@@ -2051,6 +2129,9 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), Co
                 let collision =
                     MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &mover_poses);
                 let role = role_from_world(&world, active.camera);
+                let previous_state = active.prediction.walk_state();
+                let previous_teleport_seq = active.prediction.teleport_seq();
+                let was_walking = active.prediction.is_walking();
                 let reconcile = active.prediction.reconcile(
                     &collision,
                     &world.local_player,
@@ -2064,15 +2145,50 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<(), Co
                         active.metrics.max_error_dist.max(reconcile.error_dist);
                 }
                 active.effects.view_rewritten |= reconcile.view_rewritten;
+                let current_state = active.prediction.walk_state();
+                let current_teleport_seq = active.prediction.teleport_seq();
+                let snapshot_discontinuity = reconcile_breaks_recording(
+                    previous_state,
+                    current_state,
+                    previous_teleport_seq,
+                    current_teleport_seq,
+                    reconcile,
+                    was_walking,
+                    active.prediction.is_walking(),
+                );
+                discontinuity |= snapshot_discontinuity;
+                active.recording_discontinuity_pending |= snapshot_discontinuity;
                 active.interp.push(now, &world);
                 active.world = world;
             }
         }
     }
     active.presentation = active.interp.sample(now);
-    Ok(())
+    Ok(discontinuity)
 }
 
+fn reconcile_breaks_recording(
+    previous_state: Option<PmoveState>,
+    current_state: Option<PmoveState>,
+    previous_teleport_seq: u8,
+    current_teleport_seq: u8,
+    reconcile: crate::session::predict::ReconcileResult,
+    was_walking: bool,
+    is_walking: bool,
+) -> bool {
+    reconcile.error_dist > 0.0
+        || reconcile.view_rewritten
+        || previous_teleport_seq != current_teleport_seq
+        || previous_state != current_state
+        || (was_walking && !is_walking)
+}
+
+fn flush_generation_recording(recorder: &mut MovementRecorder, error: &ConnectionError) {
+    if matches!(error, ConnectionError::GenerationChanged { .. }) && recorder.is_recording() {
+        let event = recorder.stop_recording();
+        tracing::info!(?event, "recording flushed after server generation changed");
+    }
+}
 fn visible_mover_poses(world: &AuthoritativeWorldState) -> Vec<MoverPose> {
     world
         .movers
@@ -2099,6 +2215,16 @@ fn apply_local_player_prediction(
 }
 
 impl ClientConn<Active> {
+    /// Returns the complete predicted local pmove state while in walking mode.
+    pub fn local_walk_pmove_state(&self) -> Option<PmoveState> {
+        self.state.prediction.walk_state()
+    }
+
+    /// Clears an already processed snapshot discontinuity when starting a new segment.
+    pub fn clear_pending_recording_discontinuity(&mut self) {
+        self.state.recording_discontinuity_pending = false;
+    }
+
     /// Advances fixed-tick prediction, queues redundant commands, and drains effects once.
     pub fn step(
         &mut self,
@@ -2113,8 +2239,25 @@ impl ClientConn<Active> {
             return Err(ConnectionError::ClockRegression);
         }
         active.core.last_now = now;
-        process_active_reliable(active);
-        process_active_snapshots(active, now)?;
+        if let Err(error) = process_active_reliable(active) {
+            flush_generation_recording(recorder, &error);
+            return Err(error);
+        }
+        if let Err(error) = process_active_snapshots(active, now) {
+            flush_generation_recording(recorder, &error);
+            return Err(error);
+        }
+        let discontinuity_pending = std::mem::take(&mut active.recording_discontinuity_pending);
+        let generation_changed = recorder
+            .spawn_count()
+            .is_some_and(|recording_spawn| recording_spawn != active.spec.spawn_count);
+        let mut recorder_event = if recorder.is_recording()
+            && (discontinuity_pending || generation_changed || !active.prediction.is_walking())
+        {
+            Some(recorder.stop_recording())
+        } else {
+            None
+        };
         active.accumulator = active.accumulator.saturating_add(elapsed);
         let due = usize::try_from(active.accumulator.as_nanos() / FIXED_TICK.as_nanos())
             .unwrap_or(usize::MAX);
@@ -2126,11 +2269,13 @@ impl ClientConn<Active> {
         };
         let role = role_from_world(&active.world, active.camera);
         active.effects.view_rewritten |= active.prediction.set_role_and_report_view_rewrite(role);
+        if recorder.is_recording() && !active.prediction.is_walking() {
+            recorder_event = Some(recorder.stop_recording());
+        }
         let movers = visible_mover_poses(&active.world);
         let bsp_world = BspWorld::new(&active.content.map.bsp);
         let collision = MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &movers);
         let mut fresh_events = Vec::new();
-        let mut records = Vec::new();
         let mut completed_ticks = 0_usize;
         let mut command_walk = walk;
         if active.world.local_player.team == Team::Spectator
@@ -2148,12 +2293,13 @@ impl ClientConn<Active> {
                 walk: command_walk,
                 weapon,
             };
+            let pre_step_pmove_state = recorder
+                .is_recording()
+                .then(|| active.prediction.walk_state())
+                .flatten();
             let tick = match active.prediction.predict(&collision, command) {
                 Ok(tick) => tick,
                 Err(error) => {
-                    if !records.is_empty() {
-                        recorder.collect_recorded_ticks(&records);
-                    }
                     active
                         .core
                         .enqueue_prediction_commands(&active.prediction)?;
@@ -2166,25 +2312,49 @@ impl ClientConn<Active> {
                 }
             };
             fresh_events.extend(tick.movement);
-            if let Some(record) = tick.record {
-                records.push(record);
+            if let Some(record) = tick.record
+                && let Some(mut shadow) = pre_step_pmove_state
+            {
+                let shadow_outcome = pmove(
+                    &bsp_world,
+                    &PmoveRules::default(),
+                    &mut shadow,
+                    &record.outcome.command,
+                );
+                let expected = TickResult::from_state(
+                    &record.state,
+                    &record.outcome.result,
+                    record.trigger_events > 0,
+                );
+                let replayed =
+                    TickResult::from_state(&shadow, &shadow_outcome, record.trigger_events > 0);
+                if expected != replayed || shadow != record.state {
+                    recorder_event = Some(recorder.stop_recording());
+                } else {
+                    recorder.push_tick(&record);
+                }
             }
             active.next_cmd_seq = active.next_cmd_seq.wrapping_add(1);
             active.local_tick = active.local_tick.wrapping_add(1);
             active.accumulator = active.accumulator.saturating_sub(FIXED_TICK);
             completed_ticks = completed_ticks.saturating_add(1);
         }
-        if !records.is_empty() {
-            recorder.collect_recorded_ticks(&records);
-        }
         active
             .core
             .enqueue_prediction_commands(&active.prediction)?;
         active.core.tick = active.local_tick;
         let mut output = std::mem::take(&mut active.effects);
+        output.recorder_event = recorder_event;
         output.events.ticks = output.events.ticks.saturating_add(ticks);
         output.events.movement.extend(fresh_events);
         if active.initial_visibility_pending {
+            output.events.visibility.extend(
+                active
+                    .content
+                    .candidate_lump_indices
+                    .iter()
+                    .map(|&index| (index, false)),
+            );
             append_presented_visibility(
                 &mut output.events.visibility,
                 &active.presented_visibility,
@@ -2371,8 +2541,8 @@ impl ClientConn<Active> {
             Team::Beta => crate::command::TeamChoice::Beta,
             Team::Spectator => crate::command::TeamChoice::Spectator,
         };
-        let bomb_hud = match active.world.gametype_hud.as_ref() {
-            Some(qf_protocol::GametypeHudWire::Bomb(wire)) => Some(BombHud {
+        let bomb_hud = match (&active.content.gametype, active.world.gametype_hud.as_ref()) {
+            (GametypeKind::Bomb, Some(qf_protocol::GametypeHudWire::Bomb(wire))) => Some(BombHud {
                 match_state: wire.match_state.clone(),
                 round_state: wire.round_state.clone(),
                 round: i64::from(wire.round),
@@ -2402,13 +2572,13 @@ impl ClientConn<Active> {
             _ => None,
         };
         SessionSnapshot {
-            gametype: active.content.gametype,
-            match_state: match active.content.gametype {
+            gametype: active.content.gametype.clone(),
+            match_state: match &active.content.gametype {
                 GametypeKind::Bomb => bomb_hud
                     .as_ref()
                     .map(|hud| hud.match_state.clone())
                     .unwrap_or_else(|| "warmup".into()),
-                GametypeKind::Freeplay => "playing".into(),
+                GametypeKind::Freeplay | GametypeKind::Custom(_) => "playing".into(),
             },
             is_ready: local.is_ready,
             can_ready: local.can_ready,
@@ -2441,6 +2611,11 @@ impl ClientConn<Active> {
             loadout: (active.content.gametype == GametypeKind::Bomb)
                 .then(|| project_loadout(&active.spec.options_schema, &active.options_values)),
         }
+    }
+
+    /// Server spawn generation that owns this active session.
+    pub fn spawn_count(&self) -> SpawnCount {
+        self.state.spec.spawn_count
     }
 
     /// Audio and content setup captured after final mount/pure configuration.
@@ -2495,11 +2670,17 @@ impl ClientConn<Active> {
     }
     /// Returns complete current entity visibility, not only the latest delta.
     pub fn visibility(&self) -> Vec<(usize, bool)> {
-        self.state
-            .presented_visibility
+        let mut visibility: BTreeMap<usize, bool> = self
+            .state
+            .content
+            .candidate_lump_indices
             .iter()
-            .map(|(index, (visible, _, _))| (usize::from(*index), *visible))
-            .collect()
+            .map(|&index| (index, false))
+            .collect();
+        for (&index, (visible, _, _)) in &self.state.presented_visibility {
+            visibility.insert(usize::from(index), *visible);
+        }
+        visibility.into_iter().collect()
     }
     /// Loaded, server-verified map.
     pub fn loaded_map(&self) -> &LoadedMap {
@@ -2699,6 +2880,7 @@ impl NetworkSession {
         {
             let error = ConnectionError::LocalServerCrashed(server_error.to_string());
             self.phase = ClientPhase::Failed(error.clone());
+            flush_generation_recording(&mut self.recorder, &error);
             self.cancel_worker();
             return Err(error);
         }
@@ -2707,25 +2889,36 @@ impl NetworkSession {
             match self.socket.recv(&mut buffer) {
                 Ok(length) if length <= MAX_DATAGRAM => {
                     if let Err(error) = self.phase.handle_datagram(now, &buffer[..length]) {
+                        flush_generation_recording(&mut self.recorder, &error);
                         self.cancel_worker();
                         return Err(error);
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(ConnectionError::Io(error.to_string())),
             }
         }
         if let Err(error) = self.phase.advance(now, &mut self.resources) {
+            flush_generation_recording(&mut self.recorder, &error);
             self.cancel_worker();
             return Err(error);
         }
         if let Err(error) = self.poll_download_worker() {
+            flush_generation_recording(&mut self.recorder, &error);
             self.cancel_worker();
             return Err(error);
         }
         if let Err(error) = self.phase.advance(now, &mut self.resources) {
+            flush_generation_recording(&mut self.recorder, &error);
             self.cancel_worker();
             return Err(error);
         }
@@ -2734,6 +2927,7 @@ impl NetworkSession {
             let length = match self.phase.poll_transmit(now, &mut scratch) {
                 Ok(length) => length,
                 Err(error) => {
+                    flush_generation_recording(&mut self.recorder, &error);
                     self.cancel_worker();
                     return Err(error);
                 }
@@ -2747,7 +2941,12 @@ impl NetworkSession {
                     self.phase.confirm_transmit(false);
                     return Err(ConnectionError::Io("partial UDP datagram send".into()));
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
                     self.phase.confirm_transmit(false);
                     break;
                 }
@@ -2803,6 +3002,11 @@ impl NetworkSession {
         }
     }
 
+    /// Returns the active server spawn generation, if a session has reached Active.
+    pub fn spawn_count(&self) -> Option<SpawnCount> {
+        self.active().map(|active| active.spawn_count())
+    }
+
     /// Returns the current coarse connection status.
     pub fn status(&self) -> ConnectionUiStatus {
         self.phase.status()
@@ -2843,6 +3047,10 @@ impl NetworkSession {
     pub fn shutdown(&mut self) {
         if self.shutdown {
             return;
+        }
+        if self.recorder.is_recording() {
+            let event = self.recorder.stop_recording();
+            tracing::info!(?event, "recording flushed during network shutdown");
         }
         if let Some(message) = self.phase.disconnect_handshake() {
             let header = PacketHeader {
@@ -2893,11 +3101,61 @@ mod tests {
     use super::*;
     use qf_math::Vec3;
     use qf_sim::combat::WeaponId;
-    use qf_sim::movement::pmove::{PMF_NO_PREDICTION, PmTrace, PmType, PmoveState, PmoveWorld};
+    use qf_sim::movement::pmove::{
+        PMF_DASHING, PMF_NO_PREDICTION, PMF_ON_GROUND, PmTrace, PmType, PmoveState, PmoveWorld,
+    };
     use qf_sim::movement::walk::WalkCommand;
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn shutdown_flushes_a_recording_once() {
+        use qf_sim::recording::{MapIdentity, Recording};
+
+        struct RecordingFile(std::path::PathBuf);
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "round3-shutdown-recording-{}-{}.qfrec",
+            std::process::id(),
+            NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _file = RecordingFile(path.clone());
+        let generation = SpawnCount(NonZeroU32::new(1).unwrap());
+        let mut recorder = MovementRecorder::default();
+        assert_eq!(
+            recorder.start_for_generation(
+                MapIdentity::default(),
+                Some(PmoveState::new(Vec3::new(1.0, 2.0, 3.0))),
+                Some(path.clone()),
+                generation,
+            ),
+            crate::session::RecorderEvent::Started
+        );
+
+        let mut session = NetworkSession {
+            phase: ClientPhase::Disconnected,
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            resources: ClientResources::new(AssetManager::new(), None),
+            worker: None,
+            worker_request_id: None,
+            recorder,
+            local_server: None,
+            clock_origin: Instant::now(),
+            shutdown: false,
+        };
+        session.shutdown();
+        assert!(session.shutdown);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(Recording::from_text(&text).unwrap().ticks.len(), 0);
+        session.shutdown();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
     #[test]
     fn preloaded_unicode_loose_map_matches_server_name_and_entry() {
         struct FixtureFile {
@@ -2912,9 +3170,8 @@ mod tests {
             }
         }
 
-        let directory = std::env::current_dir()
-            .unwrap()
-            .join(format!("round5-unicode-map-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("round5-unicode-map-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let file = FixtureFile {
             path: directory.join("Ärena.bsp"),
@@ -2986,7 +3243,7 @@ mod tests {
             }
         }
 
-        let directory = std::env::current_dir().unwrap().join(format!(
+        let directory = std::env::temp_dir().join(format!(
             "round5-greek-final-sigma-map-{}",
             std::process::id()
         ));
@@ -3148,6 +3405,10 @@ mod tests {
     }
 
     fn snapshot_fixture() -> ClientConn<Active> {
+        snapshot_fixture_for_gametype(GametypeWire::Freeplay)
+    }
+
+    fn snapshot_fixture_for_gametype(gametype: GametypeWire) -> ClientConn<Active> {
         static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
         struct FixtureFile(std::path::PathBuf);
@@ -3164,16 +3425,56 @@ mod tests {
             std::process::id(),
         )));
         let entities = b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 0\"\n}\n\0";
-        let mut model = Vec::new();
+        let mut models = Vec::new();
         for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
-            model.extend_from_slice(&value.to_le_bytes());
+            models.extend_from_slice(&value.to_le_bytes());
         }
-        for _ in 0..4 {
-            model.extend_from_slice(&0_i32.to_le_bytes());
+        models.extend_from_slice(&[0_u8; 16]);
+        for value in [-64.0_f32, -64.0, 0.0, 64.0, 64.0, 8.0] {
+            models.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0_i32, 0, 0, 1] {
+            models.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut planes = Vec::new();
+        for (normal, distance) in [
+            ([1.0_f32, 0.0, 0.0], 64.0_f32),
+            ([-1.0, 0.0, 0.0], 64.0),
+            ([0.0, 1.0, 0.0], 64.0),
+            ([0.0, -1.0, 0.0], 64.0),
+            ([0.0, 0.0, 1.0], 8.0),
+            ([0.0, 0.0, -1.0], 0.0),
+        ] {
+            for component in normal {
+                planes.extend_from_slice(&component.to_le_bytes());
+            }
+            planes.extend_from_slice(&distance.to_le_bytes());
+        }
+        let mut node = vec![0_u8; 36];
+        for (offset, value) in [(0, 0_i32), (4, -1), (8, -2)] {
+            node[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let leafs = vec![0_u8; 96];
+        let mut brush_sides = Vec::new();
+        for plane in 0_i32..6 {
+            brush_sides.extend_from_slice(&plane.to_le_bytes());
+            brush_sides.extend_from_slice(&0_i32.to_le_bytes());
+        }
+        let mut brush = Vec::new();
+        for value in [0_i32, 6, 0] {
+            brush.extend_from_slice(&value.to_le_bytes());
         }
         let mut lumps = vec![Vec::<u8>::new(); 18];
         lumps[0] = entities.to_vec();
-        lumps[7] = model;
+        let mut shader = vec![0_u8; 72];
+        shader[68..72].copy_from_slice(&1_i32.to_le_bytes());
+        lumps[1] = shader;
+        lumps[2] = planes;
+        lumps[3] = node;
+        lumps[4] = leafs;
+        lumps[7] = models;
+        lumps[8] = brush;
+        lumps[9] = brush_sides;
         let header_len = 8 + 18 * 8;
         let mut bytes = b"IBSP".to_vec();
         bytes.extend_from_slice(&46_i32.to_le_bytes());
@@ -3191,7 +3492,7 @@ mod tests {
         let client_id = ClientId(NonZeroU32::new(4).unwrap());
         let spec = ServerContentSpec {
             spawn_count: SpawnCount(NonZeroU32::new(1).unwrap()),
-            gametype: GametypeWire::Freeplay,
+            gametype,
             flags: qf_protocol::ServerFlags {
                 pure: false,
                 cheats: false,
@@ -3235,7 +3536,8 @@ mod tests {
             dynamic_models: BTreeMap::new(),
             gametype_hud: None,
         };
-        let presented_visibility = initial_presented_visibility(&world);
+        let presented_visibility =
+            initial_presented_visibility(&world, &content.candidate_lump_indices);
         ClientConn {
             state: Active {
                 core: established_core(token, MonoTime::ZERO),
@@ -3260,11 +3562,764 @@ mod tests {
                 accumulator: Duration::ZERO,
                 next_cmd_seq: 0,
                 local_tick: 0,
+                recording_discontinuity_pending: false,
                 camera: SpectatorMode::FreeFly,
                 initial_visibility_pending: false,
                 presented_visibility,
             },
         }
+    }
+    fn queue_full_snapshot(
+        active: &mut ClientConn<Active>,
+        server_tick: u32,
+        acked_cmd_seq: u32,
+        local_player: qf_protocol::LocalPlayerSnap,
+    ) {
+        active.state.core.snapshots.push_back(SnapshotPacket {
+            spawn_count: active.state.spec.spawn_count,
+            server_tick,
+            base_tick: None,
+            acked_cmd_seq,
+            local_player,
+            roster_upserts: Vec::new(),
+            roster_removed: Vec::new(),
+            movers: Vec::new(),
+            movers_removed: Vec::new(),
+            projectiles_upserted: Vec::new(),
+            projectiles_removed: Vec::new(),
+            entity_visibility: qf_protocol::messages::EntityVisibilityWire::FullBitset {
+                lump_count: 0,
+                bits: Vec::new(),
+            },
+            dynamic_models_upserted: Vec::new(),
+            dynamic_models_removed: Vec::new(),
+            gametype_hud: None,
+        });
+    }
+    #[test]
+    fn active_exposes_the_complete_predicted_walking_pmove_state() {
+        let mut active = snapshot_fixture();
+        let mut expected = PmoveState::new(Vec3::new(1.25, -2.5, 64.75));
+        expected.velocity = Vec3::new(321.5, -98.25, 17.75);
+        expected.flags = PMF_ON_GROUND | PMF_DASHING;
+        expected.pm_time = 17;
+        expected.gravity = 925;
+        expected.delta_angles = [128, -256, 512];
+        expected.view_angles = Vec3::new(-8.5, 147.25, 2.0);
+        expected.stats.features = 0x1234;
+        expected.stats.zoom_time = 5;
+        expected.stats.dash_time = 6;
+
+        let mut local_player = active.state.world.local_player.clone();
+        local_player.pmove = expected;
+        active.state.prediction = ClientPrediction::new(
+            &local_player,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+
+        assert_eq!(active.local_walk_pmove_state(), Some(expected));
+    }
+
+    #[test]
+    fn recording_discontinuity_detector_covers_reconcile_and_role_changes() {
+        let state = PmoveState::new(Vec3::new(1.0, 2.0, 3.0));
+        let zero = crate::session::predict::ReconcileResult::default();
+        let continuous =
+            reconcile_breaks_recording(Some(state), Some(state), 4, 4, zero, true, true);
+        assert!(!continuous);
+
+        assert!(reconcile_breaks_recording(
+            Some(state),
+            Some(state),
+            4,
+            4,
+            crate::session::predict::ReconcileResult {
+                error_dist: 1.0e-4,
+                ..zero
+            },
+            true,
+            true,
+        ));
+        assert!(reconcile_breaks_recording(
+            Some(state),
+            Some(state),
+            4,
+            4,
+            crate::session::predict::ReconcileResult {
+                error_dist: 1.01e-4,
+                ..zero
+            },
+            true,
+            true,
+        ));
+        assert!(reconcile_breaks_recording(
+            Some(state),
+            Some(state),
+            4,
+            4,
+            crate::session::predict::ReconcileResult {
+                view_rewritten: true,
+                ..zero
+            },
+            true,
+            true,
+        ));
+        assert!(reconcile_breaks_recording(
+            Some(state),
+            Some(state),
+            4,
+            5,
+            zero,
+            true,
+            true,
+        ));
+
+        for change in 0..15 {
+            let mut current = state;
+            match change {
+                0 => current.origin.x += 0.000_01,
+                1 => current.velocity.x += 1.0,
+                2 => current.flags ^= PMF_DASHING,
+                3 => current.pm_time += 1,
+                4 => current.gravity = 400,
+                5 => current.delta_angles[0] += 1,
+                6 => current.stats.features ^= 1,
+                7 => current.stats.max_speed -= 1,
+                8 => current.stats.dash_speed -= 1,
+                9 => current.stats.zoom_time += 1,
+                10 => current.stats.dash_time += 1,
+                11 => current.view_height -= 1.0,
+                12 => current.mins.x -= 1.0,
+                13 => current.maxs.z += 1.0,
+                _ => current.pm_type = PmType::Freeze,
+            }
+            assert!(reconcile_breaks_recording(
+                Some(state),
+                Some(current),
+                4,
+                4,
+                zero,
+                true,
+                true,
+            ));
+        }
+
+        assert!(reconcile_breaks_recording(
+            Some(state),
+            None,
+            4,
+            4,
+            zero,
+            true,
+            false,
+        ));
+        assert!(reconcile_breaks_recording(
+            None,
+            Some(state),
+            4,
+            4,
+            zero,
+            false,
+            true,
+        ));
+    }
+    #[test]
+    fn launch_and_f9_recording_segments_replay_nonzero_state_without_duplicate_ticks() {
+        use qf_sim::recording::{Recording, replay};
+
+        struct RecordingFile(std::path::PathBuf);
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(0);
+        let mut active = snapshot_fixture();
+        let mut initial = PmoveState::new(Vec3::new(32.0, -16.0, 64.0));
+        initial.flags = PMF_ON_GROUND;
+        initial.velocity = Vec3::new(6.0, -3.0, 0.0);
+        initial.pm_time = 9;
+        initial.gravity = 925;
+        initial.delta_angles = [128, -256, 512];
+        initial.view_angles = Vec3::new(4.0, 37.0, 0.0);
+        initial.stats.features = 0x1234;
+        initial.stats.no_user_control = 2;
+        initial.stats.max_speed = 320;
+        initial.stats.jump_speed = 270;
+        initial.stats.dash_speed = 500;
+        active.state.world.local_player.pmove = initial;
+        active.state.prediction = ClientPrediction::new(
+            &active.state.world.local_player,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+
+        let id = NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed);
+        let launch_path = std::env::temp_dir().join(format!(
+            "round3-launch-recording-{}-{id}.qfrec",
+            std::process::id()
+        ));
+        let f9_path = std::env::temp_dir().join(format!(
+            "round3-f9-recording-{}-{id}.qfrec",
+            std::process::id()
+        ));
+        let _launch_file = RecordingFile(launch_path.clone());
+        let _f9_file = RecordingFile(f9_path.clone());
+        let generation = active.spawn_count();
+        let identity = active.loaded_map().identity.clone();
+        let mut recorder = MovementRecorder::default();
+        assert_eq!(
+            recorder.start_for_generation(
+                identity.clone(),
+                Some(initial),
+                Some(launch_path.clone()),
+                generation,
+            ),
+            crate::session::RecorderEvent::Started
+        );
+
+        for tick in 0..3 {
+            let now = MonoTime(Duration::from_millis(tick * 8));
+            let output = active
+                .step(
+                    now,
+                    Duration::from_millis(8),
+                    WalkCommand {
+                        forward: 0.5,
+                        right: -0.25,
+                        view_angles: qf_math::ViewAngles::new(1.0, 45.0, 0.0),
+                        ..WalkCommand::default()
+                    },
+                    &mut PlayerInput::default,
+                    &mut recorder,
+                )
+                .unwrap();
+            assert_eq!(output.recorder_event, None);
+        }
+        assert_eq!(recorder.tick_count(), 3);
+        assert_eq!(
+            recorder.stop_recording(),
+            crate::session::RecorderEvent::Saved
+        );
+        assert_eq!(
+            recorder.stop_recording(),
+            crate::session::RecorderEvent::SaveFailed
+        );
+
+        let f9_initial = active.local_walk_pmove_state().unwrap();
+        assert_eq!(
+            recorder.start_for_generation(
+                identity,
+                Some(f9_initial),
+                Some(f9_path.clone()),
+                generation,
+            ),
+            crate::session::RecorderEvent::Started
+        );
+        for tick in 3..6 {
+            active
+                .step(
+                    MonoTime(Duration::from_millis(tick * 8)),
+                    Duration::from_millis(8),
+                    WalkCommand {
+                        forward: -0.25,
+                        right: 0.5,
+                        view_angles: qf_math::ViewAngles::new(-3.0, 117.0, 0.0),
+                        ..WalkCommand::default()
+                    },
+                    &mut PlayerInput::default,
+                    &mut recorder,
+                )
+                .unwrap();
+        }
+        assert_eq!(recorder.tick_count(), 3);
+        assert_eq!(
+            recorder.stop_recording(),
+            crate::session::RecorderEvent::Saved
+        );
+
+        let replay_world = BspWorld::new(&active.state.content.map.bsp);
+        for (path, expected_initial) in [(launch_path, initial), (f9_path, f9_initial)] {
+            let text = std::fs::read_to_string(path).unwrap();
+            let recording = Recording::from_text(&text).unwrap();
+            assert_eq!(recording.initial.state, expected_initial);
+            assert_eq!(recording.ticks.len(), 3);
+            let replayed = replay(
+                &replay_world,
+                &qf_sim::movement::pmove::PmoveRules::default(),
+                &recording,
+            );
+            assert_eq!(replayed.len(), recording.ticks.len());
+            for (replayed, recorded) in replayed.iter().zip(&recording.ticks) {
+                assert_eq!(replayed, &recorded.result);
+            }
+        }
+    }
+
+    #[test]
+    fn recording_discontinuities_flush_before_bad_ticks_and_leave_replay_clean() {
+        use qf_sim::recording::{Recording, replay};
+
+        struct RecordingFiles(Vec<std::path::PathBuf>);
+        impl Drop for RecordingFiles {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(0);
+        for kind in [
+            "correction",
+            "subthreshold",
+            "gravity",
+            "movement-lock",
+            "teleport",
+            "death",
+            "spectator",
+            "noclip",
+            "nonpredicted",
+        ] {
+            let mut active = snapshot_fixture();
+            let id = NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed);
+            let prefix = format!("round3-discontinuity-{kind}-{}-{id}", std::process::id());
+            let first_path = std::env::temp_dir().join(format!("{prefix}-before.qfrec"));
+            let second_path = std::env::temp_dir().join(format!("{prefix}-after.qfrec"));
+            let _files = RecordingFiles(vec![first_path.clone(), second_path.clone()]);
+            let identity = active.loaded_map().identity.clone();
+            let initial = active.local_walk_pmove_state().unwrap();
+            let mut recorder = MovementRecorder::default();
+            assert_eq!(
+                recorder.start_for_generation(
+                    identity.clone(),
+                    Some(initial),
+                    Some(first_path.clone()),
+                    active.spawn_count(),
+                ),
+                crate::session::RecorderEvent::Started
+            );
+
+            for tick in 0..2 {
+                let output = active
+                    .step(
+                        MonoTime(Duration::from_millis(tick * 8)),
+                        Duration::from_millis(8),
+                        WalkCommand {
+                            forward: 0.5,
+                            right: -0.25,
+                            ..WalkCommand::default()
+                        },
+                        &mut PlayerInput::default,
+                        &mut recorder,
+                    )
+                    .unwrap();
+                assert_eq!(output.recorder_event, None);
+            }
+            assert_eq!(recorder.tick_count(), 2);
+
+            let mut authoritative = active.state.world.local_player.clone();
+            authoritative.pmove = active.local_walk_pmove_state().unwrap();
+            match kind {
+                "correction" => authoritative.pmove.origin.x += 8.0,
+                "subthreshold" => authoritative.pmove.origin.x += 0.000_01,
+                "gravity" => authoritative.pmove.gravity = 400,
+                "movement-lock" => {
+                    authoritative.movement_locked = true;
+                    authoritative.pmove.stats.features &= !qf_sim::movement::pmove::PMFEAT_WALLJUMP;
+                    authoritative.pmove.stats.max_speed = 0;
+                    authoritative.pmove.stats.dash_speed = 0;
+                }
+                "teleport" => {
+                    authoritative.teleport_seq = authoritative.teleport_seq.wrapping_add(1)
+                }
+                "death" => {
+                    authoritative.alive = false;
+                    authoritative.health = 0;
+                    authoritative.pmove.pm_type = PmType::Freeze;
+                }
+                "spectator" => {
+                    authoritative.team = Team::Spectator;
+                    authoritative.pmove.pm_type = PmType::Spectator;
+                }
+                "noclip" => authoritative.noclip = true,
+                "nonpredicted" => authoritative.pmove.flags |= PMF_NO_PREDICTION,
+                _ => unreachable!(),
+            }
+            queue_full_snapshot(&mut active, 1, 1, authoritative);
+
+            let output = active
+                .step(
+                    MonoTime(Duration::from_millis(16)),
+                    Duration::from_millis(8),
+                    WalkCommand {
+                        forward: -0.75,
+                        ..WalkCommand::default()
+                    },
+                    &mut PlayerInput::default,
+                    &mut recorder,
+                )
+                .unwrap();
+            assert_eq!(
+                output.recorder_event,
+                Some(crate::session::RecorderEvent::Saved),
+                "{kind}"
+            );
+            assert!(!recorder.is_recording(), "{kind}");
+
+            let replay_bsp = std::sync::Arc::clone(&active.state.content.map.bsp);
+            let replay_world = BspWorld::new(&replay_bsp);
+            let replay_segment = |path: &std::path::Path, expected_ticks| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let recording = Recording::from_text(&text).unwrap();
+                assert_eq!(recording.ticks.len(), expected_ticks, "{kind}");
+                let replayed = replay(
+                    &replay_world,
+                    &qf_sim::movement::pmove::PmoveRules::default(),
+                    &recording,
+                );
+                assert_eq!(replayed.len(), recording.ticks.len(), "{kind}");
+                for (replayed, recorded) in replayed.iter().zip(&recording.ticks) {
+                    assert_eq!(replayed, &recorded.result, "{kind}");
+                }
+            };
+            replay_segment(&first_path, 2);
+            if matches!(kind, "death" | "spectator" | "noclip" | "nonpredicted") {
+                let mut respawn = active.state.world.local_player.clone();
+                respawn.alive = true;
+                respawn.health = 100;
+                respawn.team = Team::Alpha;
+                respawn.pmove = active
+                    .state
+                    .prediction
+                    .pmove_state()
+                    .copied()
+                    .unwrap_or(respawn.pmove);
+                respawn.pmove.pm_type = PmType::Normal;
+                respawn.pmove.flags &= !PMF_NO_PREDICTION;
+                respawn.noclip = false;
+                queue_full_snapshot(&mut active, 2, 2, respawn);
+                let output = active
+                    .step(
+                        MonoTime(Duration::from_millis(24)),
+                        Duration::ZERO,
+                        WalkCommand::default(),
+                        &mut PlayerInput::default,
+                        &mut recorder,
+                    )
+                    .unwrap();
+                assert_eq!(output.recorder_event, None);
+                assert!(active.local_walk_pmove_state().is_some());
+                active.clear_pending_recording_discontinuity();
+            }
+
+            let next_initial = active.local_walk_pmove_state().unwrap();
+            assert_eq!(
+                recorder.start_for_generation(
+                    identity,
+                    Some(next_initial),
+                    Some(second_path.clone()),
+                    active.spawn_count(),
+                ),
+                crate::session::RecorderEvent::Started,
+                "{kind}"
+            );
+            let next_start_ms = if matches!(kind, "death" | "spectator" | "noclip" | "nonpredicted")
+            {
+                32
+            } else {
+                24
+            };
+            for tick in 0..2 {
+                active
+                    .step(
+                        MonoTime(Duration::from_millis(next_start_ms + tick * 8)),
+                        Duration::from_millis(8),
+                        WalkCommand {
+                            forward: -0.25,
+                            right: 0.5,
+                            ..WalkCommand::default()
+                        },
+                        &mut PlayerInput::default,
+                        &mut recorder,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(recorder.tick_count(), 2, "{kind}");
+            assert_eq!(
+                recorder.stop_recording(),
+                crate::session::RecorderEvent::Saved,
+                "{kind}"
+            );
+            replay_segment(&second_path, 2);
+        }
+    }
+    #[test]
+    fn authenticated_new_generation_datagrams_flush_and_terminate() {
+        use qf_sim::recording::{Recording, replay};
+
+        struct RecordingFile(std::path::PathBuf);
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(0);
+        for kind in ["reliable", "snapshot"] {
+            let active = snapshot_fixture();
+            let token = active.state.core.token;
+            let expected = active.spawn_count();
+            let received = SpawnCount(NonZeroU32::new(2).unwrap());
+            let identity = active.loaded_map().identity.clone();
+            let initial = active.local_walk_pmove_state().unwrap();
+            let bsp = std::sync::Arc::clone(&active.state.content.map.bsp);
+            let datagram = match kind {
+                "reliable" => encoded_server_reliable(
+                    token,
+                    MonoTime::ZERO,
+                    S2CReliable::ServerData {
+                        spawn_count: received,
+                        gametype: active.state.spec.gametype.clone(),
+                        flags: active.state.spec.flags,
+                        map_name: active.state.spec.map_name.clone(),
+                        map_entry: active.state.spec.map_entry.clone(),
+                        map_sha256: active.state.spec.map_sha256,
+                        content_manifest: active.state.spec.content_manifest.clone(),
+                        content_http_url: active.state.spec.content_http_url.clone(),
+                        server_info: active.state.spec.server_info.clone(),
+                        max_clients: active.state.spec.max_clients,
+                        local_slot: active.state.spec.local_slot,
+                        options_schema: active.state.spec.options_schema.clone(),
+                    },
+                ),
+                "snapshot" => encoded_server_snapshot(
+                    token,
+                    MonoTime::ZERO,
+                    SnapshotPacket {
+                        spawn_count: received,
+                        server_tick: 1,
+                        base_tick: None,
+                        acked_cmd_seq: 0,
+                        local_player: active.state.world.local_player.clone(),
+                        roster_upserts: Vec::new(),
+                        roster_removed: Vec::new(),
+                        movers: Vec::new(),
+                        movers_removed: Vec::new(),
+                        projectiles_upserted: Vec::new(),
+                        projectiles_removed: Vec::new(),
+                        entity_visibility:
+                            qf_protocol::messages::EntityVisibilityWire::FullBitset {
+                                lump_count: 0,
+                                bits: Vec::new(),
+                            },
+                        dynamic_models_upserted: Vec::new(),
+                        dynamic_models_removed: Vec::new(),
+                        gametype_hud: None,
+                    },
+                ),
+                _ => unreachable!(),
+            };
+            let path = std::env::temp_dir().join(format!(
+                "round4-generation-{kind}-{}-{}.qfrec",
+                std::process::id(),
+                NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _file = RecordingFile(path.clone());
+            let mut recorder = MovementRecorder::default();
+            assert_eq!(
+                recorder.start_for_generation(
+                    identity,
+                    Some(initial),
+                    Some(path.clone()),
+                    expected
+                ),
+                crate::session::RecorderEvent::Started
+            );
+            let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client_socket.set_nonblocking(true).unwrap();
+            let client_addr = client_socket.local_addr().unwrap();
+            let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut session = NetworkSession {
+                phase: ClientPhase::Active(active),
+                socket: client_socket,
+                resources: ClientResources::new(AssetManager::new(), None),
+                worker: None,
+                worker_request_id: None,
+                recorder,
+                local_server: None,
+                clock_origin: Instant::now(),
+                shutdown: false,
+            };
+            server_socket.send_to(&datagram, client_addr).unwrap();
+
+            let error = session.pump(MonoTime::ZERO).unwrap_err();
+            assert!(matches!(
+                error,
+                ConnectionError::GenerationChanged { expected: old, received: new }
+                    if old == expected && new == received
+            ));
+            assert!(!session.recorder.is_recording());
+            assert!(session.active().is_none());
+            assert!(matches!(session.status(), ConnectionUiStatus::Error(_)));
+            let recording = Recording::from_text(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert!(recording.ticks.is_empty());
+            let replayed = replay(&BspWorld::new(&bsp), &PmoveRules::default(), &recording);
+            assert!(replayed.is_empty());
+        }
+    }
+    #[test]
+    fn mover_contact_stops_before_the_first_unreplayable_static_tick() {
+        use qf_sim::recording::{Recording, replay};
+
+        struct RecordingFile(std::path::PathBuf);
+        impl Drop for RecordingFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static NEXT_RECORDING_ID: AtomicU64 = AtomicU64::new(0);
+        let mut active = snapshot_fixture();
+        let initial = PmoveState::new(Vec3::new(0.0, 0.0, 32.0));
+        active.state.world.local_player.pmove = initial;
+        active.state.prediction = ClientPrediction::new(
+            &active.state.world.local_player,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        active.state.world.movers.insert(
+            7,
+            MoverPose {
+                entity: 7,
+                model: 1,
+                origin: Vec3::ZERO,
+                angles: Vec3::ZERO,
+            },
+        );
+        let path = std::env::temp_dir().join(format!(
+            "round4-mover-contact-{}-{}.qfrec",
+            std::process::id(),
+            NEXT_RECORDING_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _file = RecordingFile(path.clone());
+        let mut recorder = MovementRecorder::default();
+        assert_eq!(
+            recorder.start_for_generation(
+                active.loaded_map().identity.clone(),
+                Some(initial),
+                Some(path.clone()),
+                active.spawn_count(),
+            ),
+            crate::session::RecorderEvent::Started
+        );
+
+        let output = active
+            .step(
+                MonoTime(Duration::ZERO),
+                Duration::from_millis(8),
+                WalkCommand::default(),
+                &mut PlayerInput::default,
+                &mut recorder,
+            )
+            .unwrap();
+        assert_eq!(
+            output.recorder_event,
+            Some(crate::session::RecorderEvent::Saved)
+        );
+        assert!(!recorder.is_recording());
+        let recording = Recording::from_text(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(recording.initial.state, initial);
+        assert!(recording.ticks.is_empty());
+        let replayed = replay(
+            &BspWorld::new(&active.state.content.map.bsp),
+            &PmoveRules::default(),
+            &recording,
+        );
+        assert!(replayed.is_empty());
+    }
+    #[test]
+    fn custom_gametype_content_verifies_without_inventing_its_filter() {
+        let active = snapshot_fixture_for_gametype(GametypeWire::Custom("arena_script".into()));
+
+        assert_eq!(
+            active.state.content.gametype,
+            GametypeKind::Custom("arena_script".into())
+        );
+        assert_eq!(
+            active.state.content.spec.gametype,
+            GametypeWire::Custom("arena_script".into())
+        );
+        assert!(active.state.content.audio.initial_speaker_events.is_empty());
+        assert!(active.state.content.audio.mover_specs.is_empty());
+    }
+    #[test]
+    fn custom_candidate_visibility_defaults_hidden_beyond_authoritative_bitset() {
+        let mut active = snapshot_fixture();
+        active.state.content.candidate_lump_indices = vec![5, usize::from(u16::MAX) + 1];
+        active.state.presented_visibility.insert(5, (true, 0, true));
+        active.state.initial_visibility_pending = true;
+
+        let mut recorder = MovementRecorder::default();
+        let output = active
+            .step(
+                MonoTime::ZERO,
+                Duration::ZERO,
+                WalkCommand::default(),
+                &mut || PlayerInput::default(),
+                &mut recorder,
+            )
+            .unwrap();
+
+        assert_eq!(
+            active.visibility(),
+            vec![(5, true), (usize::from(u16::MAX) + 1, false)]
+        );
+        assert!(output.events.visibility.contains(&(5, false)));
+        assert!(output.events.visibility.contains(&(5, true)));
+        assert!(
+            output
+                .events
+                .visibility
+                .contains(&(usize::from(u16::MAX) + 1, false))
+        );
+    }
+
+    #[test]
+    fn redacted_remote_player_has_no_snapshot_or_network_pose_fallback() {
+        let mut active = snapshot_fixture();
+        let slot = SlotId::new(3).unwrap();
+        active.state.world.players.insert(
+            slot.as_u8(),
+            qf_protocol::PlayerRosterEntry {
+                slot,
+                name: Some("hidden".into()),
+                is_bot: false,
+                team: Team::Beta,
+                alive: true,
+                ready: false,
+                is_carrier: true,
+                teleport_seq: 0,
+                pose: None,
+            },
+        );
+
+        let snapshot = active.snapshot();
+        assert!(!snapshot.players.iter().any(|player| player.slot == 3));
+        assert!(
+            !active
+                .network_players()
+                .iter()
+                .any(|player| player.slot == 3)
+        );
     }
     fn prediction_with_commands(count: usize, first_seq: u32) -> ClientPrediction {
         let snapshot = qf_protocol::LocalPlayerSnap {
@@ -3489,6 +4544,40 @@ mod tests {
             );
             assert_eq!(selected, Some(first_weapon), "drop {dropped}");
         }
+    }
+    fn encoded_server_reliable(
+        token: SessionToken,
+        now: MonoTime,
+        message: S2CReliable,
+    ) -> Vec<u8> {
+        let mut endpoint = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, now);
+        endpoint.queue_reliable(&message).unwrap();
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = endpoint
+            .poll_transmit(now, 0, None, &mut bytes)
+            .unwrap()
+            .unwrap();
+        bytes[..length].to_vec()
+    }
+
+    fn encoded_server_snapshot(
+        token: SessionToken,
+        now: MonoTime,
+        packet: SnapshotPacket,
+    ) -> Vec<u8> {
+        let mut endpoint = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, now);
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let tick = packet.server_tick;
+        let length = endpoint
+            .poll_transmit(
+                now,
+                tick,
+                Some(&UnreliableBody::Snapshot(packet)),
+                &mut bytes,
+            )
+            .unwrap()
+            .unwrap();
+        bytes[..length].to_vec()
     }
     fn config() -> ConnectConfig {
         ConnectConfig {
@@ -4293,6 +5382,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn server_data_accepts_custom_gametype_without_inventing_a_filter() {
+        let mut message = server_data(Vec::new(), None);
+        let S2CReliable::ServerData { gametype, .. } = &mut message else {
+            unreachable!();
+        };
+        *gametype = GametypeWire::Custom("arena_script".into());
+
+        let spec = server_content_spec(message, SlotId::new(2).unwrap()).unwrap();
+        assert_eq!(spec.gametype, GametypeWire::Custom("arena_script".into()));
+    }
     #[test]
     fn server_data_loading_failure_never_queues_begin() {
         let (mut phase, token, start) = completed_handshake(true);

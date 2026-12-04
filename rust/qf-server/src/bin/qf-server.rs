@@ -54,8 +54,8 @@ struct Args {
     enemy: bool,
     #[arg(long)]
     bot_script: Option<PathBuf>,
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
-    max_clients: u8,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=64))]
+    max_clients: Option<u8>,
     #[arg(long, default_value_t = 125, value_parser = clap::value_parser!(u16).range(1..=125))]
     snapshot_hz: u16,
     #[arg(long)]
@@ -98,15 +98,12 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = Args::parse();
     validate_args(&args)?;
+    let bot_count = args.bots.unwrap_or(if args.enemy { 1 } else { 0 });
+    let max_clients = effective_max_clients(args.max_clients, bot_count)?;
     let _trace_guard = init_tracing(args.trace.as_deref())?;
 
     let mut assets = AssetManager::new();
-    for directory in &args.game_dirs {
-        assets
-            .mount_pk3_dir(directory)
-            .map_err(|error| format!("cannot mount PK3s in {}: {error}", directory.display()))?;
-        assets.mount_dir(directory);
-    }
+    mount_content_dirs(&mut assets, &default_game_dirs(), &args.game_dirs)?;
 
     let map_path = args
         .map
@@ -172,13 +169,6 @@ fn run() -> Result<(), String> {
         RhaiGametypeHost::compile(&gametype_source)
             .map_err(|error| format!("cannot compile gametype script: {error}"))?,
     );
-    let bot_count = args.bots.unwrap_or(if args.enemy { 1 } else { 0 });
-    if bot_count > args.max_clients {
-        return Err(format!(
-            "bot count ({bot_count}) cannot exceed --max-clients ({})",
-            args.max_clients
-        ));
-    }
     let bot_source = if bot_count > 0 {
         match &args.bot_script {
             Some(path) => fs::read_to_string(path)
@@ -192,11 +182,7 @@ fn run() -> Result<(), String> {
     let pure = map_is_pk3 && (args.pure || !args.no_pure);
     let paks = distributable_paks(assets.mounted_paks(), selected_map_pak.as_ref());
     let allowed_paks: Vec<[u8; 32]> = paks.iter().map(|pak| pak.sha256).collect();
-    let required_paks: HashSet<[u8; 32]> = if pure {
-        allowed_paks.iter().copied().collect()
-    } else {
-        selected_map_pak.iter().map(|pak| pak.sha256).collect()
-    };
+    let required_paks: HashSet<[u8; 32]> = selected_map_pak.iter().map(|pak| pak.sha256).collect();
     if pure {
         assets.set_pure_paks(Some(&allowed_paks));
     }
@@ -218,7 +204,7 @@ fn run() -> Result<(), String> {
     let mut game = ServerMatch::from_bsp(
         ServerConfig {
             seed,
-            max_clients: args.max_clients,
+            max_clients,
             flags: ServerFlags {
                 pure,
                 cheats: args.cheats,
@@ -318,7 +304,7 @@ fn run() -> Result<(), String> {
             ),
             ("map_sha256".into(), map_sha256_hex),
         ],
-        max_clients: args.max_clients,
+        max_clients,
         local_slot: SlotId::new(0).expect("zero is a valid slot"),
         options_schema,
     };
@@ -575,6 +561,102 @@ fn read_verified_map_entry(
     Ok((map_entry, vfs_bytes))
 }
 
+fn effective_max_clients(requested: Option<u8>, bot_count: u8) -> Result<u8, String> {
+    if let Some(max_clients) = requested {
+        if bot_count >= max_clients {
+            return Err(format!(
+                "bot count ({bot_count}) must be less than --max-clients ({max_clients}) to leave a human slot"
+            ));
+        }
+        return Ok(max_clients);
+    }
+    Ok(16_u8.max(bot_count + 1).min(64))
+}
+
+fn default_game_dirs() -> Vec<PathBuf> {
+    let appdata = std::env::var_os("APPDATA");
+    let home = std::env::var_os("HOME");
+    let downloads = managed_download_dir();
+    default_game_dirs_for(
+        cfg!(windows),
+        appdata.as_deref(),
+        home.as_deref(),
+        downloads,
+    )
+}
+
+fn managed_download_dir() -> Option<PathBuf> {
+    let config_dir = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("qfusion"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .map(|base| base.join("qfusion"))
+    };
+    config_dir.map(|dir| dir.join("downloads").join("basewsw"))
+}
+
+fn default_game_dirs_for(
+    is_windows: bool,
+    appdata: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    managed_cache: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut dirs = if is_windows {
+        vec![PathBuf::from(r"C:\Program Files (x86)\Warsow 2.1\basewsw")]
+    } else {
+        vec![
+            PathBuf::from("/usr/share/games/warsow/basewsw"),
+            PathBuf::from("/usr/local/share/games/warsow/basewsw"),
+        ]
+    };
+
+    if let Some(appdata) = appdata {
+        let user_warsow = PathBuf::from(appdata).join("Warsow 2.1");
+        dirs.push(user_warsow.join("basewsw"));
+        dirs.push(user_warsow.join("downloads").join("basewsw"));
+    }
+
+    if !is_windows && let Some(home) = home {
+        let user_warsow = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("warsow-2.1");
+        dirs.push(user_warsow.join("basewsw"));
+        dirs.push(user_warsow.join("downloads").join("basewsw"));
+    }
+
+    if let Some(managed_cache) = managed_cache {
+        dirs.push(managed_cache);
+    }
+    dirs
+}
+
+fn mount_content_dirs(
+    assets: &mut AssetManager,
+    defaults: &[PathBuf],
+    explicit: &[PathBuf],
+) -> Result<(), String> {
+    for directory in defaults.iter().filter(|directory| directory.is_dir()) {
+        match assets.mount_pk3_dir(directory) {
+            Ok(packs) => {
+                tracing::info!(packs, directory = %directory.display(), "default content packs mounted")
+            }
+            Err(error) => {
+                tracing::warn!(directory = %directory.display(), %error, "cannot mount default content directory")
+            }
+        }
+        assets.mount_dir(directory);
+    }
+    for directory in explicit.iter().filter(|directory| directory.is_dir()) {
+        assets
+            .mount_pk3_dir(directory)
+            .map_err(|error| format!("cannot mount PK3s in {}: {error}", directory.display()))?;
+        assets.mount_dir(directory);
+    }
+    Ok(())
+}
 fn validate_args(args: &Args) -> Result<(), String> {
     validate_pure_map(
         args.pure,
@@ -738,7 +820,7 @@ mod binary_tests {
             use std::sync::atomic::{AtomicU64, Ordering};
 
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::current_dir().unwrap().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 ".qf-server-map-test-{}-{}.pk3",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
@@ -748,6 +830,28 @@ mod binary_tests {
         }
     }
 
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                ".qf-server-content-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     impl Drop for TestPk3 {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
@@ -830,6 +934,76 @@ mod binary_tests {
         fs::write(path, archive).unwrap();
     }
 
+    #[test]
+    fn default_roots_match_the_client_search_order() {
+        let appdata = PathBuf::from(r"C:\Users\Tester\AppData\Roaming");
+        let home = PathBuf::from(r"C:\Users\Tester");
+        let managed = PathBuf::from(r"C:\Users\Tester\AppData\Roaming\qfusion\downloads\basewsw");
+
+        assert_eq!(
+            default_game_dirs_for(
+                true,
+                Some(appdata.as_os_str()),
+                Some(home.as_os_str()),
+                Some(managed.clone()),
+            ),
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Warsow 2.1\basewsw"),
+                appdata.join("Warsow 2.1").join("basewsw"),
+                appdata.join("Warsow 2.1").join("downloads").join("basewsw"),
+                managed,
+            ]
+        );
+    }
+
+    #[test]
+    fn effective_capacity_leaves_a_human_slot_and_honors_explicit_limits() {
+        for (bots, expected) in [(0, 16), (15, 16), (16, 17), (63, 64)] {
+            assert_eq!(effective_max_clients(None, bots), Ok(expected));
+        }
+        assert_eq!(effective_max_clients(Some(2), 1), Ok(2));
+        let error = effective_max_clients(Some(2), 2).unwrap_err();
+        assert!(error.contains("must be less than --max-clients"));
+    }
+
+    #[test]
+    fn content_roots_skip_missing_paths_keep_precedence_and_leave_map_last() {
+        let fixture = TestDirectory::new();
+        let defaults = fixture.0.join("defaults");
+        let explicit = fixture.0.join("explicit");
+        fs::create_dir_all(&defaults).unwrap();
+        fs::create_dir_all(&explicit).unwrap();
+        write_test_pk3(
+            &defaults.join("shared.pk3"),
+            &[("priority.txt", b"default"), ("loose.txt", b"default")],
+        );
+        write_test_pk3(
+            &explicit.join("shared.pk3"),
+            &[("priority.txt", b"explicit")],
+        );
+        fs::write(explicit.join("loose.txt"), b"explicit loose").unwrap();
+        let map = fixture.0.join("map.pk3");
+        write_test_pk3(&map, &[("priority.txt", b"selected map")]);
+        let missing = fixture.0.join("missing");
+
+        let mut assets = AssetManager::new();
+        mount_content_dirs(
+            &mut assets,
+            &[missing.clone(), defaults],
+            &[missing, explicit],
+        )
+        .unwrap();
+        assert_eq!(assets.read("priority.txt").unwrap(), b"explicit");
+        assert_eq!(assets.read("loose.txt").unwrap(), b"explicit loose");
+
+        assets.mount_pk3(&map).unwrap();
+        assert_eq!(assets.read("priority.txt").unwrap(), b"selected map");
+        assert_eq!(assets.read("loose.txt").unwrap(), b"explicit loose");
+        assert_eq!(
+            assets.mounted_paks().last().unwrap().path,
+            map.canonicalize().unwrap()
+        );
+    }
     #[test]
     fn unsafe_pk3_entries_are_rejected_for_explicit_and_auto_selection_in_both_purity_modes() {
         let cases = [

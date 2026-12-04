@@ -60,6 +60,13 @@ pub enum LocalServerError {
         executable: PathBuf,
         detail: String,
     },
+    ServerBuildFailed {
+        detail: String,
+    },
+    ServerBuildTimeout {
+        timeout: Duration,
+        cleanup_detail: Option<String>,
+    },
     ReaderThreadFailed {
         stream: String,
         detail: String,
@@ -114,6 +121,22 @@ impl fmt::Display for LocalServerError {
                 executable.display(),
                 detail
             ),
+            Self::ServerBuildFailed { detail } => {
+                write!(formatter, "failed to build local qf-server: {detail}")
+            }
+            Self::ServerBuildTimeout {
+                timeout,
+                cleanup_detail,
+            } => {
+                write!(
+                    formatter,
+                    "timed out building local qf-server after {timeout:?}"
+                )?;
+                if let Some(detail) = cleanup_detail {
+                    write!(formatter, "; cargo cleanup: {detail}")?;
+                }
+                Ok(())
+            }
             Self::ReaderThreadFailed { stream, detail } => {
                 write!(formatter, "local server {stream} reader failed: {detail}")
             }
@@ -176,6 +199,162 @@ fn is_regular_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
+const SERVER_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+const AUTO_BUILT_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn client_target_dir(current_exe: &Path) -> Option<(PathBuf, bool)> {
+    let expected_name = if cfg!(windows) {
+        "qf-client.exe"
+    } else {
+        "qf-client"
+    };
+    if current_exe.file_name()? != OsStr::new(expected_name) {
+        return None;
+    }
+    let profile = current_exe.parent()?.file_name()?.to_str()?;
+    let release = match profile {
+        "debug" => false,
+        "release" => true,
+        _ => return None,
+    };
+    Some((current_exe.parent()?.parent()?.to_path_buf(), release))
+}
+
+fn cargo_workspace_root() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    (root.join("Cargo.toml").is_file()
+        && root
+            .join("rust")
+            .join("qf-server")
+            .join("Cargo.toml")
+            .is_file())
+    .then(|| root.to_path_buf())
+}
+
+fn build_server_binary(
+    target_dir: &Path,
+    release: bool,
+    workspace_root: &Path,
+) -> Result<PathBuf, LocalServerError> {
+    let manifest = workspace_root.join("Cargo.toml");
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--bin")
+        .arg("qf-server")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .stdin(Stdio::null());
+    if release {
+        command.arg("--release");
+    }
+
+    let child = command
+        .spawn()
+        .map_err(|error| LocalServerError::ServerBuildFailed {
+            detail: format!("could not start cargo: {error}"),
+        })?;
+    let mut cleanup = ChildCleanupGuard::new(child);
+    let deadline = Instant::now() + SERVER_BUILD_TIMEOUT;
+    loop {
+        let status = match cleanup
+            .child_mut()
+            .expect("cargo child remains supervised until it exits")
+            .try_wait()
+        {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let cleanup_detail = cleanup.take().and_then(|child| reap_child(child).err());
+                    return Err(LocalServerError::ServerBuildTimeout {
+                        timeout: SERVER_BUILD_TIMEOUT,
+                        cleanup_detail,
+                    });
+                }
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => {
+                return Err(LocalServerError::ServerBuildFailed {
+                    detail: format!("could not supervise cargo: {error}"),
+                });
+            }
+        };
+
+        if !status.success() {
+            return Err(LocalServerError::ServerBuildFailed {
+                detail: format!("cargo exited with {status}"),
+            });
+        }
+        break;
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let executable = target_dir.join(profile).join(server_name());
+    if !is_regular_file(&executable) {
+        return Err(LocalServerError::ServerBuildFailed {
+            detail: format!(
+                "cargo succeeded but '{}' was not created",
+                executable.display()
+            ),
+        });
+    }
+    Ok(executable)
+}
+
+struct ServerBinaryResolution {
+    executable: PathBuf,
+    built_on_demand: bool,
+}
+
+fn resolve_server_binary_with_fallback(
+    explicit: Option<&Path>,
+    env_server_bin: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    path_value: Option<&OsStr>,
+) -> Result<ServerBinaryResolution, LocalServerError> {
+    match resolve_server_binary_with(explicit, env_server_bin, current_exe, path_value) {
+        Ok(executable) => Ok(ServerBinaryResolution {
+            executable,
+            built_on_demand: false,
+        }),
+        Err(error @ LocalServerError::BinaryNotFound { .. })
+            if explicit.is_none() && env_server_bin.is_none_or(OsStr::is_empty) =>
+        {
+            let Some(current_exe) = current_exe else {
+                return Err(error);
+            };
+            let Some((target_dir, release)) = client_target_dir(current_exe) else {
+                return Err(error);
+            };
+            let Some(workspace_root) = cargo_workspace_root() else {
+                return Err(error);
+            };
+            let executable = build_server_binary(&target_dir, release, &workspace_root)?;
+            Ok(ServerBinaryResolution {
+                executable,
+                built_on_demand: true,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_server_binary_for_current_process(
+    explicit: Option<&Path>,
+) -> Result<ServerBinaryResolution, LocalServerError> {
+    let env_server_bin = std::env::var_os("QF_SERVER_BIN");
+    let current_exe = std::env::current_exe().ok();
+    let path_value = std::env::var_os("PATH");
+    resolve_server_binary_with_fallback(
+        explicit,
+        env_server_bin.as_deref(),
+        current_exe.as_deref(),
+        path_value.as_deref(),
+    )
+}
+
 fn resolve_server_binary_with(
     explicit: Option<&Path>,
     env_server_bin: Option<&OsStr>,
@@ -232,20 +411,13 @@ fn resolve_server_binary_with(
     })
 }
 
-/// Resolves the local server executable without executing or shelling out to it.
+/// Resolves the local server executable, building it for eligible workspace launches.
 ///
-/// Resolution is explicit path, non-empty `QF_SERVER_BIN`, executable sibling,
-/// then `PATH`. Invalid explicit or environment paths fail immediately.
+/// Resolution is explicit path, non-empty `QF_SERVER_BIN`, executable sibling, then `PATH`.
+/// Only when all are absent does a client in this source workspace's debug/release target
+/// directory build the server on demand. Invalid explicit or environment paths fail immediately.
 pub fn resolve_server_binary(explicit: Option<&Path>) -> Result<PathBuf, LocalServerError> {
-    let env_server_bin = std::env::var_os("QF_SERVER_BIN");
-    let current_exe = std::env::current_exe().ok();
-    let path_value = std::env::var_os("PATH");
-    resolve_server_binary_with(
-        explicit,
-        env_server_bin.as_deref(),
-        current_exe.as_deref(),
-        path_value.as_deref(),
-    )
+    resolve_server_binary_for_current_process(explicit).map(|resolution| resolution.executable)
 }
 
 /// Parses one complete local-server readiness line.
@@ -877,10 +1049,19 @@ impl LocalServerProcess {
         clock: StartupClock,
         mut hooks: StartupHooks,
     ) -> Result<Self, LocalServerError> {
-        let executable = resolve_server_binary(config.server_bin.as_deref())?;
-        let gametype = match config.gametype {
+        let resolution = resolve_server_binary_for_current_process(config.server_bin.as_deref())?;
+        let executable = resolution.executable;
+        let startup_timeout = if resolution.built_on_demand {
+            config
+                .startup_timeout
+                .max(AUTO_BUILT_SERVER_STARTUP_TIMEOUT)
+        } else {
+            config.startup_timeout
+        };
+        let gametype = match &config.gametype {
             GametypeKind::Bomb => "bomb",
             GametypeKind::Freeplay => "freeplay",
+            GametypeKind::Custom(name) => name.as_str(),
         };
 
         let mut command = Command::new(&executable);
@@ -907,7 +1088,7 @@ impl LocalServerProcess {
             command.arg("--start-match");
         }
 
-        let deadline = clock().checked_add(config.startup_timeout);
+        let deadline = clock().checked_add(startup_timeout);
         if let Some(hook) = hooks.after_deadline_before_spawn.take() {
             hook();
         }
@@ -2124,6 +2305,65 @@ fn main() {
         delayed_thread
             .join()
             .expect("delayed stderr EOF thread should join");
+    }
+
+    #[test]
+    fn build_fallback_requires_a_top_level_target_client() {
+        let target = target_helper_root().join("build-fallback-eligibility");
+        let client_name = if cfg!(windows) {
+            "qf-client.exe"
+        } else {
+            "qf-client"
+        };
+        assert_eq!(
+            client_target_dir(&target.join("debug").join(client_name)),
+            Some((target.clone(), false))
+        );
+        assert_eq!(
+            client_target_dir(&target.join("release").join(client_name)),
+            Some((target.clone(), true))
+        );
+        assert_eq!(
+            client_target_dir(&target.join("debug").join("deps").join(client_name)),
+            None
+        );
+        assert_eq!(
+            client_target_dir(&target.join("bin").join(client_name)),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_overrides_never_enter_development_build_fallback() {
+        let client = target_helper_root()
+            .join("override-fallback-test")
+            .join("debug")
+            .join(if cfg!(windows) {
+                "qf-client.exe"
+            } else {
+                "qf-client"
+            });
+        let missing_explicit = client.parent().unwrap().join("missing-explicit");
+        let missing_env = client.parent().unwrap().join("missing-env");
+
+        assert!(matches!(
+            resolve_server_binary_with_fallback(
+                Some(&missing_explicit),
+                None,
+                Some(&client),
+                Some(OsStr::new("")),
+            ),
+            Err(LocalServerError::ExplicitBinaryNotFile { path, .. }) if path == missing_explicit
+        ));
+        assert!(matches!(
+            resolve_server_binary_with_fallback(
+                None,
+                Some(missing_env.as_os_str()),
+                Some(&client),
+                Some(OsStr::new("")),
+            ),
+            Err(LocalServerError::EnvironmentBinaryNotFile { path, .. }) if path == missing_env
+        ));
     }
 
     #[test]

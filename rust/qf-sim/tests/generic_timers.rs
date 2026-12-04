@@ -240,36 +240,19 @@ fn clear_removes_pending_and_due_and_never_reuses_ids() {
 }
 
 #[test]
-fn hidden_clear_timers_preserves_pending_and_queued_due_generic_timers_and_hash() {
+fn clear_sim_timers_removes_pending_and_queued_due_timers() {
     let mut map = single_map();
-    let pending = map.schedule_sim_timer(timer(100, None, "legacy-pending", 18));
-    let due = map.schedule_sim_timer(timer(8, None, "legacy-due", 19));
+    map.schedule_sim_timer(timer(100, None, "pending", 18));
+    map.schedule_sim_timer(timer(8, None, "due", 19));
 
     map.think(16);
     let hash = map.state_hash();
-    map.clear_timers();
+    map.clear_sim_timers();
 
-    assert_eq!(map.state_hash(), hash);
-    assert_eq!(
-        map.drain_due_timers(),
-        vec![FiredSimTimer {
-            id: due,
-            tag: "legacy-due".into(),
-            payload: 19,
-            due_ms: 8,
-        }]
-    );
+    assert_ne!(map.state_hash(), hash);
+    assert!(map.drain_due_timers().is_empty());
 
     map.think(100);
-    assert_eq!(
-        map.drain_due_timers(),
-        vec![FiredSimTimer {
-            id: pending,
-            tag: "legacy-pending".into(),
-            payload: 18,
-            due_ms: 100,
-        }]
-    );
     assert!(map.drain_due_timers().is_empty());
 }
 

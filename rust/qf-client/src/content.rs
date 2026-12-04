@@ -22,7 +22,7 @@ use qf_content::assets::paths;
 use qf_content::bsp::lightgrid::GridLight;
 use qf_content::bsp::{Bsp, WorldMesh, read_pk3_bsp};
 use qf_math::Vec3;
-use qf_sim::entities::{EntityAssetRequirements, Gametype, MapEntities, MoverPose};
+use qf_sim::entities::{EntityAssetRequirements, MapEntities, MapSpawnFilter, MoverPose};
 use qf_sim::movement::bsp_world::BspWorld;
 use qf_sim::movement::player::NoclipPlayer;
 use qf_sim::movement::pmove::{CONTENTS_SOLID, PmoveWorld};
@@ -381,24 +381,29 @@ impl LoadedMap {
         qf_render::map::RenderMapData::from_bsp(&self.bsp, &self.world_mesh, mover_poses)
     }
 
-    /// Spawn entities for free-for-all/freeplay map setup and log spawn warnings.
-    pub fn spawn_freeplay_entities(&self) -> MapEntities {
-        log_spawn_warnings(MapEntities::spawn_for_gametype(
+    /// Spawn map entities with a caller-provided, transient filter.
+    pub fn spawn_filter_entities(&self, filter: &MapSpawnFilter) -> MapEntities {
+        log_spawn_warnings(MapEntities::spawn_with_filter(
             &self.bsp.parsed_entities,
             &*self.bsp,
-            &Gametype::free_for_all(),
+            filter,
         ))
     }
 
-    /// Spawn entities for the supplied gametype and log every spawn warning.
-    pub fn spawn_gametype_entities(&self, gametype: &Gametype) -> MapEntities {
-        log_spawn_warnings(MapEntities::spawn_for_gametype(
-            &self.bsp.parsed_entities,
+    /// Spawn a presentation-only superset for a custom server gametype.
+    ///
+    /// The server does not replicate the custom script's map-spawn filter. Remove
+    /// the map's mode/team exclusion keys and enable generic pickups to build
+    /// candidates, then leave visibility decisions to the authoritative server.
+    pub fn spawn_custom_candidate_entities(&self) -> MapEntities {
+        let candidates = custom_candidate_entity_lump(&self.bsp.parsed_entities);
+        let filter = MapSpawnFilter::free_for_all();
+        log_spawn_warnings(MapEntities::spawn_with_filter(
+            &candidates,
             &*self.bsp,
-            gametype,
+            &filter,
         ))
     }
-
     /// Return a clone of the shared BSP `Arc`.
     pub fn bsp_arc(&self) -> Arc<Bsp> {
         Arc::clone(&self.bsp)
@@ -413,6 +418,19 @@ impl LoadedMap {
     }
 }
 
+fn custom_candidate_entity_lump(
+    source: &[qf_content::bsp::entities::Entity],
+) -> Vec<qf_content::bsp::entities::Entity> {
+    let mut candidates = source.to_vec();
+    for entity in &mut candidates {
+        entity.properties.retain(|(key, _)| {
+            !["gametype", "not_gametype", "notfree", "notduel", "notteam"]
+                .iter()
+                .any(|excluded| key.eq_ignore_ascii_case(excluded))
+        });
+    }
+    candidates
+}
 fn log_spawn_warnings(map: MapEntities) -> MapEntities {
     for warning in map.warnings() {
         tracing::warn!(entity = warning.entity, classname = %warning.classname, reason = warning.reason, "map entity spawn warning");
@@ -461,6 +479,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_candidate_lump_strips_only_mode_and_team_exclusions() {
+        let source = vec![qf_content::bsp::entities::Entity {
+            properties: vec![
+                ("classname".into(), "func_door".into()),
+                ("GAMETYPE".into(), "bomb".into()),
+                ("not_gametype".into(), "freeplay".into()),
+                ("notfree".into(), "1".into()),
+                ("notduel".into(), "1".into()),
+                ("notteam".into(), "1".into()),
+                ("origin".into(), "1 2 3".into()),
+            ],
+        }];
+
+        let candidates = custom_candidate_entity_lump(&source);
+        assert_eq!(
+            candidates[0].properties,
+            vec![
+                ("classname".into(), "func_door".into()),
+                ("origin".into(), "1 2 3".into()),
+            ]
+        );
+        assert_eq!(source[0].properties.len(), 7);
+    }
     #[test]
     fn default_roots_follow_platform_and_environment_order_without_mutating_env() {
         let managed = PathBuf::from(r"C:\fixtures\managed-cache");

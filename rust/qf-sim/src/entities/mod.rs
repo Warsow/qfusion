@@ -1,8 +1,8 @@
 //! Mode-blind map entity simulation shared by prediction and server simulation.
 //!
 //! The private ECS contains generic map entities, players, movers, projectiles,
-//! and simulation timers. Gametype, bot, script, HUD, and objective compatibility
-//! data is kept outside the ECS and does not participate in schedules or hashes.
+//! and simulation timers. Game-specific policy and presentation are owned by
+//! higher layers and are not retained by this simulation.
 //!
 //! Full player ticks run the deterministic phases `Movement -> Weapons -> Touch
 //! -> Movers -> Timers -> Replication -> Finish`. The public API exposes stable
@@ -31,14 +31,12 @@ mod components;
 #[cfg(test)]
 mod determinism_tests;
 mod events;
-mod gametype;
 mod hash;
 mod logic;
 mod map_entities;
 #[cfg(test)]
 mod mover_tests;
 mod movers;
-mod objectives;
 mod parse;
 mod pickups;
 #[cfg(test)]
@@ -47,6 +45,7 @@ mod players;
 mod replication;
 mod schedule;
 mod spawn;
+mod spawn_filter;
 #[cfg(test)]
 mod tests;
 mod timers;
@@ -55,14 +54,10 @@ mod weapons;
 
 pub use brush_models::BrushModels;
 pub use events::{Destination, MoverPose, Occupant, SpawnWarning, TriggerEvent, Victim};
-pub use gametype::{Gametype, MapSpawnFilter};
 pub use map_entities::MapEntities;
 pub use movers::{MoverWorld, PushedPlayer};
-#[doc(hidden)]
-pub use objectives::{
-    BombObjectiveState, BombPhase, BombSiteSpec, BombStateData, DueTimer, ScheduledTimerSpec,
-    SiteExplosionSpec,
-};
+pub use spawn_filter::MapSpawnFilter;
+
 pub use replication::{NetKey, NetPlayerRep, NetScope, ReplicationDelta};
 pub use timers::{FiredSimTimer, SimTimerSpec, TimerId};
 pub use touch::PlayerTouch;

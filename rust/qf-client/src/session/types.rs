@@ -1,49 +1,34 @@
-//! Shared values used by local and active client sessions.
+//! Shared values used by active network client sessions.
 //!
-//! Sessions run in 8 ms simulation ticks (125 Hz).
-//! [`crate::session::FixedTickAccumulator`] converts elapsed wall time into
-//! complete ticks and retains the sub-tick remainder.
-//! [`crate::session::SessionEvents`] and [`crate::session::SessionStepOutput`]
-//! describe one or more ticks since the previous call, while
-//! [`crate::session::SessionSnapshot`] is a complete
-//! point-in-time view for UI and rendering.
-//!
-//! The [`crate::session::types::ClientSession`] trait is implemented by [`crate::session::LocalGameSession`]
-//! and [`crate::session::ActiveSession`]. Bomb loadouts and HUD state are
-//! synchronized through the game-host script, and movement recording is handled
-//! separately from these in-memory session values.
+//! [`crate::session::FixedTickAccumulator`] converts elapsed wall time into complete 8 ms ticks.
+//! [`crate::session::SessionEvents`] and [`crate::session::SessionStepOutput`] describe the latest
+//! network-authoritative update, while [`crate::session::SessionSnapshot`] is the point-in-time
+//! presentation state consumed by the application.
 
-use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use qf_content::assets::{AssetManager, AssetReference};
-use qf_game::GameError;
 use qf_math::Vec3;
 use qf_sim::combat::{Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId};
 use qf_sim::entities::{DynamicModelView, EntityAssetRequirements, MoverPose, TriggerEvent};
 use qf_sim::movement::player::StepError;
-use qf_sim::movement::pmove::PmoveState;
-use qf_sim::movement::walk::{TickLogEntry, WalkCommand};
-use qf_sim::sim::SimEvent;
+use qf_sim::movement::walk::WalkCommand;
 use qf_sim::sound::{MoverSound, SoundEvent, SpeakerWarning};
-use qf_sim::value::Value;
 
 use crate::command::TeamChoice;
-use crate::content::LoadedMap;
-
 pub use crate::session::loadout::Loadout;
 
-/// The local match rules implemented by the session.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The server-authoritative gametype carried by snapshots and content metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GametypeKind {
-    /// Objective bomb match using the bomb gametype script.
+    /// Objective bomb match.
     Bomb,
-    /// Local free-movement or practice match using the freeplay script.
+    /// Free-movement or practice match.
     Freeplay,
+    /// A server-defined gametype whose script-specific behavior remains server-authoritative.
+    Custom(String),
 }
-
 /// The local camera behavior used by a spectator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpectatorMode {
@@ -123,7 +108,7 @@ pub struct ClientNetMetrics {
     pub baseline_fallback_count: u64,
 }
 
-/// Synchronized bomb-match HUD values, parsed from the GameHost script dictionary.
+/// Synchronized built-in Bomb HUD values parsed from an authoritative network payload.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BombHud {
     /// Script match phase, such as `"warmup"`, `"countdown"`, `"playing"`, or `"postmatch"`.
@@ -171,59 +156,6 @@ pub struct BombHud {
 }
 
 impl BombHud {
-    /// Parses script HUD values into a normalized, display-friendly structure.
-    ///
-    /// Numeric keys handled through the integer converter accept integer values
-    /// and rounded floating-point values. Text keys accept strings and flags
-    /// accept only `Value::Bool(true)`. Missing or mismatched values use zero,
-    /// an empty string, `false`, or `None` as appropriate. `"winner"` accepts
-    /// only an integer and otherwise defaults to `-1`; `"progress"` accepts only
-    /// a floating-point value and otherwise defaults to `0.0`.
-    pub fn from_values(values: &BTreeMap<String, Value>) -> Self {
-        let int = |key: &str| match values.get(key) {
-            Some(Value::Int(value)) => *value,
-            Some(Value::Float(value)) => value.round() as i64,
-            _ => 0,
-        };
-        let text = |key: &str| match values.get(key) {
-            Some(Value::Str(value)) => value.clone(),
-            _ => String::new(),
-        };
-        let flag = |key: &str| matches!(values.get(key), Some(Value::Bool(true)));
-        Self {
-            match_state: text("match_state"),
-            round_state: text("round_state"),
-            round: int("round"),
-            clock_ms: int("clock_ms"),
-            score: [int("score_alpha"), int("score_beta")],
-            team: int("team"),
-            attacker: flag("attacker"),
-            alive: flag("alive"),
-            health: int("health"),
-            armor: int("armor"),
-            carrying: flag("carrying"),
-            bomb: text("bomb"),
-            bomb_origin: match values.get("bomb_origin") {
-                Some(Value::Vec3(value)) => Some(*value),
-                _ => None,
-            },
-            site: text("bomb_site"),
-            plant_site: text("plant_site"),
-            progress: match values.get("progress") {
-                Some(Value::Float(value)) => *value as f32,
-                _ => 0.0,
-            },
-            winner: match values.get("winner") {
-                Some(Value::Int(value)) => *value,
-                _ => -1,
-            },
-            can_shoot: flag("can_shoot"),
-            ready: flag("ready"),
-            carrier_pref: flag("carrier_pref"),
-            spectating: flag("spectating"),
-        }
-    }
-
     /// Formats the HUD clock as `M:SS`, rounding up to the next second.
     ///
     /// Negative or missing clock values are displayed as `0:00`.
@@ -295,7 +227,7 @@ pub struct FixedTickAccumulator {
 impl FixedTickAccumulator {
     /// Adds elapsed time and reports how many complete 8 ms ticks are available.
     ///
-    /// Returns [`crate::session::SessionError::Step`] if adding the duration
+    /// Returns [`qf_sim::movement::player::StepError`] if adding the duration
     /// overflows or the tick count cannot fit in `usize`. Addition overflow
     /// leaves the remainder unchanged; a tick-count conversion failure leaves
     /// the newly added duration in the remainder.
@@ -315,15 +247,15 @@ impl FixedTickAccumulator {
     /// accumulator.commit_remainder();
     /// assert_eq!(accumulator.remainder, Duration::from_millis(2));
     /// ```
-    pub fn advance_ticks(&mut self, elapsed: Duration) -> Result<usize, SessionError> {
+    pub fn advance_ticks(&mut self, elapsed: Duration) -> Result<usize, StepError> {
         self.remainder = self
             .remainder
             .checked_add(elapsed)
-            .ok_or(SessionError::Step(StepError::ElapsedTimeOverflow))?;
+            .ok_or(StepError::ElapsedTimeOverflow)?;
         usize::try_from(
             self.remainder.as_nanos() / qf_sim::movement::player::TICK_DURATION.as_nanos(),
         )
-        .map_err(|_| SessionError::Step(StepError::TooManyTicks))
+        .map_err(|_| StepError::TooManyTicks)
     }
 
     /// Discards complete 8 ms ticks, retaining only sub-tick elapsed time.
@@ -358,65 +290,6 @@ pub struct SessionEvents {
     pub sounds: Vec<SoundEvent>,
 }
 
-impl SessionEvents {
-    /// Records one simulation event and reports whether it is a teleport trigger.
-    ///
-    /// Local-player movement events are appended to [`Self::movement`]; trigger,
-    /// weapon, pickup, and general sound events are also collected in their
-    /// matching fields. Movement events for other slots and damage/kill events
-    /// are ignored. For pickup events, visibility and a local pickup sound are
-    /// synthesized. When `last_fired` is supplied, `"Fired"` weapon events update
-    /// the map from attacker slot to most recently fired weapon.
-    ///
-    /// The return value is `true` only for a trigger whose variant is
-    /// [`qf_sim::entities::TriggerEvent::Teleport`].
-    pub fn record_sim_event(
-        &mut self,
-        event: SimEvent,
-        local_slot: usize,
-        last_fired: Option<&mut BTreeMap<usize, WeaponId>>,
-    ) -> bool {
-        match event {
-            SimEvent::Pmove { slot, event } if slot as usize == local_slot => {
-                self.movement.push(event)
-            }
-            SimEvent::Pmove { .. } => {}
-            SimEvent::Trigger(trigger) => {
-                let teleported = matches!(trigger, TriggerEvent::Teleport { .. });
-                self.triggers.push(trigger);
-                return teleported;
-            }
-            SimEvent::Weapon(event) => {
-                if let (WeaponEvent::Fired { player, weapon, .. }, Some(last_fired)) =
-                    (&event, last_fired)
-                {
-                    last_fired.insert(*player, *weapon);
-                }
-                self.weapons.push(event);
-            }
-            SimEvent::Pickup { event, origin } => {
-                self.pickup_events.push(event);
-                let (pickup, visible) = match event {
-                    qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, .. } => {
-                        (pickup, false)
-                    }
-                    qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => {
-                        (pickup, true)
-                    }
-                };
-                self.visibility.push((pickup, visible));
-                self.pickup_sounds
-                    .push(qf_sim::sound::sound_for_pickup_event(
-                        &event, origin, local_slot,
-                    ));
-            }
-            SimEvent::Sound(sound) => self.sounds.push(sound),
-            SimEvent::Damage(_) | SimEvent::Killed { .. } => {}
-        }
-        false
-    }
-}
-
 /// One kill-feed entry with attacker, victim, and weapon information.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KillFeedEntry {
@@ -433,6 +306,8 @@ pub struct KillFeedEntry {
 pub struct SessionStepOutput {
     /// Simulation and movement events collected while advancing fixed ticks.
     pub events: SessionEvents,
+    /// Recording lifecycle event raised during this step, if any.
+    pub recorder_event: Option<crate::session::RecorderEvent>,
     /// Whether rendering should rewrite the camera or player view.
     ///
     /// This is set for respawns, teleport triggers, and chase-spectator state.
@@ -454,7 +329,7 @@ pub struct AudioInitData {
     pub static_assets: Arc<[AssetReference]>,
     /// Named speaker sounds available to the audio system.
     pub speaker_sounds: Vec<String>,
-    /// Initial speaker sound events queued by the game-host script.
+    /// Initial map-speaker loops confirmed for this built-in content setup.
     pub initial_speaker_events: Vec<SoundEvent>,
     /// Speaker warnings discovered while loading the session.
     pub speaker_warnings: Vec<SpeakerWarning>,
@@ -465,7 +340,7 @@ pub struct AudioInitData {
 /// Lightweight player description included in a [`crate::session::SessionSnapshot`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionPlayer {
-    /// Zero-based GameHost player slot.
+    /// Zero-based server player slot.
     pub slot: usize,
     /// Display name; local enemy slots are `"ENEMY"` and others are `"PLAYER N"`.
     pub name: String,
@@ -483,10 +358,10 @@ pub struct SessionPlayer {
     pub is_local: bool,
 }
 
-/// Complete point-in-time state returned by [`crate::session::types::ClientSession::snapshot`].
+/// Complete point-in-time state returned by the active network session snapshot.
 #[derive(Clone, Debug)]
 pub struct SessionSnapshot {
-    /// Active Bomb or Freeplay gametype.
+    /// Active built-in or custom server gametype.
     pub gametype: GametypeKind,
     /// Match state; `"playing"` is synthesized for Freeplay.
     pub match_state: String,
@@ -539,7 +414,7 @@ pub struct SessionSnapshot {
     pub dynamic_models: Vec<DynamicModelView>,
     /// Entity asset requirements needed to render dynamic/session entities.
     pub entity_assets: Vec<EntityAssetRequirements>,
-    /// Descriptions of all host players.
+    /// Descriptions of players with a non-redacted authoritative pose.
     pub players: Vec<SessionPlayer>,
     /// Alive player counts as `(Alpha, Beta)`.
     pub team_alive_counts: (i32, i32),
@@ -562,181 +437,18 @@ pub struct SessionInput {
     pub can_shoot: bool,
 }
 
-/// An error produced while advancing or configuring a client session.
-#[derive(Debug)]
-pub enum SessionError {
-    /// A fixed-movement or elapsed-time error from the simulation step.
-    Step(StepError),
-    /// A gametype script or GameHost command error.
-    Game(GameError),
-}
-impl fmt::Display for SessionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Step(error) => error.fmt(formatter),
-            Self::Game(error) => error.fmt(formatter),
-        }
-    }
-}
-impl std::error::Error for SessionError {}
-impl From<StepError> for SessionError {
-    fn from(error: StepError) -> Self {
-        Self::Step(error)
-    }
-}
-impl From<GameError> for SessionError {
-    fn from(error: GameError) -> Self {
-        Self::Game(error)
-    }
-}
-
-/// Abstraction for stepping and configuring an embedded client game session.
-///
-/// Implementations advance complete fixed simulation ticks, expose a
-/// point-in-time snapshot, synchronize team/loadout state, and optionally
-/// provide tick logs for movement recording. [`crate::session::LocalGameSession`] and
-/// [`crate::session::ActiveSession`] provide concrete implementations. World positions and
-/// movement speeds use the simulation's world units; view angles are returned
-/// in degrees.
-pub trait ClientSession {
-    /// Installs the asset manager used for content and audio initialization.
-    fn set_asset_manager(&mut self, assets: Arc<AssetManager>);
-    /// Returns the currently installed asset manager.
-    fn asset_manager(&self) -> Option<Arc<AssetManager>>;
-    /// Returns static asset references associated with the loaded map, if available.
-    fn static_asset_references(&self) -> Option<Arc<[AssetReference]>>;
-    /// Returns asset requirements for entities created by the session.
-    fn entity_asset_requirements(&self) -> Vec<EntityAssetRequirements>;
-    /// Returns the complete audio initialization bundle if assets and static references are available.
-    fn audio_init_data(&self) -> Option<AudioInitData>;
-    /// Returns current map-mover poses.
-    fn movers(&self) -> Vec<MoverPose>;
-    /// Advances the session by elapsed wall time and collects one step of events.
-    ///
-    /// Complete 8 ms simulation ticks are run; after a successful step,
-    /// sub-tick time remains for the next call. Movement input is reused for every tick, while the weapon
-    /// callback supplies input for the first tick only. The callback is not
-    /// called when no complete tick fits in `elapsed`.
-    fn step(
-        &mut self,
-        map: &LoadedMap,
-        elapsed: Duration,
-        walk: WalkCommand,
-        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
-    ) -> Result<SessionStepOutput, SessionError>;
-    /// Refreshes and returns a complete snapshot of session, player, world, and HUD state.
-    fn snapshot(&mut self) -> SessionSnapshot;
-    /// Returns the local player's predicted movement state only when walking.
-    fn walk_state(&mut self) -> Option<PmoveState>;
-    /// Reports whether the local player is in walking movement rather than noclip/spectator mode.
-    fn is_walking(&mut self) -> bool;
-    /// Reports whether the gametype and player state currently allow firing.
-    fn can_shoot(&self) -> bool;
-    /// Returns the current weapon zoom timer in milliseconds, or `0` outside walking movement.
-    fn zoom_time(&mut self) -> i32;
-    /// Returns the camera eye position and view angles.
-    ///
-    /// The eye is `[x, y, z]` in world units and the angles are
-    /// `[pitch, yaw, roll]` in degrees.
-    fn view(&mut self) -> ([f32; 3], [f32; 3]);
-    /// Changes the local player's team or spectator choice.
-    ///
-    /// `"AnyTeam"` is implementation-defined balance selection. Script or host
-    /// failures are returned as [`crate::session::SessionError::Game`].
-    fn set_team(&mut self, choice: TeamChoice) -> Result<(), SessionError>;
-    /// Returns the session's active gametype.
-    fn gametype(&self) -> GametypeKind;
-    /// Sets the player's bomb-carrier preference.
-    ///
-    /// This is a no-op in Freeplay sessions.
-    fn set_carrier_pref(&mut self, enabled: bool) -> Result<(), SessionError>;
-    /// Toggles ready state while the local player is eligible in the lobby.
-    ///
-    /// Bomb warmup/countdown states are the relevant ready phases. Spectators
-    /// and other gametypes do not change ready state.
-    fn toggle_ready(&mut self) -> Result<(), SessionError>;
-    /// Cycles to the next living valid chase target, or to free-fly when none exist.
-    ///
-    /// This has no effect unless the local player is spectating.
-    fn cycle_chase_target(&mut self);
-    /// Toggles between free-fly spectator mode and a living chase target.
-    ///
-    /// This has no effect for a non-spectating player.
-    fn toggle_spectator_mode(&mut self);
-    /// Returns the current spectator mode for a spectating player.
-    fn spectator_mode(&self) -> Option<SpectatorMode>;
-    /// Sets one of the valid two-primary weapon pairs for a Bomb session.
-    ///
-    /// Invalid pairs are not sent to the script. Freeplay sessions ignore the
-    /// request and return `Ok(())`.
-    fn set_primary(&mut self, primary: [&'static str; 2]) -> Result<(), SessionError>;
-    /// Sets a valid secondary weapon for a Bomb session.
-    ///
-    /// Invalid names are not sent to the script. Freeplay sessions ignore the
-    /// request and return `Ok(())`.
-    fn set_secondary(&mut self, secondary: &'static str) -> Result<(), SessionError>;
-    /// Sends a named script command with argument text.
-    ///
-    /// The exact command names and argument grammar are script-defined.
-    /// The local implementation swallows host/script command failures: it
-    /// prints errors and always returns `Ok(())` after attempting the command.
-    fn game_command(&mut self, name: &str, args: &str) -> Result<(), SessionError>;
-    /// Returns the current Bomb loadout, or [`None`] in Freeplay.
-    fn loadout(&self) -> Option<Loadout>;
-    /// Returns the local player's team choice representation.
-    fn team_choice(&self) -> TeamChoice;
-    /// Reports whether the local player's team is Spectator.
-    fn is_spectating(&self) -> bool;
-    /// Enables or disables collection of fixed-tick movement log entries.
-    fn set_tick_logging(&mut self, enabled: bool);
-    /// Drains and returns collected movement log entries.
-    ///
-    /// Disabling or already draining logging leaves no entries until logging is
-    /// enabled again.
-    fn take_tick_log(&mut self) -> Vec<TickLogEntry>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use qf_sim::movement::player::TICK_DURATION;
 
     #[test]
-    fn bomb_hud_formats_values() {
-        let values = BTreeMap::from([
-            ("round_state".into(), Value::Str("round".into())),
-            ("clock_ms".into(), Value::Int(59_001)),
-            ("health".into(), Value::Float(99.6)),
-        ]);
-        let hud = BombHud::from_values(&values);
-        assert_eq!(hud.clock_text(), "1:00");
-        assert_eq!(hud.health, 100);
-        assert_eq!(hud.state_text(), "ROUND 0");
+    fn custom_gametype_keeps_its_server_name() {
+        let gametype = GametypeKind::Custom("arena_script".into());
+        assert_eq!(gametype, GametypeKind::Custom("arena_script".into()));
+        assert_ne!(gametype, GametypeKind::Bomb);
     }
 
-    #[test]
-    fn bomb_hud_parses_lobby_and_phase_fields() {
-        let values = BTreeMap::from([
-            ("match_state".into(), Value::Str("warmup".into())),
-            ("round_state".into(), Value::Str("pre".into())),
-            ("round".into(), Value::Int(1)),
-            ("can_shoot".into(), Value::Bool(false)),
-            ("ready".into(), Value::Bool(true)),
-            ("carrier_pref".into(), Value::Bool(false)),
-            ("spectating".into(), Value::Bool(true)),
-        ]);
-        let hud = BombHud::from_values(&values);
-        assert_eq!(hud.state_text(), "WARMUP");
-        assert_eq!(hud.round, 1);
-        assert!(!hud.can_shoot);
-        assert!(hud.ready);
-        assert!(!hud.carrier_pref);
-        assert!(hud.spectating);
-
-        let mut hud = hud;
-        hud.match_state = "playing".into();
-        assert_eq!(hud.state_text(), "ROUND 1 - GET READY");
-    }
     #[test]
     fn fixed_ticks_wait_until_commit() {
         let mut accumulator = FixedTickAccumulator::default();

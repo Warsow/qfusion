@@ -1,197 +1,361 @@
 //! Windowed application state and Winit event-loop integration.
 //!
-//! [`crate::app::App`] owns the native window and renderer once they are created, plus the loaded map,
-//! mounted assets, active session, input/keybind state, HUD/UI, movement recorder, effects,
-//! and frame timing.  Event handling translates Winit input into
-//! [`crate::command::ClientCommand`] values, while redraw catch-up is implemented by the
-//! `App::redraw` method in the [`crate::frame`] module.
+//! A network session exists before the window, while verified map, HUD, audio,
+//! and world-scene state are attached only after its first authoritative snapshot.
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use qf_content::assets::AssetManager;
-
+use qf_render::canvas::{Canvas, Screen};
+use qf_sim::combat::Team;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, PhysicalKey};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio::GameSound;
 use crate::cli::CliOptions;
+use crate::client_renderer::ClientRenderer;
 use crate::command::{ClientCommand, CommandQueue};
 use crate::config::keybinds::Keybinds;
-use crate::content::{LoadedMap, load_content};
 use crate::hud::HudController;
 use crate::input::{
     InputState, route_cursor_moved, route_focused, route_keyboard_input, route_mouse_input,
     route_mouse_wheel,
 };
-use crate::session::{ActiveSession, ClientSession, MovementRecorder};
+use crate::session::{ConnectionUiStatus, NetworkSession};
+use crate::session_factory::SessionLaunch;
 use crate::ui::{MenuKey, UiManager};
 
+#[derive(Default)]
+struct ProtocolClock {
+    origin: Option<Instant>,
+}
+
+impl ProtocolClock {
+    fn time_at(&mut self, instant: Instant) -> qf_protocol::MonoTime {
+        let origin = *self.origin.get_or_insert(instant);
+        qf_protocol::MonoTime(instant.saturating_duration_since(origin))
+    }
+
+    fn elapsed_at(&self, instant: Instant) -> Duration {
+        self.origin.map_or(Duration::ZERO, |origin| {
+            instant.saturating_duration_since(origin)
+        })
+    }
+}
+
 /// Top-level state for one windowed QFusion client run.
-///
-/// Construction happens before Winit resumes and can initialize assets, audio, keybinds, and
-/// recording.  The native window and renderer remain `None` until `resumed` successfully
-/// creates them.  Per-frame simulation and rendering operate on this state through the
-/// Winit event-loop implementation and the redraw method in [`crate::frame`].
 pub struct App {
     /// Native window after Winit resume; `None` before window creation.
     pub window: Option<Arc<Window>>,
-    /// Renderer after successful initialization; `None` before resume or on failure.
-    pub renderer: Option<qf_render::Renderer>,
-    /// Started audio system; `None` if initialization failed or session audio is unavailable.
+    /// Surface renderer, created once with its status overlay and no scene.
+    pub renderer: Option<ClientRenderer>,
+    /// Active map-bound audio system.
     pub audio: Option<GameSound>,
-    /// Parsed and prepared map BSP, world mesh, identity, and spawn.
-    pub map: LoadedMap,
-    /// Mounted and shader-loaded content used for map, HUD, and entities.
+    /// Initial or currently verified assets used by world and overlay presentation.
     pub assets: Arc<AssetManager>,
-    /// Active session implementation and snapshot/simulation state.
-    pub session: ActiveSession,
+    /// Network-only session and optional local-server child owner.
+    pub session: NetworkSession,
     /// Held keyboard/mouse/weapon input and current view angles.
     pub input: InputState,
     /// Commands emitted by event routing and waiting for frame-boundary handling.
     pub commands: CommandQueue,
     /// Effective character key bindings loaded from configuration.
     pub keybinds: Keybinds,
-    /// HUD runtime, layout, scripts, and counters.
-    pub hud: HudController,
+    /// Map-bound HUD; unavailable until a verified active session exists.
+    pub hud: Option<HudController>,
     /// Menu and legacy HUD editor state.
     pub ui: UiManager,
-    /// Movement recorder destination and collected tick state.
-    pub recorder: MovementRecorder,
     /// Short-lived visual effects.
     pub fx: qf_render::fx::Fx,
-    /// Monotonic instant at application construction.
-    pub start_instant: Instant,
-    /// Previous successful redraw instant, used to calculate elapsed frame duration.
+    /// Lazily anchored monotonic clock shared with the connection phase.
+    protocol_clock: ProtocolClock,
+    /// Previous successful redraw instant for frame elapsed-time calculation.
     pub last_frame: Option<Instant>,
-    /// Whether the window was requested to start or remain in borderless fullscreen.
-    pub fullscreen: bool,
     /// Optional frame count at which a profiling run exits.
     pub trace_frames: Option<u64>,
     /// Number of redraw frames processed since construction.
     pub traced_frames: u64,
+    /// Latest fatal pump/step error, kept visible until the user dismisses it.
+    pub fatal_error: Option<String>,
+    /// CLI values retained for map-bound initialization and settings.
+    pub options: CliOptions,
+    /// Remote player slots whose previous beam may need clearing after redaction/removal.
+    pub remote_beam_slots: std::collections::BTreeSet<usize>,
+    /// CLI recording path retained until a local walking state becomes available.
+    pub(crate) auto_record_path: Option<PathBuf>,
+    shutdown_done: bool,
 }
 
 impl App {
-    /// Construct application state for a prepared map and active session.
-    ///
-    /// This loads and mounts content, attaches the asset manager to the session, initializes
-    /// input from the session view and CLI sensitivity/FOV, creates the HUD and keybind state,
-    /// initializes audio, and starts recording when `options.record_path` is set.  Window,
-    /// renderer, and audio can remain optional; construction does not create a native window.
-    ///
-    /// Keybind warnings are logged and do not prevent construction.  Audio initialization
-    /// failures are also logged and leave [`Self::audio`] as `None`.
-    pub fn new(
-        options: &CliOptions,
-        map: LoadedMap,
-        mut session: ActiveSession,
-        trace_frames: Option<u64>,
-    ) -> Self {
-        let assets = Arc::new(load_content(&options.game_dirs, map.map_pk3()));
-        session.set_asset_manager(Arc::clone(&assets));
-        let input = InputState::new(session.view().1, options.sensitivity, options.fov);
-        let hud = HudController::new(&assets, &map, options.hud_override.as_deref());
+    pub(crate) fn protocol_time_at(&mut self, instant: Instant) -> qf_protocol::MonoTime {
+        self.protocol_clock.time_at(instant)
+    }
+
+    pub(crate) fn protocol_elapsed_at(&self, instant: Instant) -> Duration {
+        self.protocol_clock.elapsed_at(instant)
+    }
+
+    /// Construct a session-owning app; verified map-bound state waits for activation.
+    pub fn new(options: &CliOptions, launch: SessionLaunch, trace_frames: Option<u64>) -> Self {
         let (keybinds, warnings) = Keybinds::load_default();
         for warning in warnings {
             tracing::warn!(%warning, "keybind ignored");
         }
-        let mut app = Self {
+        Self {
             window: None,
             renderer: None,
             audio: None,
-            map,
-            assets,
-            session,
-            input,
+            assets: Arc::new(AssetManager::new()),
+            session: launch.session,
+            input: InputState::new([0.0; 3], options.sensitivity, options.fov),
             commands: CommandQueue::default(),
             keybinds,
-            hud,
+            hud: None,
             ui: UiManager::default(),
-            recorder: MovementRecorder::default(),
             fx: qf_render::fx::Fx::default(),
-            start_instant: Instant::now(),
+            protocol_clock: ProtocolClock::default(),
             last_frame: None,
-            fullscreen: options.fullscreen,
             trace_frames,
             traced_frames: 0,
-        };
-        app.start_audio();
-        if let Some(path) = &options.record_path {
-            app.start_recording(Some(path.clone()));
+            fatal_error: None,
+            options: options.clone(),
+            remote_beam_slots: Default::default(),
+            auto_record_path: options.record_path.clone(),
+            shutdown_done: false,
         }
-        app
     }
-}
 
-impl ApplicationHandler for App {
-    /// Create the window and renderer once Winit resumes.
-    ///
-    /// A repeated resume call is ignored if a window already exists.  Window or renderer
-    /// creation failures are logged and request event-loop exit.
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    /// Attach the verified active generation to the existing surface and initialize map state.
+    pub(crate) fn attach_active_generation(&mut self) -> Result<bool, String> {
+        self.try_start_auto_recording();
+        let Some(active) = self.session.active() else {
+            return Ok(false);
+        };
+        let generation = active.spawn_count();
+        let Some(renderer) = self.renderer.as_mut() else {
+            return Ok(false);
+        };
+        if !renderer.needs_generation(generation) {
+            return Ok(false);
+        }
+
+        let snapshot = active.snapshot();
+        let assets = Arc::clone(active.assets());
+        let visibility = active.visibility();
+        renderer
+            .attach_scene(
+                generation,
+                &assets,
+                active.loaded_map(),
+                &snapshot.entity_assets,
+                &active.audio_init_data().static_assets,
+                &snapshot.movers,
+                &visibility,
+            )
+            .map_err(|error| error.to_string())?;
+
+        self.assets = assets;
+        self.input.view_angles = snapshot.sim_view_angles;
+        self.hud = Some(HudController::new(
+            &self.assets,
+            active.loaded_map(),
+            self.options.hud_override.as_deref(),
+        ));
+        self.audio = None;
+        self.fx = qf_render::fx::Fx::default();
+        self.remote_beam_slots.clear();
+        self.start_audio();
+        if snapshot.local_team == Team::Spectator {
+            self.open_in_game_menu();
+        } else {
+            self.ui.close_menu();
+            self.set_mouse_grab(true);
+        }
+        Ok(true)
+    }
+
+    /// Return the currently visible status, including fatal runtime errors.
+    pub(crate) fn connection_status(&self) -> ConnectionUiStatus {
+        self.fatal_error.as_ref().map_or_else(
+            || self.session.status(),
+            |error| ConnectionUiStatus::Error(error.clone()),
+        )
+    }
+
+    /// Build the connection modal shown before activation or after a fatal error.
+    pub(crate) fn status_canvas(&self, screen: &Screen) -> Canvas {
+        let mut canvas = Canvas::default();
+        let (title, detail) = match self.connection_status() {
+            ConnectionUiStatus::Connecting { addr } => (
+                format!("CONNECTING TO {addr}"),
+                "WAITING FOR SERVER".to_owned(),
+            ),
+            ConnectionUiStatus::Downloading {
+                pak_name,
+                bytes_done,
+                bytes_total,
+                ..
+            } => {
+                let percent = if bytes_total == 0 {
+                    0
+                } else {
+                    ((u128::from(bytes_done.min(bytes_total)) * 100) / u128::from(bytes_total))
+                        as u32
+                };
+                (
+                    format!("DOWNLOADING {pak_name} - {percent}%"),
+                    format!("{bytes_done} / {bytes_total} BYTES"),
+                )
+            }
+            ConnectionUiStatus::Loading { map_name } => (
+                format!("LOADING {map_name}"),
+                "VERIFYING MAP AND ASSETS".to_owned(),
+            ),
+            ConnectionUiStatus::WaitingForSnapshot { map_name } => (
+                format!("LOADING {map_name}"),
+                "WAITING FOR AUTHORITATIVE SNAPSHOT".to_owned(),
+            ),
+            ConnectionUiStatus::Error(error) => (
+                "CONNECTION ERROR".to_owned(),
+                format!("{}  [ESC / ENTER TO EXIT]", bounded_ascii(&error, 112)),
+            ),
+            ConnectionUiStatus::Disconnected => {
+                ("DISCONNECTED".to_owned(), "[ESC TO EXIT]".to_owned())
+            }
+            ConnectionUiStatus::Active => ("CONNECTED".to_owned(), String::new()),
+        };
+        let title = bounded_ascii(&title, 112);
+        let detail = bounded_ascii(&detail, 112);
+        let panel_width = screen.width.clamp(280.0, 760.0);
+        let panel_height = 112.0;
+        let left = ((screen.width - panel_width) * 0.5).max(0.0);
+        let top = ((screen.height - panel_height) * 0.5).max(0.0);
+        canvas.draw_solid_rect(
+            left,
+            top,
+            panel_width,
+            panel_height,
+            [0.015, 0.02, 0.035, 0.94],
+        );
+        canvas.draw_solid_rect(left, top, panel_width, 2.0, [0.18, 0.62, 0.88, 1.0]);
+        let pixel = 2.0_f32.min((screen.height / 400.0).max(1.0));
+        let title_x = (screen.width - title.chars().count() as f32 * 6.0 * pixel) * 0.5;
+        let detail_x = (screen.width - detail.chars().count() as f32 * 6.0 * pixel) * 0.5;
+        canvas.text(
+            &title,
+            [title_x.max(left + 16.0), top + 32.0],
+            pixel,
+            [0.92, 0.96, 1.0, 1.0],
+        );
+        canvas.text(
+            &detail,
+            [detail_x.max(left + 16.0), top + 62.0],
+            pixel,
+            [0.68, 0.78, 0.87, 1.0],
+        );
+        canvas
+    }
+
+    /// Flush recording and shut down the network session/managed child exactly once.
+    pub(crate) fn shutdown_session(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        if let Some(path) = self.auto_record_path.take() {
+            tracing::warn!(
+                path = %path.display(),
+                "recording path remained pending and was not started before shutdown"
+            );
+        }
+        self.stop_recording();
+        self.session.shutdown();
+        self.shutdown_done = true;
+    }
+
+    /// Create the window and one status-capable renderer on resume.
+    fn create_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse dash, Shift zoom, R/F or Space/C fly up/down, arrows look, B test sound, +/- sensitivity, F11/Alt+Enter fullscreen, M team, L loadout, Esc menu, Shift+Esc quit")
-            .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+            .with_title("qfusion - WASD move, Space jump, C crouch, Right mouse dash, Shift zoom, arrows look, B test sound, F11 fullscreen, M team, L options, Esc menu")
+            .with_fullscreen(self.options.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                tracing::error!(%error, "failed to create window");
+                self.fatal_error = Some(format!("failed to create window: {error}"));
+                self.shutdown_session();
                 event_loop.exit();
                 return;
             }
         };
         let size = window.inner_size();
-        let movers = self.session.movers();
-        let entity_assets = self.session.entity_asset_requirements();
-        let static_assets = self.session.static_asset_references().unwrap_or_default();
-        match qf_render::Renderer::new(
+        match ClientRenderer::new(
             self.input.fov,
             Arc::clone(&window),
             (size.width, size.height),
-            &self.assets,
-            &self.map.render_map_data(&movers),
-            &entity_assets,
-            &static_assets,
+            Arc::clone(&self.assets),
         ) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(error) => {
-                tracing::error!(%error, "failed to initialize renderer");
+                self.fatal_error = Some(format!("failed to initialize renderer: {error}"));
+                self.shutdown_session();
                 event_loop.exit();
                 return;
             }
         }
         self.window = Some(window);
-        if self.session.is_spectating() {
-            self.open_in_game_menu();
-        } else {
-            self.set_mouse_grab(true);
-        }
-        self.window.as_ref().expect("window").request_redraw();
-    }
-
-    /// Forward raw mouse-motion device events to accumulated mouse state.
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let DeviceEvent::MouseMotion { delta } = event {
-            self.input.on_mouse_motion(delta);
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
-    /// Dispatch keyboard, cursor, mouse, focus, resize, and redraw window events.
-    ///
-    /// UI/editor key handling takes priority in their respective modes.  Spectator mouse
-    /// buttons, normal gameplay fire, menu clicks, and window grab changes are routed to their
-    /// corresponding input or command handlers.
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn handle_connection_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: &winit::event::KeyEvent,
+    ) -> bool {
+        if event.state != ElementState::Pressed || event.repeat {
+            return false;
+        }
+        let is_escape = matches!(&event.logical_key, Key::Named(NamedKey::Escape));
+        let is_enter = matches!(&event.logical_key, Key::Named(NamedKey::Enter));
+        let status = self.connection_status();
+        let is_error = matches!(status, ConnectionUiStatus::Error(_));
+        if is_error && (is_escape || is_enter) {
+            self.shutdown_session();
+            event_loop.exit();
+            return true;
+        }
+        if self.session.active().is_none() && is_escape {
+            self.shutdown_session();
+            event_loop.exit();
+            return true;
+        }
+        self.session.active().is_none() || self.fatal_error.is_some()
+    }
+
+    /// Dispatch Winit input while preserving menu/editor priority.
+    fn handle_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _id: WindowId,
+        event: WindowEvent,
+    ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.shutdown_session();
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.handle_connection_key(event_loop, &event) {
+                    return;
+                }
                 let code = match event.physical_key {
                     PhysicalKey::Code(code) => Some(code),
                     _ => None,
@@ -255,6 +419,8 @@ impl ApplicationHandler for App {
                 let outcome = self.ui.pointer_move(&screen, self.input.cursor);
                 self.finish_editor(outcome);
             }
+            WindowEvent::MouseInput { .. }
+                if self.session.active().is_none() || self.fatal_error.is_some() => {}
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -270,7 +436,9 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. }
                 if self.input.mouse_grabbed
                     && !self.ui.is_active()
-                    && self.session.is_spectating()
+                    && self
+                        .current_snapshot()
+                        .is_some_and(|snapshot| snapshot.is_spectating)
                     && state == ElementState::Pressed =>
             {
                 match button {
@@ -304,6 +472,8 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 route_mouse_input(&mut self.input, button, state, self.ui.is_active())
             }
+            WindowEvent::MouseWheel { .. }
+                if self.session.active().is_none() || self.fatal_error.is_some() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 route_mouse_wheel(&mut self.input, delta, self.ui.is_active())
             }
@@ -326,9 +496,93 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+}
 
-    /// Stop an active movement recording as the event loop exits.
+fn bounded_ascii(text: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index >= max_chars {
+            output.push_str("...");
+            break;
+        }
+        output.push(if ch.is_ascii() && !ch.is_ascii_control() {
+            ch
+        } else {
+            '?'
+        });
+    }
+    output
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.create_window(event_loop);
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.input.on_mouse_motion(delta);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.handle_window_event(event_loop, id, event);
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.stop_recording();
+        self.shutdown_session();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_session();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use qf_protocol::MonoTime;
+
+    use super::ProtocolClock;
+    use crate::session::net::{ClientPhase, ConnectConfig};
+
+    #[test]
+    fn delayed_first_redraw_starts_handshake_at_protocol_zero() {
+        let session_created = std::time::Instant::now();
+        let mut phase = ClientPhase::connect(
+            ConnectConfig {
+                addr: "127.0.0.1:27910".parse::<SocketAddr>().unwrap(),
+                nonce: 7,
+                name: "delayed-window".into(),
+                user_info: Vec::new(),
+                password: None,
+                initial_team: None,
+                no_downloads: false,
+                downloads_dir: None,
+            },
+            MonoTime::ZERO,
+        )
+        .unwrap();
+        let mut app_clock = ProtocolClock::default();
+
+        let first_redraw = session_created + Duration::from_secs(6);
+        let first_now = app_clock.time_at(first_redraw);
+        assert_eq!(first_now, MonoTime::ZERO);
+
+        let mut datagram = [0_u8; 1200];
+        assert!(
+            phase
+                .poll_transmit(first_now, &mut datagram)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            app_clock.time_at(first_redraw + Duration::from_millis(125)),
+            MonoTime(Duration::from_millis(125))
+        );
     }
 }

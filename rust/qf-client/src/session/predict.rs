@@ -51,7 +51,7 @@ pub struct PredictionTick {
 pub struct ReconcileResult {
     /// Whether the public or replay view angle baseline was rewritten.
     pub view_rewritten: bool,
-    /// Euclidean distance from the predicted pose to the authoritative pose.
+    /// Euclidean distance between the predicted pose before and after reconciliation.
     pub error_dist: f32,
 }
 
@@ -281,9 +281,7 @@ impl ClientPrediction {
         let new_origin = self.origin();
         Ok(ReconcileResult {
             view_rewritten,
-            error_dist: old_origin
-                .distance(snap.pmove.origin)
-                .max(old_origin.distance(new_origin)),
+            error_dist: old_origin.distance(new_origin),
         })
     }
 
@@ -376,6 +374,11 @@ impl ClientPrediction {
     /// Returns the network-replicated role state.
     pub fn role(&self) -> RoleState {
         self.role
+    }
+
+    /// Returns the last authoritative teleport sequence used for reconciliation.
+    pub(crate) fn teleport_seq(&self) -> u8 {
+        self.teleport_seq
     }
 
     /// Applies a replicated role transition while preserving the current pose.
@@ -820,6 +823,48 @@ mod tests {
         assert!(batch.is_none());
     }
 
+    #[test]
+    fn reconcile_error_measures_head_divergence_not_expected_unacked_progress() {
+        let world = OpenWorld;
+        let initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        let role = RoleState::Playing {
+            alive: true,
+            can_shoot: true,
+        };
+        let mut client = ClientPrediction::new(&initial, role);
+        let first = WalkCommand {
+            forward: 1.0,
+            ..WalkCommand::default()
+        };
+        let second = WalkCommand {
+            forward: 0.5,
+            right: -0.25,
+            ..WalkCommand::default()
+        };
+        client.predict(&world, cmd(1, first)).unwrap();
+        client.predict(&world, cmd(2, second)).unwrap();
+        let predicted_head = client.walk_state().unwrap();
+
+        let mut server = WalkPlayer {
+            state: initial.pmove,
+            view_angles: ViewAngles::ZERO,
+            rules: qf_sim::movement::pmove::PmoveRules::default(),
+            events: Vec::new(),
+            ground_entity: None,
+            touched: Vec::new(),
+        };
+        server.step_with_outcome(&world, first, None).unwrap();
+        let mut authoritative = initial.clone();
+        authoritative.pmove = server.state;
+
+        let result = client.reconcile(&world, &authoritative, 1, role).unwrap();
+        assert_eq!(result.error_dist, 0.0);
+        assert_eq!(client.walk_state(), Some(predicted_head));
+
+        authoritative.pmove.origin.x += 1.0;
+        let corrected = client.reconcile(&world, &authoritative, 1, role).unwrap();
+        assert!(corrected.error_dist > 0.99);
+    }
     #[test]
     fn serial_wrap_ack_and_old_duplicate_do_not_break_replay() {
         let world = OpenWorld;

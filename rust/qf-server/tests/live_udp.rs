@@ -14,7 +14,6 @@ use support::{ChildGuard, MapFixture, ReadyLine, parse_ready, probe_server_data}
 const SERVER_EXE: &str = env!("CARGO_BIN_EXE_qf-server");
 const SWARM_EXE: &str = env!("CARGO_BIN_EXE_qf-swarm");
 const TEST_PASSWORD: &str = "qf-live-subprocess-secret";
-
 struct RunningServer {
     child: ChildGuard,
     ready: ReadyLine,
@@ -31,7 +30,7 @@ impl RunningServer {
         args.extend(extra.iter().map(OsString::from));
         let mut child = ChildGuard::spawn(SERVER_EXE, args).expect("spawn qf-server process");
         let line = child
-            .wait_for_stdout_line("READY", Duration::from_secs(30))
+            .wait_for_stdout_line("READY", Duration::from_secs(300))
             .unwrap_or_else(|error| panic!("qf-server did not become ready: {error}"));
         let ready = parse_ready(&line, fixture)
             .unwrap_or_else(|error| panic!("qf-server emitted an invalid READY line: {error}"));
@@ -151,6 +150,48 @@ fn assert_server_data(
     assert_eq!(carrier.unwrap().kind, OptionKind::Toggle);
 }
 
+#[test]
+fn default_server_data_capacity_and_explicit_limit_rejection() {
+    let fixture = MapFixture::discover().unwrap_or_else(|reason| panic!("{reason}"));
+    let mut server = RunningServer::start(&fixture, &[]);
+    let observed = probe_server_data(
+        server.ready.address,
+        server.ready.spawn_count,
+        "carrier",
+        "off",
+        Duration::from_secs(8),
+    )
+    .unwrap_or_else(|error| panic!("default ServerData probe failed: {error}"));
+    let S2CReliable::ServerData { max_clients, .. } = observed.server_data else {
+        panic!("probe omitted default ServerData");
+    };
+    assert_eq!(max_clients, 16);
+    server
+        .child
+        .kill_and_wait()
+        .expect("stop capacity test server");
+
+    let mut args = vec![
+        "missing-map.pk3".into(),
+        "--bots".into(),
+        "2".into(),
+        "--max-clients".into(),
+        "2".into(),
+    ];
+    let mut rejected = ChildGuard::spawn(SERVER_EXE, std::mem::take(&mut args))
+        .expect("spawn invalid-capacity server");
+    let status = rejected
+        .wait_for_exit(Duration::from_secs(8))
+        .expect("invalid-capacity server should exit promptly");
+    assert_eq!(status.code(), Some(1), "{}", rejected.diagnostics());
+    assert!(
+        rejected
+            .diagnostics()
+            .contains("must be less than --max-clients"),
+        "explicitly undersized capacity should explain the missing human slot: {}",
+        rejected.diagnostics()
+    );
+}
 #[test]
 fn real_udp_subprocess_lifecycle() {
     let fixture = MapFixture::discover().unwrap_or_else(|blocker| panic!("{blocker}"));

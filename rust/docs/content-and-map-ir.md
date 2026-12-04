@@ -1,6 +1,6 @@
 # Content Pipeline, Assets, and Planned Map IR
 
-All asset parsing and content resolution live in `qf-content/src/`; the top-level layout groups IQM models and stock asset references under `qf-content/src/{iqm,assets}/` and run on the CPU without GPU or window dependencies. GPU resource creation happens exclusively in `rust/qf-client`.
+All asset parsing and content resolution live in `qf-content/src/`; the top-level layout groups IQM models and stock asset references under `qf-content/src/{iqm,assets}/` and runs on the CPU without GPU or window dependencies. `qf-render` owns GPU resource creation; `qf-client` supplies the window surface and verified assets.
 
 ---
 
@@ -8,7 +8,7 @@ All asset parsing and content resolution live in `qf-content/src/`; the top-leve
 
 | Module | Responsibility |
 |---|---|
-| `qf-content/src/assets/` | Owns mounted `Vfs` state, canonical stock paths, typed asset references, shader loading, and cached CPU-side images, mip chains, and MD3 models. Stock entity models are resolved here so spawning systems and renderers share identical references. Client code shares one `Arc<AssetManager>` through the simulation ECS; GPU caches remain renderer-owned. |
+| `qf-content/src/assets/` | Owns mounted `Vfs` state, canonical stock paths, typed asset references, shader loading, and cached CPU-side images, mip chains, and MD3 models. Stock entity models are resolved here so spawning systems and renderers share identical references. The active client session carries its verified `Arc<AssetManager>` into rendering and audio; GPU caches remain renderer-owned. |
 | `qf-content/src/vfs.rs` | Case-insensitive virtual filesystem over `.pk3` zip archives (mounted alphabetically; later mounts override earlier ones) and loose filesystem directories (preventing `..` traversal). Shared by world rendering and `qf-audio`. |
 | `qf-content/src/bsp/` | Bounded binary reader for `FBSP` v1 (Qfusion, 18 lumps) and `IBSP` v46/47 (Quake 3, 17 lumps). Validates lump bounds, alignments, cross-lump indices, plane finiteness, and node cycles; `RBSP` is detected and rejected cleanly. |
 | `qf-content/src/bsp/entities.rs` | Quake entity text parser supporting quoted escapes and line/block comments while preserving file order (`Vec<Entity>`). |
@@ -56,7 +56,7 @@ Across the **38 official Warsow 2.1 maps**:
 
 ### Why Decouple `Bsp`
 
-Today `&Bsp` and its raw lump structs (`Face`, `Model`, `ShaderRef`, `bsp::entities::Entity`) are passed directly into `qf-client`, `GameHost`, `SpeakerSet`, `MoverSounds`, and tests. Introducing a format-agnostic **Map IR (`MapIr`)** between format loaders and engine subsystems achieves four goals:
+Today `&Bsp` and its raw lump structs (`Face`, `Model`, `ShaderRef`, `bsp::entities::Entity`) are passed directly into `qf-client`, `qf-server` rule/simulation setup, `SpeakerSet`, `MoverSounds`, and tests. Introducing a format-agnostic **Map IR (`MapIr`)** between format loaders and engine subsystems achieves four goals:
 
 1. Allow maps to come from `FBSP`, `IBSP`, `RBSP`, Quake 1 BSP, `.map` brush sources, or `glTF`/OBJ without changing simulation, rendering, or audio code.
 2. Keep `FBSP` and `IBSP` collision **bit-identical** (`f32::to_bits()` parity on traces and movement recordings).
@@ -103,7 +103,7 @@ flowchart LR
 ### Incremental Rollout Plan
 
 1. **Canonical flags (`qf-content/src/map/flags.rs`)** — *Completed*.
-2. **Trait & type seams**: Merge `PmoveWorld` + `BrushModels` into `CollisionWorld`; introduce `MapEntity`, `SubmodelId`, and `MaterialId` so `qf-client`, `Sim`, `GameHost`, and `qf-audio` drop direct `&Bsp` coupling.
+2. **Trait & type seams**: Merge `PmoveWorld` + `BrushModels` into `CollisionWorld`; introduce `MapEntity`, `SubmodelId`, and `MaterialId` so `qf-client`, `Sim`, `qf-server`, and `qf-audio` can drop direct `&Bsp` coupling.
 3. **`MapIr` + `FBSP` converter**: Populate `MapIr` from `Bsp::parse` and prove bit-identical traces and `WorldMesh` output across all 38 official maps.
 4. **Adapter cutover & validation**: Move collision, mesh/lightmap packing, and `world-audit` / `bsp-inspect` onto `MapIr` with structural and semantic `validate(&MapIr)` diagnostics.
 5. **Binary cache & loader registry**: Add sectioned `QFMIR` serialization keyed by `(source_hash, loader_id, loader_version, ir_version, options)` (`--no-map-cache` CI check), stackable `AssetSource`s in `Vfs`, `LoaderRegistry` (`FBSP`, `IBSP`, then `glTF`/`.map`), dev-only client material hot-reload, and a source-authoritative `MapDocument` editing layer above `MapIr`.

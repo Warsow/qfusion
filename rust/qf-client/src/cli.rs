@@ -5,9 +5,8 @@
 //! [`crate::cli::CliAction::Help`], while a run request carries a [`crate::cli::CliOptions`] value.
 //!
 //! A run selects exactly one local BSP/PK3 input or remote `--connect HOST:PORT` endpoint.
-//! Remote options are parsed for the upcoming network-session integration; the executable
-//! currently reports that remote networking is not wired up yet. `--entry` overrides PK3 BSP
-//! entry selection; otherwise PK3 loading auto-selects only an unambiguous `maps/*.bsp`.
+//! Local runs start a managed qf-server, and remote runs connect directly to an existing server.
+//! `--entry` overrides PK3 BSP entry selection; otherwise PK3 loading auto-selects only an unambiguous `maps/*.bsp`.
 //! `--sensitivity` is a positive finite multiplier (default
 //! [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a finite horizontal field of view
 //! strictly between 1 and 179 degrees.
@@ -47,7 +46,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Compact usage text printed for parsing and map-loading failures.
-pub const USAGE: &str = "usage: qf-client <MAP> | --connect <HOST:PORT> [OPTIONS]\nChoose exactly one of <MAP> or --connect. Remote networking is not wired up yet.\n--entry overrides PK3 BSP selection; --bots N requests up to 63 bots; --enemy is --bots 1.\n--screenshot FILE accepts optional --shot-eye, --shot-angles, --shot-size, and --shot-light overrides.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+pub const USAGE: &str = "usage: qf-client <MAP> | --connect <HOST:PORT> [OPTIONS]\nChoose exactly one of <MAP> or --connect.\n--entry overrides PK3 BSP selection; --bots N requests up to 63 bots; --enemy is --bots 1.\n--screenshot FILE accepts optional --shot-eye, --shot-angles, --shot-size, and --shot-light overrides.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
 
 /// Mouse-look sensitivity used when `--sensitivity` is omitted.
 ///
@@ -69,7 +68,7 @@ pub struct ScreenshotArgs {
     pub lights: Vec<[f32; 3]>,
 }
 
-/// Fully resolved options for a local run or a parsed remote connection request.
+/// Fully resolved options for a local run or remote connection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CliOptions {
     /// Positional BSP file or PK3 pack; absent for a remote connection request.
@@ -118,15 +117,15 @@ pub struct CliOptions {
 pub enum CliAction {
     /// Print help and perform no map or session initialization.
     Help,
-    /// Run a local client/screenshot or carry a parsed remote request for later integration.
+    /// Run a local client/screenshot or connect to a remote server.
     Run(CliOptions),
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "qf-client",
-    about = "Launch QFusion; remote networking is not wired up yet",
-    long_about = "Launch a Warsow map or PK3 with optional movement, rendering, and tracing settings. Remote connection options are parsed, but network-session startup is not wired up yet.",
+    about = "Launch QFusion locally or connect to a server",
+    long_about = "Launch a Warsow map or PK3 with optional movement, rendering, and tracing settings, or connect to a QFusion server.",
     group(ArgGroup::new("launch_mode").required(true).multiple(false).args(["input", "connect"]))
 )]
 struct CliArgs {
@@ -262,7 +261,7 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
                 return Err("--enemy conflicts with --bots 0".into());
             }
             let bots = cli.bots.unwrap_or(u8::from(cli.enemy));
-            let freeplay = cli.freeplay || cli.gametype == Some(GametypeKind::Freeplay);
+            let freeplay = cli.freeplay || matches!(&cli.gametype, Some(GametypeKind::Freeplay));
             Ok(CliAction::Run(CliOptions {
                 input: cli.input,
                 connect: cli.connect,
@@ -357,10 +356,12 @@ fn parse_gametype(value: &str) -> Result<GametypeKind, String> {
     match value {
         "bomb" => Ok(GametypeKind::Bomb),
         "freeplay" => Ok(GametypeKind::Freeplay),
-        _ => Err("--gametype requires bomb or freeplay".into()),
+        _ if !value.trim().is_empty() && !value.chars().any(char::is_control) => {
+            Ok(GametypeKind::Custom(value.to_owned()))
+        }
+        _ => Err("--gametype requires a non-empty name".into()),
     }
 }
-
 fn parse_sensitivity(value: &str) -> Result<f32, String> {
     value
         .parse::<f32>()
@@ -444,7 +445,6 @@ mod tests {
         assert!(help.contains("--connect"));
         assert!(help.contains("--bots"));
         assert!(help.contains("--no-downloads"));
-        assert!(help.contains("not wired up yet"));
 
         let options = options(&["map.bsp"]);
         assert_eq!(options.input, Some(PathBuf::from("map.bsp")));
@@ -534,6 +534,15 @@ mod tests {
         assert!(freeplay.freeplay);
     }
 
+    #[test]
+    fn custom_gametype_name_is_preserved() {
+        let options = options(&["map.bsp", "--gametype", "arena_script"]);
+        assert_eq!(
+            options.gametype,
+            GametypeKind::Custom("arena_script".into())
+        );
+        assert!(!options.freeplay);
+    }
     #[test]
     fn local_and_remote_modes_are_mutually_exclusive_and_required() {
         assert!(parse(&[]).is_err());

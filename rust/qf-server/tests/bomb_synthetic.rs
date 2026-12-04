@@ -76,7 +76,7 @@ fn warmup_ready_abort_countdown_and_round_start_are_published() {
     assert!(h.command(1, "ready", ""));
     h.tick();
     assert_eq!(h.bomb_hud(0).match_state, "countdown");
-    assert!(!h.local(0).can_ready);
+    assert!(h.local(0).can_ready);
 
     assert!(h.command(1, "notready", ""));
     h.tick();

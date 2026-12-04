@@ -38,8 +38,8 @@ pub struct LobbyMenuContext {
     pub can_ready: bool,
     /// Whether the current player is ready.
     pub is_ready: bool,
-    /// Whether loadout selection is available.
-    pub has_loadout: bool,
+    /// Whether the active gametype declares any schema-driven options.
+    pub has_options: bool,
 }
 
 /// Logical menu navigation operations.
@@ -103,6 +103,13 @@ const PIXEL: f32 = 3.0;
 const PAD: f32 = 4.0;
 const MIN_CHARS: usize = 16;
 
+fn options_item() -> MenuItem {
+    MenuItem {
+        label: "OPTIONS".into(),
+        action: UiAction::OpenLoadoutMenu(crate::command::LoadoutMenuId::Loadout),
+    }
+}
+
 /// Immediate-mode menu state and renderer.
 ///
 /// A menu owns only title/items/open/selection state.  It translates pointer and keyboard input
@@ -136,12 +143,12 @@ impl Menu {
 
     /// Build the lobby/in-game menu for a session snapshot.
     ///
-    /// The title is freeplay or bomb plus the recognized match phase.  Spectators receive Join
-    /// and Spectate rows; regular players receive resume/readiness/loadout/team/spectate rows
-    /// according to snapshot capabilities.  HUD settings, the legacy layout editor, and Quit
-    /// are appended.
+    /// Bomb titles include the recognized match phase; custom gametypes use their server name.
+    /// Spectators receive Join and Spectate rows, and either role receives an options row only
+    /// when the server declared a non-empty schema. HUD settings, the legacy layout editor, and
+    /// Quit are appended.
     pub fn in_game(ctx: &LobbyMenuContext) -> Self {
-        let title = match ctx.gametype {
+        let title = match &ctx.gametype {
             GametypeKind::Bomb => {
                 let phase = match ctx.match_state.as_str() {
                     "playing" => "LIVE".to_owned(),
@@ -150,9 +157,11 @@ impl Menu {
                     "postmatch" => "POSTMATCH".to_owned(),
                     state => state.to_uppercase(),
                 };
-                format!("BOMB - {}", phase)
+                format!("BOMB - {phase}")
             }
             GametypeKind::Freeplay => "FREEPLAY".to_owned(),
+            GametypeKind::Custom(name) if name.trim().is_empty() => "CUSTOM GAMETYPE".to_owned(),
+            GametypeKind::Custom(name) => name.trim().to_uppercase(),
         };
         let mut items = Vec::new();
         if ctx.is_spectating {
@@ -164,6 +173,9 @@ impl Menu {
                 label: "SPECTATE".into(),
                 action: UiAction::ResumeGame,
             });
+            if ctx.has_options {
+                items.push(options_item());
+            }
         } else {
             items.push(MenuItem {
                 label: "RESUME".into(),
@@ -179,11 +191,8 @@ impl Menu {
                     action: UiAction::ToggleReady,
                 });
             }
-            if ctx.has_loadout {
-                items.push(MenuItem {
-                    label: "LOADOUT".into(),
-                    action: UiAction::OpenLoadoutMenu(crate::command::LoadoutMenuId::Loadout),
-                });
+            if ctx.has_options {
+                items.push(options_item());
             }
             items.push(MenuItem {
                 label: "SWITCH TEAM".into(),
@@ -350,6 +359,11 @@ impl Menu {
             ],
         )
         .set_back_action(UiAction::BackToPause)
+    }
+
+    /// Return the current menu title.
+    pub fn title(&self) -> &str {
+        &self.title
     }
 
     /// Return whether menu input and drawing are currently active.
@@ -598,7 +612,7 @@ mod tests {
             is_spectating: true,
             can_ready: false,
             is_ready: false,
-            has_loadout: true,
+            has_options: true,
         };
         let menu = Menu::in_game(&ctx);
         assert_eq!(menu.title.as_str(), "BOMB - WARMUP");
@@ -607,7 +621,14 @@ mod tests {
                 .iter()
                 .map(|i| i.label.as_str())
                 .collect::<Vec<_>>(),
-            ["JOIN", "SPECTATE", "HUD SETTINGS", "LEGACY LAYOUT", "QUIT"]
+            [
+                "JOIN",
+                "SPECTATE",
+                "OPTIONS",
+                "HUD SETTINGS",
+                "LEGACY LAYOUT",
+                "QUIT"
+            ]
         );
     }
 
@@ -620,7 +641,7 @@ mod tests {
             is_spectating: false,
             can_ready: true,
             is_ready: false,
-            has_loadout: true,
+            has_options: true,
         };
         let menu = Menu::in_game(&not_ready);
         assert_eq!(menu.title.as_str(), "BOMB - WARMUP");
@@ -651,6 +672,33 @@ mod tests {
             ..not_ready
         };
         assert_eq!(Menu::in_game(&freeplay).title.as_str(), "FREEPLAY");
+    }
+
+    #[test]
+    fn custom_gametype_title_is_not_mislabeled_as_bomb_and_options_are_schema_gated() {
+        let custom = LobbyMenuContext {
+            gametype: GametypeKind::Custom("Arena-X".into()),
+            match_state: "playing".into(),
+            team_choice: TeamChoice::Alpha,
+            is_spectating: true,
+            can_ready: false,
+            is_ready: false,
+            has_options: true,
+        };
+        let menu = Menu::in_game(&custom);
+        assert_eq!(menu.title(), "ARENA-X");
+        assert!(menu.items().iter().any(|item| item.label == "OPTIONS"));
+
+        let empty_schema = LobbyMenuContext {
+            has_options: false,
+            ..custom
+        };
+        assert!(
+            !Menu::in_game(&empty_schema)
+                .items()
+                .iter()
+                .any(|item| item.label == "OPTIONS")
+        );
     }
 
     #[test]
