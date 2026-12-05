@@ -5,11 +5,11 @@ mod common;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{bomb_map, world_models};
-use qf_math::Vec3;
+use qf_math::{Vec3, ViewAngles};
 use qf_protocol::driver::UnreliableBody;
 use qf_protocol::{
     C2SReliable, ClientHandshake, EntityVisibilityWire, GametypeHudWire, GametypeWire,
@@ -19,10 +19,14 @@ use qf_protocol::{
 };
 use qf_server::gametype::{BOMB_SCRIPT, RhaiGametypeHost};
 use qf_server::net::{ActiveSessions, NetConfig, ServerCore};
-use qf_server::{ServerConfig, ServerMatch};
-use qf_sim::combat::Projectile;
+use qf_server::{MatchInput, ServerConfig, ServerMatch};
 use qf_sim::combat::Team;
+use qf_sim::combat::{PlayerInput, Projectile};
 use qf_sim::entities::MoverPose;
+use qf_sim::movement::{
+    pmove::{PmTrace, PmoveWorld},
+    walk::WalkCommand,
+};
 
 // Snapshot fields are cloned from the server's committed publication, not its
 // wire delta. They intentionally mirror the whole per-client replicated world.
@@ -238,6 +242,107 @@ impl CommittedWorld {
     }
 }
 
+const VISIBILITY_TEST_SCRIPT: &str = r#"
+fn spawn_filter() { #{ mode_tag: "visibility-test", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+fn init(g) { g.set_movement_locked(false); }
+fn tick(g) { }
+fn on_player_joined(g, id) {
+    if id == 1 {
+        g.set_team(id, 1);
+        g.spawn_at(id, [800.0, 0.0, 24.0], 180.0);
+    } else if id == 2 {
+        g.set_team(id, 0);
+        g.spawn_at(id, [0.0, 500.0, 24.0], 0.0);
+    } else {
+        g.set_team(id, 0);
+        g.spawn_at(id, [0.0, 0.0, 24.0], 0.0);
+    }
+}
+fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", round_state: "round", can_shoot: false } }
+"#;
+
+#[derive(Clone, Default)]
+struct MutableVisibilityWorld(Arc<Mutex<common::SyntheticWorld>>);
+
+impl MutableVisibilityWorld {
+    fn set_wall(&self, wall: Option<common::Box3>) {
+        let mut world = self.0.lock().unwrap();
+        world.walls = wall.into_iter().collect();
+    }
+}
+
+impl PmoveWorld for MutableVisibilityWorld {
+    fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, mask: u32) -> PmTrace {
+        PmoveWorld::trace(&*self.0.lock().unwrap(), start, mins, maxs, end, mask)
+    }
+
+    fn point_contents(&self, point: Vec3) -> u32 {
+        PmoveWorld::point_contents(&*self.0.lock().unwrap(), point)
+    }
+}
+
+fn visibility_script_with_lifecycle_commands() -> String {
+    VISIBILITY_TEST_SCRIPT.replace(
+        "fn hud(g, id) { #{ gametype: \"freeplay\", match_state: \"playing\", round_state: \"round\", can_shoot: false } }",
+        r#"
+fn on_command(g, id, name, args) {
+    if name == "team-flip" { g.set_team(1, 0); g.set_team(1, 1); return true; }
+    if name == "respawn" { g.ghost(1); g.spawn_at(1, [800.0, 0.0, 24.0], 180.0); return true; }
+    if name == "spectator-flip" { g.set_team(1, 2); g.set_team(1, 1); g.spawn_at(1, [800.0, 0.0, 24.0], 180.0); return true; }
+    if name == "viewer-teleport" { g.spawn_at(0, [100.0, 0.0, 24.0], 0.0); return true; }
+    false
+}
+fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", round_state: "round", can_shoot: false } }
+"#,
+    )
+}
+fn visibility_test_match(world: Arc<MutableVisibilityWorld>) -> ServerMatch {
+    visibility_test_match_with_script(world, VISIBILITY_TEST_SCRIPT)
+}
+
+fn visibility_test_match_with_script(
+    world: Arc<MutableVisibilityWorld>,
+    script: &str,
+) -> ServerMatch {
+    let entities = common::simple_map();
+    let models = common::world_models(false);
+    let collision_world: Arc<dyn qf_server::GameWorld> = world;
+    let brush_models: Arc<dyn qf_server::GameModels> =
+        Arc::new(common::SyntheticModels::from_models(&models));
+    ServerMatch::with_world(
+        ServerConfig {
+            seed: 0xC0FFEE,
+            max_clients: 8,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        collision_world,
+        brush_models,
+        &entities,
+        &models,
+        Box::new(RhaiGametypeHost::compile(script).unwrap()),
+    )
+    .unwrap()
+}
+
+fn roster_entry_for(
+    frame: &qf_server::PublishedFrame,
+    recipient: u8,
+    target: u8,
+) -> &PlayerRosterEntry {
+    frame
+        .roster_views
+        .iter()
+        .find(|(slot, _)| slot.as_u8() == recipient)
+        .unwrap()
+        .1
+        .iter()
+        .find(|entry| entry.slot.as_u8() == target)
+        .unwrap()
+}
 struct SnapshotHarness {
     core: ServerCore,
     client: SessionEndpoint<C2SReliable, S2CReliable>,
@@ -619,6 +724,370 @@ fn hud(g, id) {
 fn public_objectives(g, id) { [] }
 "#;
 
+#[test]
+fn lifecycle_changes_and_slot_reuse_invalidate_held_pairs_immediately() {
+    let wall = common::Box3 {
+        mins: Vec3::new(400.0, -128.0, 0.0),
+        maxs: Vec3::new(450.0, 128.0, 180.0),
+    };
+    for command in ["team-flip", "spectator-flip", "respawn", "viewer-teleport"] {
+        let world = Arc::new(MutableVisibilityWorld::default());
+        let script = visibility_script_with_lifecycle_commands();
+        let mut game = visibility_test_match_with_script(world.clone(), &script);
+        game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+            .unwrap();
+        game.add_human(SlotId::new(1).unwrap(), "target".into(), Team::Beta)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        world.set_wall(Some(wall));
+        game.tick(&[]).unwrap();
+        assert!(
+            roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+                .pose
+                .is_some()
+        );
+        game.command(qf_server::MatchCommand {
+            slot: SlotId::new(0).unwrap(),
+            name: command.into(),
+            args: String::new(),
+        })
+        .unwrap();
+        game.tick(&[]).unwrap();
+        assert!(
+            roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+                .pose
+                .is_none(),
+            "{command} must invalidate the old held identity"
+        );
+    }
+
+    let world = Arc::new(MutableVisibilityWorld::default());
+    let mut game = visibility_test_match(world.clone());
+    game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "old-target".into(), Team::Beta)
+        .unwrap();
+    game.tick(&[]).unwrap();
+    world.set_wall(Some(wall));
+    game.tick(&[]).unwrap();
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_some()
+    );
+    game.remove(SlotId::new(1).unwrap()).unwrap();
+    game.tick(&[]).unwrap();
+    game.add_bot(
+        SlotId::new(1).unwrap(),
+        "replacement".into(),
+        Box::new(
+            qf_server::bot::RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }").unwrap(),
+        ),
+    )
+    .unwrap();
+    game.tick(&[]).unwrap();
+    let frame = game.frame(None).unwrap();
+    let replacement = roster_entry_for(&frame, 0, 1);
+    assert!(replacement.pose.is_none());
+    assert_eq!(replacement.name.as_deref(), Some("replacement"));
+}
+#[test]
+fn wire_visibility_is_directed_for_differing_player_hulls() {
+    let world = Arc::new(MutableVisibilityWorld::default());
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -128.0, 0.0),
+        maxs: Vec3::new(450.0, 128.0, 180.0),
+    }));
+    let mut game = visibility_test_match(world.clone());
+    game.add_human(SlotId::new(0).unwrap(), "crouched".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "standing".into(), Team::Beta)
+        .unwrap();
+    game.tick(&[]).unwrap();
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_none()
+    );
+    for sequence in 1..=16 {
+        game.tick(&[MatchInput {
+            slot: SlotId::new(0).unwrap(),
+            walk: WalkCommand {
+                up: -1.0,
+                view_angles: ViewAngles::ZERO,
+                ..WalkCommand::default()
+            },
+            weapon: PlayerInput::default(),
+            cmd_seq: sequence,
+        }])
+        .unwrap();
+    }
+
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -128.0, 0.0),
+        maxs: Vec3::new(450.0, 128.0, 47.0),
+    }));
+    game.tick(&[MatchInput {
+        slot: SlotId::new(0).unwrap(),
+        walk: WalkCommand {
+            up: -1.0,
+            view_angles: ViewAngles::ZERO,
+            ..WalkCommand::default()
+        },
+        weapon: PlayerInput::default(),
+        cmd_seq: 17,
+    }])
+    .unwrap();
+
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_some(),
+        "the crouched viewer can see the standing target's upper hull above the cover"
+    );
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 1, 0)
+            .pose
+            .is_none(),
+        "the standing viewer cannot see a point on the crouched target hull through the cover"
+    );
+}
+#[test]
+fn moving_peek_uses_clamped_eighty_millisecond_lookahead() {
+    let world = Arc::new(MutableVisibilityWorld::default());
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -1_000.0, 0.0),
+        maxs: Vec3::new(450.0, 1_000.0, 180.0),
+    }));
+    let script = VISIBILITY_TEST_SCRIPT.replace("800.0, 0.0, 24.0", "800.0, -80.0, 24.0");
+    let mut game = visibility_test_match_with_script(world.clone(), &script);
+    game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "moving-target".into(), Team::Beta)
+        .unwrap();
+    game.tick(&[]).unwrap();
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_none()
+    );
+
+    game.tick(&[MatchInput {
+        slot: SlotId::new(1).unwrap(),
+        walk: WalkCommand {
+            right: 1.0,
+            view_angles: ViewAngles::ZERO,
+            ..WalkCommand::default()
+        },
+        weapon: PlayerInput::default(),
+        cmd_seq: 1,
+    }])
+    .unwrap();
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_none(),
+        "a fully occluding wall hides the moving target while it gains velocity"
+    );
+
+    let mut became_visible = false;
+    for sequence in 2..=49 {
+        let frame = game.frame(None).unwrap();
+        let target = frame
+            .locals
+            .iter()
+            .find(|(slot, _)| slot.as_u8() == 1)
+            .unwrap()
+            .1
+            .clone();
+        let wall_near_fraction = 400.0 / target.pmove.origin[0];
+        let current_y = target.pmove.origin[1];
+        let future_y = current_y + target.pmove.velocity[1] * 0.08;
+        let side = if target.pmove.velocity[1] >= 0.0 {
+            target.pmove.maxs[1] - 2.0
+        } else {
+            target.pmove.mins[1] + 2.0
+        };
+        let current_edge = (current_y + side) * wall_near_fraction;
+        let future_edge = (future_y + side) * wall_near_fraction;
+        let wall_edge = (current_edge + future_edge) * 0.5;
+        let wall = if target.pmove.velocity[1] >= 0.0 {
+            common::Box3 {
+                mins: Vec3::new(400.0, -1_000.0, 0.0),
+                maxs: Vec3::new(450.0, wall_edge, 180.0),
+            }
+        } else {
+            common::Box3 {
+                mins: Vec3::new(400.0, wall_edge, 0.0),
+                maxs: Vec3::new(450.0, 1_000.0, 180.0),
+            }
+        };
+        world.set_wall(Some(wall));
+        game.tick(&[MatchInput {
+            slot: SlotId::new(1).unwrap(),
+            walk: WalkCommand {
+                right: 1.0,
+                view_angles: ViewAngles::ZERO,
+                ..WalkCommand::default()
+            },
+            weapon: PlayerInput::default(),
+            cmd_seq: sequence,
+        }])
+        .unwrap();
+        if roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_some()
+        {
+            became_visible = true;
+            break;
+        }
+    }
+    assert!(
+        became_visible,
+        "a swept 80 ms lookahead may reveal a moving hull peek, but the hold starts only after actual LOS"
+    );
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -1_000.0, 0.0),
+        maxs: Vec3::new(450.0, 1_000.0, 180.0),
+    }));
+    game.tick(&[]).unwrap();
+    assert!(
+        roster_entry_for(&game.frame(None).unwrap(), 0, 1)
+            .pose
+            .is_none(),
+        "predictive lookahead alone must not refresh the 32-tick hold"
+    );
+}
+#[test]
+fn strict_static_wall_redacts_wire_pose_but_preserves_roster_metadata() {
+    let world = Arc::new(MutableVisibilityWorld::default());
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -128.0, 0.0),
+        maxs: Vec3::new(450.0, 128.0, 180.0),
+    }));
+    let mut game = visibility_test_match(world);
+    game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "target".into(), Team::Beta)
+        .unwrap();
+    game.tick(&[]).unwrap();
+
+    let frame = game.frame(None).unwrap();
+    let target = roster_entry_for(&frame, 0, 1);
+    assert!(
+        target.pose.is_none(),
+        "a full static wall must never be peeked"
+    );
+    assert_eq!(target.name.as_deref(), Some("target"));
+    assert_eq!(target.team, Team::Beta);
+    assert!(target.alive);
+}
+
+#[test]
+fn directed_wire_visibility_uses_current_hull_peek_without_changing_strict_data() {
+    let world = Arc::new(MutableVisibilityWorld::default());
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -100.0, 0.0),
+        maxs: Vec3::new(450.0, 2.0, 180.0),
+    }));
+    let mut game = visibility_test_match(world);
+    game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "peeking".into(), Team::Beta)
+        .unwrap();
+    game.tick(&[]).unwrap();
+
+    let frame = game.frame(None).unwrap();
+    let target = roster_entry_for(&frame, 0, 1);
+    let pose = target
+        .pose
+        .as_ref()
+        .expect("a current hull point around the wall edge is wire-visible");
+    assert!(matches!(pose.inventory, qf_protocol::InventoryWire::Absent));
+}
+
+#[test]
+fn roster_visibility_hold_expires_at_33_and_isolated_per_directed_pair() {
+    let world = Arc::new(MutableVisibilityWorld::default());
+    let mut game = visibility_test_match(world.clone());
+    for (slot, name, team) in [
+        (0, "viewer", Team::Alpha),
+        (1, "target", Team::Beta),
+        (2, "around-wall", Team::Alpha),
+    ] {
+        game.add_human(SlotId::new(slot).unwrap(), name.into(), team)
+            .unwrap();
+    }
+    game.tick(&[]).unwrap();
+    let first = game.frame(None).unwrap();
+    assert!(roster_entry_for(&first, 0, 1).pose.is_some());
+    assert!(roster_entry_for(&first, 2, 1).pose.is_some());
+    let hash = game.state_hash();
+    let _ = game.frame(None).unwrap();
+    let _ = game.frame(None).unwrap();
+    assert_eq!(
+        game.state_hash(),
+        hash,
+        "frame reads must not refresh hold state"
+    );
+
+    world.set_wall(Some(common::Box3 {
+        mins: Vec3::new(400.0, -128.0, 0.0),
+        maxs: Vec3::new(450.0, 128.0, 180.0),
+    }));
+    for age in 1..=33 {
+        game.tick(&[]).unwrap();
+        let frame = game.frame(None).unwrap();
+        let held = roster_entry_for(&frame, 0, 1);
+        assert_eq!(held.pose.is_some(), age <= 32, "viewer 0 hold at age {age}");
+        assert_eq!(held.name.as_deref(), Some("target"));
+        assert_eq!(held.team, Team::Beta);
+        assert!(
+            roster_entry_for(&frame, 2, 1).pose.is_some(),
+            "viewer 2 remains geometrically visible around the wall"
+        );
+    }
+    assert!(roster_entry_for(&first, 0, 1).pose.is_some());
+}
+#[test]
+fn partial_peek_roster_survives_full_and_delta_reconstruction_without_inventory() {
+    let wall = common::SyntheticWorld::with_wall(
+        Vec3::new(400.0, -100.0, 0.0),
+        Vec3::new(450.0, 2.0, 180.0),
+    );
+    let script = VISIBILITY_TEST_SCRIPT.replace("gametype: \"freeplay\"", "gametype: \"bomb\"");
+    let mut harness = SnapshotHarness::with_script(&script, wall);
+    for _ in 0..24 {
+        harness.step();
+    }
+
+    assert!(
+        harness
+            .received
+            .iter()
+            .any(|packet| packet.base_tick.is_none()),
+        "the wire path sends a full baseline"
+    );
+    assert!(
+        harness
+            .received
+            .iter()
+            .any(|packet| packet.base_tick.is_some()),
+        "the acknowledged baseline is followed by a delta"
+    );
+    let target_was_peeked = harness.accepted.values().any(|snapshot| {
+        snapshot.roster.get(&1).is_some_and(|entry| {
+            entry
+                .pose
+                .as_ref()
+                .is_some_and(|pose| matches!(pose.inventory, qf_protocol::InventoryWire::Absent))
+        })
+    });
+    assert!(
+        target_was_peeked,
+        "committed full/delta snapshots retain the visible hull pose without enemy inventory"
+    );
+}
 #[test]
 fn human_wire_hides_occluded_position_saved_as_fake_dropped_bomb() {
     let world = common::SyntheticWorld::with_wall(

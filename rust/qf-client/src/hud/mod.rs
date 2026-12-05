@@ -42,11 +42,79 @@ use qf_sim::combat::{Team, WeaponId};
 
 use crate::config::paths::hud_layout_path;
 use crate::content::LoadedMap;
-use crate::session::{BombHud, SessionSnapshot, SessionStepOutput};
+use crate::session::{
+    BombHud, CombatFeedback, SessionRosterEntry, SessionSnapshot, SessionStepOutput,
+};
 
 use crosshair::Crosshair;
 use runtime::{BombState, HudEnv, HudKeyState, HudMiniMapIcon, HudPlayer, ItemTimer};
 use weapon::{WeaponHud, WeaponSnapshot};
+
+fn hud_team(team: Team) -> i32 {
+    match team {
+        Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
+        Team::Beta => qf_content::hud::constants::TEAM_BETA,
+        Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
+    }
+}
+
+fn stable_slot_name(slot: usize) -> String {
+    format!("PLAYER {}", slot + 1)
+}
+
+fn resolve_roster_name_team(roster: &[SessionRosterEntry], slot: usize) -> (String, i32) {
+    roster.iter().find(|entry| entry.slot == slot).map_or_else(
+        || (stable_slot_name(slot), 0),
+        |entry| (entry.name.clone(), hud_team(entry.team)),
+    )
+}
+
+fn resolve_kill_attacker(
+    roster: &[SessionRosterEntry],
+    attacker: Option<usize>,
+) -> (Option<String>, i32) {
+    match attacker {
+        None => (None, 0),
+        Some(slot) => {
+            let (name, team) = resolve_roster_name_team(roster, slot);
+            (Some(name), team)
+        }
+    }
+}
+
+fn reset_combat_lifecycle(tracker: &mut runtime::HudTracker) {
+    tracker.damage_top = 0.0;
+    tracker.damage_right = 0.0;
+    tracker.damage_bottom = 0.0;
+    tracker.damage_left = 0.0;
+    tracker.weapon_cross_ms = 0.0;
+}
+
+fn apply_combat_feedback(
+    tracker: &mut runtime::HudTracker,
+    local_slot: usize,
+    eye: Vec3,
+    view_angles: [f32; 3],
+    feedback: &CombatFeedback,
+) {
+    match feedback {
+        CombatFeedback::VictimDamage {
+            victim,
+            applied_damage,
+        } if *victim == local_slot => {
+            // L6 supplies no attacker/source origin, so unknown or redacted sources stay redacted.
+            tracker.record_damage(eye, view_angles, None, *applied_damage);
+        }
+        CombatFeedback::HitConfirm {
+            attacker,
+            applied_damage,
+            ..
+        } if *attacker == local_slot && *applied_damage > 0.0 => {
+            tracker.trigger_weapon_cross();
+        }
+        _ => {}
+    }
+}
 
 fn sync_help_text(env: &mut HudEnv, step_output: Option<&SessionStepOutput>, now_secs: f32) {
     env.help_text.clear();
@@ -138,6 +206,10 @@ pub struct HudController {
     fallback_free_fly: bool,
     last_selected_weapon: Option<WeaponId>,
     minimap_sites: Vec<HudMiniMapIcon>,
+    /// Latest authoritative nonspatial player roster. It carries no pose.
+    roster: Vec<SessionRosterEntry>,
+    /// Alive state used only to reset transient combat presentation on the local death edge.
+    last_alive: Option<bool>,
     /// Rendering commands accumulated for the most recently built frame.
     pub canvas: Canvas,
 }
@@ -276,6 +348,8 @@ impl HudController {
             fallback_free_fly: false,
             last_selected_weapon: None,
             minimap_sites,
+            roster: Vec::new(),
+            last_alive: None,
             canvas: Canvas::default(),
         }
     }
@@ -424,6 +498,15 @@ impl HudController {
         frame: HudFrameContext,
     ) {
         sync_help_text(&mut self.env, step_output, frame.now_secs);
+        if let Some(step) = step_output {
+            self.roster = step.roster.clone();
+        }
+        if step_output.is_some_and(|step| step.input_reset)
+            || (self.last_alive == Some(true) && !snapshot.alive)
+        {
+            reset_combat_lifecycle(&mut self.env.tracker);
+        }
+        self.last_alive = Some(snapshot.alive);
         self.env.toggles = self.layout.to_hud_toggles();
         self.ups.update(&HudState {
             velocity: snapshot.velocity,
@@ -474,20 +557,32 @@ impl HudController {
         } else {
             None
         };
+        // The environment player list remains spatial-only. Roster metadata is merged by slot
+        // for visible entries; redacted entries are never added and receive no fabricated origin.
         self.env.players = snapshot
             .players
             .iter()
-            .map(|p| HudPlayer {
-                id: p.slot as i32 + 1,
-                name: p.name.clone(),
-                team: match p.team {
-                    Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
-                    Team::Beta => qf_content::hud::constants::TEAM_BETA,
-                    Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
-                },
-                origin: p.origin,
-                alive: p.alive,
-                is_self: p.is_local,
+            .map(|p| {
+                let roster_entry = self.roster.iter().find(|entry| entry.slot == p.slot);
+                let (name, team, alive, is_self) = roster_entry.map_or_else(
+                    || (p.name.clone(), hud_team(p.team), p.alive, p.is_local),
+                    |entry| {
+                        (
+                            entry.name.clone(),
+                            hud_team(entry.team),
+                            entry.alive,
+                            entry.is_local,
+                        )
+                    },
+                );
+                HudPlayer {
+                    id: p.slot as i32 + 1,
+                    name,
+                    team,
+                    origin: p.origin,
+                    alive,
+                    is_self,
+                }
             })
             .collect();
         let eye = Vec3::from_array(snapshot.eye);
@@ -578,6 +673,16 @@ impl HudController {
                 .unwrap_or(crosshair::DEFAULT_COLOR),
         };
         if let Some(step) = step_output {
+            let eye = Vec3::from_array(snapshot.eye);
+            for feedback in &step.combat_feedback {
+                apply_combat_feedback(
+                    &mut self.env.tracker,
+                    snapshot.local_slot,
+                    eye,
+                    frame.view_angles,
+                    feedback,
+                );
+            }
             for event in &step.events.pickup_events {
                 match event {
                     qf_sim::combat::pickups::PickupEvent::PickedUp { pickup, item, .. } => {
@@ -602,33 +707,10 @@ impl HudController {
                 }
             }
             for kill in &step.kills {
-                let attacker = kill
-                    .attacker
-                    .and_then(|id| snapshot.players.iter().find(|p| p.slot == id))
-                    .map(|p| p.name.clone());
-                let attacker_team = kill
-                    .attacker
-                    .and_then(|id| snapshot.players.iter().find(|p| p.slot == id))
-                    .map_or(0, |p| match p.team {
-                        Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
-                        Team::Beta => qf_content::hud::constants::TEAM_BETA,
-                        Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
-                    });
-                let victim = snapshot
-                    .players
-                    .iter()
-                    .find(|p| p.slot == kill.victim)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| format!("PLAYER {}", kill.victim + 1));
-                let victim_team = snapshot
-                    .players
-                    .iter()
-                    .find(|p| p.slot == kill.victim)
-                    .map_or(0, |p| match p.team {
-                        Team::Alpha => qf_content::hud::constants::TEAM_ALPHA,
-                        Team::Beta => qf_content::hud::constants::TEAM_BETA,
-                        Team::Spectator => qf_content::hud::constants::TEAM_SPECTATOR,
-                    });
+                // None is an explicit world/environment attacker. A missing Some(slot)
+                // is an unknown player slot, never relabeled as world.
+                let (attacker, attacker_team) = resolve_kill_attacker(&self.roster, kill.attacker);
+                let (victim, victim_team) = resolve_roster_name_team(&self.roster, kill.victim);
                 self.env.tracker.record_kill(
                     attacker,
                     attacker_team,
@@ -752,6 +834,110 @@ mod tests {
         assert_eq!(env.team, qf_content::hud::constants::TEAM_ALPHA);
         assert_eq!(env.team_enemy, qf_content::hud::constants::TEAM_BETA);
         assert_eq!(env.chasing, 3);
+    }
+
+    fn roster_entry(slot: usize, name: &str, team: Team, alive: bool) -> SessionRosterEntry {
+        SessionRosterEntry {
+            slot,
+            name: name.to_owned(),
+            team,
+            alive,
+            ready: false,
+            is_bot: false,
+            is_carrier: false,
+            is_local: slot == 0,
+        }
+    }
+
+    #[test]
+    fn occluded_death_victim_uses_nonspatial_roster() {
+        let roster = vec![roster_entry(4, "GHOST", Team::Beta, false)];
+        let (name, team) = resolve_roster_name_team(&roster, 4);
+        assert_eq!(name, "GHOST");
+        assert_eq!(team, qf_content::hud::constants::TEAM_BETA);
+    }
+
+    #[test]
+    fn hidden_attacker_is_named_but_world_kill_stays_explicit() {
+        let roster = vec![roster_entry(2, "HIDDEN", Team::Alpha, true)];
+        assert_eq!(
+            resolve_kill_attacker(&roster, Some(2)),
+            (
+                Some("HIDDEN".to_owned()),
+                qf_content::hud::constants::TEAM_ALPHA
+            )
+        );
+        assert_eq!(resolve_kill_attacker(&roster, None), (None, 0));
+
+        let (unknown, team) = resolve_kill_attacker(&[], Some(7));
+        assert_eq!(unknown, Some("PLAYER 8".to_owned()));
+        assert_eq!(team, 0);
+        assert_ne!(unknown, None);
+    }
+
+    #[test]
+    fn slot_reuse_replaces_old_team_and_name() {
+        let mut roster = vec![roster_entry(3, "OLD", Team::Alpha, true)];
+        roster.clear();
+        roster.push(roster_entry(3, "NEW", Team::Beta, true));
+        let (name, team) = resolve_roster_name_team(&roster, 3);
+        assert_eq!(name, "NEW");
+        assert_eq!(team, qf_content::hud::constants::TEAM_BETA);
+    }
+
+    #[test]
+    fn actual_damage_feedback_is_local_only_and_reset_safe() {
+        let mut tracker = runtime::HudTracker::default();
+
+        apply_combat_feedback(
+            &mut tracker,
+            0,
+            Vec3::ZERO,
+            [0.0, 0.0, 0.0],
+            &CombatFeedback::VictimDamage {
+                victim: 0,
+                applied_damage: 25.0,
+            },
+        );
+        // The L6 source is unknown/redacted, so it must not invent a direction.
+        assert_eq!(tracker.damage_top, 0.0);
+        assert_eq!(tracker.damage_right, 0.0);
+        assert_eq!(tracker.damage_bottom, 0.0);
+        assert_eq!(tracker.damage_left, 0.0);
+
+        apply_combat_feedback(
+            &mut tracker,
+            0,
+            Vec3::ZERO,
+            [0.0, 0.0, 0.0],
+            &CombatFeedback::HitConfirm {
+                attacker: 0,
+                victim: 2,
+                applied_damage: 25.0,
+            },
+        );
+        assert_eq!(tracker.weapon_cross_ms, 600.0);
+
+        tracker.damage_top = 100.0;
+        tracker.damage_left = 100.0;
+        tracker.weapon_cross_ms = 600.0;
+        reset_combat_lifecycle(&mut tracker);
+        assert_eq!(tracker.damage_top, 0.0);
+        assert_eq!(tracker.damage_left, 0.0);
+        assert_eq!(tracker.weapon_cross_ms, 0.0);
+
+        apply_combat_feedback(
+            &mut tracker,
+            0,
+            Vec3::ZERO,
+            [0.0, 0.0, 0.0],
+            &CombatFeedback::HitConfirm {
+                attacker: 9,
+                victim: 0,
+                applied_damage: 25.0,
+            },
+        );
+        assert_eq!(tracker.weapon_cross_ms, 0.0);
     }
 
     #[test]

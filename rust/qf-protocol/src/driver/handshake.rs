@@ -430,7 +430,7 @@ mod tests {
         (
             HandshakeMsg::Hello {
                 client_nonce: 55,
-                version: 2,
+                version: crate::types::PROTOCOL_VERSION,
                 name: "client".into(),
             },
             HandshakeMsg::Connect {
@@ -614,13 +614,13 @@ mod tests {
         let (_, connect) = templates();
         let fitting = HandshakeMsg::Hello {
             client_nonce: 55,
-            version: 2,
+            version: crate::types::PROTOCOL_VERSION,
             name: "x".repeat(1160),
         };
         ClientHandshake::new(MonoTime::ZERO, fitting, connect.clone()).unwrap();
         let oversized = HandshakeMsg::Hello {
             client_nonce: 55,
-            version: 2,
+            version: crate::types::PROTOCOL_VERSION,
             name: "x".repeat(1161),
         };
         assert!(matches!(

@@ -1,7 +1,8 @@
 //! Fixed-tick client-side movement prediction and snapshot reconciliation.
 //!
 //! `ClientPrediction` owns the local movement state and the bounded command
-//! history used for replay. It deliberately contains no networking or wall-clock
+//! history used for replay. Trigger effects remain authoritative because the client has no
+//! validated deterministic trigger state. It deliberately contains no networking or wall-clock
 //! state: all snapshots and commands are supplied explicitly by the network layer.
 
 use std::collections::VecDeque;
@@ -9,6 +10,7 @@ use std::fmt;
 
 use qf_math::{Angles, Vec3, ViewAngles, angle_to_short, short_to_angle};
 use qf_protocol::{LocalPlayerSnap, UserCmd, UserCmdBatch, sequence_is_newer};
+use qf_sim::combat::{Inventory, PlayerInput, WeaponId, firing::advance_shooter_weapon};
 use qf_sim::movement::player::{NoclipPlayer, PlayerCommand, StepError};
 use qf_sim::movement::pmove::{PMF_NO_PREDICTION, PmType, PmoveState, PmoveWorld};
 use qf_sim::movement::walk::{TickLogEntry, WalkCommand, WalkPlayer};
@@ -42,6 +44,8 @@ pub const PREDICTION_HISTORY_LIMIT: usize = 128;
 pub struct PredictionTick {
     /// Movement events emitted by this fresh tick.
     pub movement: Vec<qf_sim::movement::pmove::PredictedEvent>,
+    /// Weapon fired by the shared inventory step, if this fresh tick started a shot.
+    pub fired_weapon: Option<WeaponId>,
     /// A movement-recording entry, present only for a fresh walking tick.
     pub record: Option<TickLogEntry>,
 }
@@ -55,10 +59,10 @@ pub struct ReconcileResult {
     pub error_dist: f32,
 }
 
-/// Failure from command sequencing, history bounds, or movement stepping.
+/// Failure from command sequencing or movement stepping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PredictionError {
-    /// The replay history is full and the command cannot be accepted.
+    /// Legacy explicit history-full failure; bounded operation now evicts and marks a replay gap.
     HistoryFull,
     /// A command or acknowledgement sequence is inconsistent with the retained serial state.
     InvalidSequence,
@@ -102,6 +106,9 @@ pub struct ClientPrediction {
     baseline_pmove: PmoveState,
     authoritative_noclip: bool,
     authoritative_movement_locked: bool,
+    authoritative_inventory: Option<Inventory>,
+    inventory: Option<Inventory>,
+    replay_gap: Option<u32>,
 }
 
 impl ClientPrediction {
@@ -110,6 +117,10 @@ impl ClientPrediction {
         let view = snapshot_view(initial);
         let movement = movement_from_snapshot(initial, role, view);
         let baseline_pmove = initial.pmove;
+        let authoritative_inventory = match &initial.inventory {
+            qf_protocol::InventoryWire::Present(inventory) => Some(inventory.clone()),
+            qf_protocol::InventoryWire::Absent | qf_protocol::InventoryWire::Unchanged => None,
+        };
         Self {
             movement,
             role,
@@ -120,6 +131,9 @@ impl ClientPrediction {
             baseline_pmove,
             authoritative_noclip: initial.noclip,
             authoritative_movement_locked: initial.movement_locked,
+            inventory: authoritative_inventory.clone(),
+            authoritative_inventory,
+            replay_gap: None,
         }
     }
 
@@ -135,10 +149,6 @@ impl ClientPrediction {
             return Err(PredictionError::InvalidSequence);
         }
         sanitize_walk_for_prediction(&mut cmd.walk, self.authoritative_movement_locked);
-        if self.history.len() >= PREDICTION_HISTORY_LIMIT {
-            return Err(PredictionError::HistoryFull);
-        }
-
         let movement_tick = match &mut self.movement {
             PredictionMovement::Walk(player) => {
                 let outcome = player
@@ -173,11 +183,18 @@ impl ClientPrediction {
             }
         };
 
+        let fired_weapon = self.advance_inventory(cmd.weapon);
+        if self.history.len() >= PREDICTION_HISTORY_LIMIT
+            && let Some(discarded) = self.history.pop_front()
+        {
+            self.mark_replay_gap(discarded.cmd_seq);
+        }
         self.latest_sent = Some(cmd.cmd_seq);
         self.history.push_back(cmd);
 
         Ok(PredictionTick {
             movement: movement_tick.0,
+            fired_weapon,
             record: movement_tick.1,
         })
     }
@@ -192,6 +209,22 @@ impl ClientPrediction {
     ) -> Result<ReconcileResult, PredictionError> {
         self.validate_ack(acked_cmd_seq)?;
         self.prune_ack(acked_cmd_seq);
+        match &snap.inventory {
+            qf_protocol::InventoryWire::Present(inventory) => {
+                self.authoritative_inventory = Some(inventory.clone());
+            }
+            qf_protocol::InventoryWire::Absent => self.authoritative_inventory = None,
+            qf_protocol::InventoryWire::Unchanged => {}
+        }
+        self.inventory = self.authoritative_inventory.clone();
+        let replay_allowed = match self.replay_gap {
+            Some(gap) if acked_cmd_seq == gap || sequence_is_newer(acked_cmd_seq, gap) => {
+                self.replay_gap = None;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
 
         let old_origin = self.origin();
         let authoritative_view = snapshot_view(snap);
@@ -232,33 +265,36 @@ impl ClientPrediction {
             }
         }
 
-        for cmd in &self.history {
-            let mut replay = cmd.clone();
-            sanitize_walk_for_prediction(&mut replay.walk, snap.movement_locked);
-            if teleport {
-                replay.walk.view_angles = replay_view_baseline(snap);
-            }
-            match &mut self.movement {
-                PredictionMovement::Walk(player) => {
-                    player.events.clear();
-                    player
-                        .step_with_outcome(world, replay.walk, None)
-                        .map_err(PredictionError::Step)?;
-                    player.events.clear();
+        if replay_allowed {
+            let replay_commands: Vec<_> = self.history.iter().cloned().collect();
+            for mut replay in replay_commands {
+                sanitize_walk_for_prediction(&mut replay.walk, snap.movement_locked);
+                if teleport {
+                    replay.walk.view_angles = replay_view_baseline(snap);
                 }
-                PredictionMovement::Noclip(player) => {
-                    player
-                        .step(PlayerCommand {
-                            forward: replay.walk.forward,
-                            right: replay.walk.right,
-                            up: replay.walk.up,
-                            view_angles: replay.walk.view_angles,
-                        })
-                        .map_err(PredictionError::Step)?;
+                match &mut self.movement {
+                    PredictionMovement::Walk(player) => {
+                        player.events.clear();
+                        player
+                            .step_with_outcome(world, replay.walk, None)
+                            .map_err(PredictionError::Step)?;
+                        player.events.clear();
+                    }
+                    PredictionMovement::Noclip(player) => {
+                        player
+                            .step(PlayerCommand {
+                                forward: replay.walk.forward,
+                                right: replay.walk.right,
+                                up: replay.walk.up,
+                                view_angles: replay.walk.view_angles,
+                            })
+                            .map_err(PredictionError::Step)?;
+                    }
+                    PredictionMovement::NonPredicted(player) => {
+                        player.view_angles = replay.walk.view_angles.normalize();
+                    }
                 }
-                PredictionMovement::NonPredicted(player) => {
-                    player.view_angles = replay.walk.view_angles.normalize();
-                }
+                self.advance_inventory(replay.weapon);
             }
         }
 
@@ -319,6 +355,24 @@ impl ClientPrediction {
             PredictionMovement::NonPredicted(player) => Some(&player.state),
             PredictionMovement::Noclip(_) => None,
         }
+    }
+
+    /// Returns the predicted weapon inventory, if authoritative inventory is available.
+    pub fn inventory(&self) -> Option<&Inventory> {
+        self.inventory.as_ref()
+    }
+
+    /// Returns the most recent sequence discarded from an incomplete replay history.
+    pub fn replay_gap(&self) -> Option<u32> {
+        self.replay_gap
+    }
+
+    /// Marks outbound coalescing as a replay gap through `sequence`.
+    pub(crate) fn mark_replay_gap(&mut self, sequence: u32) {
+        self.replay_gap = Some(match self.replay_gap {
+            Some(previous) if !sequence_is_newer(sequence, previous) => previous,
+            _ => sequence,
+        });
     }
 
     /// Returns the current walking movement state, if this prediction is walking.
@@ -516,6 +570,25 @@ impl ClientPrediction {
             ground_entity,
             touched,
         });
+    }
+
+    fn advance_inventory(&mut self, mut input: PlayerInput) -> Option<WeaponId> {
+        let RoleState::Playing {
+            alive: true,
+            can_shoot,
+        } = self.role
+        else {
+            return None;
+        };
+        let inventory = self.inventory.as_mut()?;
+        if !can_shoot {
+            input.fire = false;
+        }
+        advance_shooter_weapon(
+            inventory,
+            &mut input,
+            qf_sim::movement::player::TICK_DURATION.as_millis() as u32,
+        )
     }
 
     fn validate_ack(&self, acked: u32) -> Result<(), PredictionError> {
@@ -972,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn history_full_returns_explicit_error() {
+    fn history_overflow_is_bounded_and_marks_a_replay_gap() {
         let world = OpenWorld;
         let initial = snap(Vec3::ZERO);
         let mut client = ClientPrediction::new(
@@ -989,11 +1062,253 @@ mod tests {
                     .is_ok()
             );
         }
-        let error = client.predict(
-            &world,
-            cmd(PREDICTION_HISTORY_LIMIT as u32 + 1, WalkCommand::default()),
+        assert!(
+            client
+                .predict(
+                    &world,
+                    cmd(PREDICTION_HISTORY_LIMIT as u32 + 1, WalkCommand::default()),
+                )
+                .is_ok()
         );
-        assert!(matches!(error, Err(PredictionError::HistoryFull)));
+        assert_eq!(client.history.len(), PREDICTION_HISTORY_LIMIT);
+        assert_eq!(client.replay_gap(), Some(1));
+    }
+
+    #[test]
+    fn shared_inventory_helper_matches_fresh_prediction_and_replay() {
+        let world = OpenWorld;
+        let mut inventory = Inventory::default();
+        inventory.give_weapon(WeaponId::Gunblade, 0);
+        inventory.give_weapon(WeaponId::Machinegun, 7);
+        inventory.tick(WeaponId::Gunblade.def().switch_up_ms);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        let role = RoleState::Playing {
+            alive: true,
+            can_shoot: true,
+        };
+        let mut client = ClientPrediction::new(&initial, role);
+        let command = cmd(1, WalkCommand::default());
+        let mut expected = inventory.clone();
+        let mut expected_input = PlayerInput {
+            fire: false,
+            select: Some(WeaponId::Machinegun),
+            cycle: 0,
+        };
+        advance_shooter_weapon(&mut expected, &mut expected_input, 8);
+        let mut command = command;
+        command.weapon = PlayerInput {
+            fire: false,
+            select: Some(WeaponId::Machinegun),
+            cycle: 0,
+        };
+        client.predict(&world, command).unwrap();
+        assert_eq!(client.inventory(), Some(&expected));
+
+        client.reconcile(&world, &initial, 0, role).unwrap();
+        assert_eq!(client.inventory(), Some(&expected));
+    }
+
+    #[test]
+    fn forbidden_fire_still_selects_and_absent_inventory_stays_absent() {
+        let world = OpenWorld;
+        let mut inventory = Inventory::default();
+        inventory.give_weapon(WeaponId::Gunblade, 0);
+        inventory.give_weapon(WeaponId::Machinegun, 3);
+        inventory.tick(WeaponId::Gunblade.def().switch_up_ms);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        let role = RoleState::Playing {
+            alive: true,
+            can_shoot: false,
+        };
+        let mut client = ClientPrediction::new(&initial, role);
+        let mut expected = inventory;
+        let mut expected_input = PlayerInput {
+            fire: false,
+            select: Some(WeaponId::Machinegun),
+            cycle: 0,
+        };
+        advance_shooter_weapon(&mut expected, &mut expected_input, 8);
+        client
+            .predict(
+                &world,
+                UserCmd {
+                    cmd_seq: 1,
+                    client_tick: 1,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput {
+                        fire: true,
+                        select: Some(WeaponId::Machinegun),
+                        cycle: 0,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(client.inventory(), Some(&expected));
+        let absent = ClientPrediction::new(&snap(Vec3::ZERO), role);
+        assert!(absent.inventory().is_none());
+    }
+
+    #[test]
+    fn a_fresh_shot_uses_the_shared_helper_once() {
+        let world = OpenWorld;
+        let mut inventory = Inventory::default();
+        inventory.give_weapon(WeaponId::Gunblade, 0);
+        inventory.tick(WeaponId::Gunblade.def().switch_up_ms);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.inventory = qf_protocol::InventoryWire::Present(inventory);
+        let mut client = ClientPrediction::new(
+            &initial,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let result = client
+            .predict(
+                &world,
+                UserCmd {
+                    cmd_seq: 1,
+                    client_tick: 1,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput {
+                        fire: true,
+                        ..PlayerInput::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(result.fired_weapon, Some(WeaponId::Gunblade));
+        assert_eq!(
+            client.inventory().unwrap().state(),
+            qf_sim::combat::WeaponState::Firing
+        );
+    }
+
+    #[test]
+    fn dead_players_do_not_advance_or_fire_the_inventory() {
+        let world = OpenWorld;
+        let mut inventory = Inventory::default();
+        inventory.give_weapon(WeaponId::Gunblade, 0);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.alive = false;
+        initial.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        let mut client = ClientPrediction::new(
+            &initial,
+            RoleState::Playing {
+                alive: false,
+                can_shoot: false,
+            },
+        );
+        let tick = client
+            .predict(
+                &world,
+                UserCmd {
+                    cmd_seq: 1,
+                    client_tick: 1,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput {
+                        fire: true,
+                        ..PlayerInput::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(tick.fired_weapon, None);
+        assert_eq!(client.inventory(), Some(&inventory));
+    }
+
+    #[test]
+    fn infinite_ammo_and_dry_fire_follow_shared_helper_semantics() {
+        let world = OpenWorld;
+        let mut free = Inventory::default();
+        free.give_weapon(WeaponId::Machinegun, 0);
+        free.set_infinite_ammo(true);
+        free.tick(WeaponId::Machinegun.def().switch_up_ms);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.inventory = qf_protocol::InventoryWire::Present(free.clone());
+        let mut client = ClientPrediction::new(
+            &initial,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let tick = client
+            .predict(
+                &world,
+                UserCmd {
+                    cmd_seq: 1,
+                    client_tick: 1,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput {
+                        fire: true,
+                        ..PlayerInput::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(tick.fired_weapon, Some(WeaponId::Machinegun));
+        assert_eq!(client.inventory().unwrap().ammo(WeaponId::Machinegun), 0);
+
+        let mut dry = Inventory::default();
+        dry.give_weapon(WeaponId::Gunblade, 0);
+        dry.give_weapon(WeaponId::Machinegun, 0);
+        dry.request_select(WeaponId::Machinegun);
+        dry.tick(WeaponId::Gunblade.def().switch_down_ms + WeaponId::Machinegun.def().switch_up_ms);
+        let mut initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        initial.inventory = qf_protocol::InventoryWire::Present(dry.clone());
+        let mut client = ClientPrediction::new(
+            &initial,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let mut expected = dry.clone();
+        let mut expected_input = PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        };
+        let expected_fired = advance_shooter_weapon(&mut expected, &mut expected_input, 8);
+        let tick = client
+            .predict(
+                &world,
+                UserCmd {
+                    cmd_seq: 1,
+                    client_tick: 1,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput {
+                        fire: true,
+                        ..PlayerInput::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(tick.fired_weapon, expected_fired);
+        assert_eq!(client.inventory(), Some(&expected));
+    }
+
+    #[test]
+    fn replay_gap_rebases_until_the_discarded_sequence_is_acknowledged() {
+        let world = OpenWorld;
+        let initial = snap(Vec3::new(0.0, 0.0, 100.0));
+        let role = RoleState::Playing {
+            alive: true,
+            can_shoot: true,
+        };
+        let mut client = ClientPrediction::new(&initial, role);
+        for seq in 1..=PREDICTION_HISTORY_LIMIT as u32 + 1 {
+            client
+                .predict(&world, cmd(seq, WalkCommand::default()))
+                .unwrap();
+        }
+        assert_eq!(client.replay_gap(), Some(1));
+        client.reconcile(&world, &initial, 0, role).unwrap();
+        assert_eq!(client.replay_gap(), Some(1));
+        client.reconcile(&world, &initial, 1, role).unwrap();
+        assert_eq!(client.replay_gap(), None);
     }
 
     #[test]

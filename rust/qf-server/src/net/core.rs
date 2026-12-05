@@ -6,10 +6,11 @@ use std::{
 
 use qf_protocol::{
     BoundedDatagram, C2SReliable, ChallengeCookie, ClientId, DisconnectReason, HandshakeMsg,
-    MonoTime, PacketHeader, PacketKind, PrintKind, ProtocolError, RejectReason, S2CReliable,
-    SessionEndpoint, SessionToken, SlotId, SpawnCount, UnreliableBody, UserCmd, UserCmdBatch,
-    decode_handshake_datagram, decode_header, encode_handshake_datagram,
-    encode_snapshot_or_fragments, sequence_is_newer,
+    MAX_RELIABLE_EVENT_BATCH_BYTES, MAX_RELIABLE_EVENTS_PER_TICK, MonoTime, PacketHeader,
+    PacketKind, PrintKind, ProtocolError, RejectReason, ReliableAdmission, ReliableClass,
+    ReliableWire, S2CReliable, SessionEndpoint, SessionToken, SlotId, SpawnCount, UnreliableBody,
+    UserCmd, UserCmdBatch, decode_handshake_datagram, decode_header, encode_handshake_datagram,
+    encode_snapshot_or_fragments, sequence_is_newer, split_events_for_reliable,
 };
 use qf_sim::combat::Team;
 
@@ -24,10 +25,91 @@ const COOKIE_BUCKET: Duration = Duration::from_secs(10);
 const RECENT_DISCONNECT_TTL: Duration = Duration::from_secs(60);
 const MAX_RECENT_DISCONNECTS: usize = 128;
 const MAX_QUEUED_OUTBOUND: usize = 1024;
-const MAX_PENDING_USERCMDS: usize = 64;
+const MAX_PENDING_USERCMDS: usize = 2;
+const MAX_DEFERRED_RELIABLE_MESSAGES: usize = 256;
+const MAX_DEFERRED_RELIABLE_BYTES: usize =
+    MAX_DEFERRED_RELIABLE_MESSAGES * MAX_RELIABLE_EVENT_BATCH_BYTES;
 const MAX_SNAPSHOT_CANDIDATES: usize = 64;
 const MAX_DATAGRAM: usize = qf_protocol::types::MAX_DATAGRAM;
 type ServerEndpoint = SessionEndpoint<S2CReliable, C2SReliable>;
+const LEGACY_PROTOCOL_VERSION: u8 = 2;
+const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v3";
+
+// Read only the stable legacy Hello envelope; never pass a v2 body to the v3 decoder.
+fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
+    let header_len = qf_protocol::types::HEADER_LEN;
+    if bytes.len() < header_len + 12 || bytes.len() > MAX_DATAGRAM {
+        return None;
+    }
+    if bytes.get(..4)? != &qf_protocol::types::PROTOCOL_MAGIC[..]
+        || bytes[4] != LEGACY_PROTOCOL_VERSION
+        || bytes[5] != PacketKind::Handshake as u8
+    {
+        return None;
+    }
+    let declared_payload_len = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+    let session_token = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    if session_token != 0 || declared_payload_len != bytes.len() - header_len {
+        return None;
+    }
+
+    let payload = &bytes[header_len..];
+    if payload[0] != 0 {
+        return None;
+    }
+    let client_nonce = u64::from_be_bytes(payload.get(1..9)?.try_into().ok()?);
+    let name_len = usize::from(u16::from_be_bytes(payload.get(10..12)?.try_into().ok()?));
+    if client_nonce == 0 || payload.len() != 12 + name_len {
+        return None;
+    }
+    std::str::from_utf8(payload.get(12..)?).ok()?;
+    Some(client_nonce)
+}
+
+fn legacy_v2_version_mismatch_datagram(
+    client_nonce: u64,
+    max_reply_len: usize,
+) -> Result<Option<BoundedDatagram>, ProtocolError> {
+    const REJECT_PREFIX_LEN: usize = 1 + 8 + 1 + 2;
+    let header_len = qf_protocol::types::HEADER_LEN;
+    if client_nonce == 0 || max_reply_len < header_len + REJECT_PREFIX_LEN {
+        return Ok(None);
+    }
+
+    let available_message_len = max_reply_len.saturating_sub(header_len + REJECT_PREFIX_LEN);
+    let message = if available_message_len >= LEGACY_VERSION_MISMATCH_TEXT.len() {
+        LEGACY_VERSION_MISMATCH_TEXT
+    } else if available_message_len >= "Use v3".len() {
+        "Use v3"
+    } else {
+        ""
+    };
+    let message = message.as_bytes();
+    let message_len = message.len();
+    let payload_len = REJECT_PREFIX_LEN + message_len;
+    let packet_len = header_len + payload_len;
+    if packet_len > max_reply_len || packet_len > MAX_DATAGRAM {
+        return Ok(None);
+    }
+
+    // Legacy v2 ConnectRejected: tag 4, nonce, VersionMismatch tag 0, then a u16 string.
+    let mut bytes = [0_u8; MAX_DATAGRAM];
+    bytes[..4].copy_from_slice(&qf_protocol::types::PROTOCOL_MAGIC);
+    bytes[4] = LEGACY_PROTOCOL_VERSION;
+    bytes[5] = PacketKind::Handshake as u8;
+    bytes[6..8].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    let mut offset = header_len;
+    bytes[offset] = 4;
+    offset += 1;
+    bytes[offset..offset + 8].copy_from_slice(&client_nonce.to_be_bytes());
+    offset += 8;
+    bytes[offset] = 0;
+    offset += 1;
+    bytes[offset..offset + 2].copy_from_slice(&(message_len as u16).to_be_bytes());
+    offset += 2;
+    bytes[offset..packet_len].copy_from_slice(&message[..message_len]);
+    BoundedDatagram::from_slice(&bytes[..packet_len]).map(Some)
+}
 
 struct Challenged {
     addr: SocketAddr,
@@ -96,10 +178,17 @@ struct PeerSession {
     name: String,
     user_info: BTreeMap<String, String>,
     reliable_overflowed: bool,
+    deferred_reliable: VecDeque<DeferredReliable>,
+    deferred_reliable_bytes: usize,
     initial_team: Team,
     endpoint: ServerEndpoint,
     phase: PeerPhase,
     last_seen: MonoTime,
+}
+struct DeferredReliable {
+    message: S2CReliable,
+    class: ReliableClass,
+    encoded_bytes: usize,
 }
 impl PeerSession {
     fn is_active(&self) -> bool {
@@ -330,8 +419,20 @@ impl Impl {
         if bytes.len() > MAX_DATAGRAM {
             return Ok(());
         }
-        let Ok(header) = decode_header(bytes) else {
-            return Ok(());
+        let header = match decode_header(bytes) {
+            Ok(header) => header,
+            Err(ProtocolError::UnsupportedVersion(LEGACY_PROTOCOL_VERSION)) => {
+                if self.outbound.len() < MAX_QUEUED_OUTBOUND
+                    && let Some(client_nonce) = legacy_v2_hello_nonce(bytes)
+                    && let Some(datagram) =
+                        legacy_v2_version_mismatch_datagram(client_nonce, bytes.len())
+                            .map_err(protocol_error)?
+                {
+                    self.outbound.push_back(Outbound { addr, datagram });
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
         };
         match header.kind {
             PacketKind::Handshake => {
@@ -350,6 +451,7 @@ impl Impl {
         self.prune_recent_disconnects(now);
         self.remove_reliable_overflowed_peers(now)?;
         self.expire_idle_peers(now)?;
+        self.flush_deferred_reliable()?;
         let Some(mut deadline) = self.next_tick else {
             self.next_tick = now.checked_add(SIM_STEP);
             return Ok(());
@@ -729,6 +831,8 @@ impl Impl {
             name,
             user_info: info,
             reliable_overflowed: false,
+            deferred_reliable: VecDeque::new(),
+            deferred_reliable_bytes: 0,
             initial_team: initial_team.unwrap_or(Team::Spectator),
             endpoint,
             phase: PeerPhase::ConnectedAwaitingBegin(challenged.into_connected()),
@@ -854,18 +958,28 @@ impl Impl {
         {
             acknowledge_snapshots(active, latest, bits, &self.frames);
         }
+        let mut remaining_reliable = Vec::with_capacity(reliable.len());
+        for message in reliable {
+            if matches!(message, C2SReliable::Begin { .. }) {
+                self.handle_reliable(addr, slot, message)?;
+            } else {
+                remaining_reliable.push(message);
+            }
+        }
         if let Some(UnreliableBody::UserCmdBatch(batch)) = body
             && let Some(peer) = self.peer_mut(addr)
+            && !peer.reliable_overflowed
             && let Some(active) = peer.active_mut()
         {
             accept_usercmds(active, batch);
         }
-        for message in reliable {
+        for message in remaining_reliable {
             self.handle_reliable(addr, slot, message)?;
             if self.peer(addr).is_some_and(|peer| peer.reliable_overflowed) {
                 break;
             }
         }
+        self.flush_deferred_reliable_peer(addr)?;
         Ok(())
     }
     fn handle_reliable(
@@ -1135,6 +1249,46 @@ impl Impl {
         Ok(())
     }
 
+    fn flush_deferred_reliable(&mut self) -> ServerResult<()> {
+        let addresses = self.peers.keys().copied().collect::<Vec<_>>();
+        for addr in addresses {
+            self.flush_deferred_reliable_peer(addr)?;
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_reliable_peer(&mut self, addr: SocketAddr) -> ServerResult<()> {
+        let Some(peer) = self.peer_mut(addr) else {
+            return Ok(());
+        };
+        if peer.reliable_overflowed {
+            return Ok(());
+        }
+        loop {
+            let admission = {
+                let Some(pending) = peer.deferred_reliable.front() else {
+                    break;
+                };
+                peer.endpoint
+                    .queue_reliable_with_class(&pending.message, pending.class)
+                    .map_err(protocol_error)?
+            };
+            match admission {
+                ReliableAdmission::Queued => {
+                    let pending = peer
+                        .deferred_reliable
+                        .pop_front()
+                        .expect("front deferred message was present");
+                    peer.deferred_reliable_bytes = peer
+                        .deferred_reliable_bytes
+                        .saturating_sub(pending.encoded_bytes);
+                }
+                ReliableAdmission::Backpressure => break,
+            }
+        }
+        Ok(())
+    }
+
     fn disconnect_message(
         &mut self,
         now: MonoTime,
@@ -1358,7 +1512,6 @@ impl Impl {
             }
         }
         self.game.tick(&inputs)?;
-        self.resolve_game_command_results()?;
         for (addr, sequence) in stepped {
             if let Some(peer) = self.peer_mut(addr)
                 && let Some(active) = peer.active_mut()
@@ -1371,6 +1524,7 @@ impl Impl {
                 active.acked_cmd_seq = sequence;
             }
         }
+        self.resolve_game_command_results()?;
         let frame = self.game.frame(None)?;
         if frame.server_tick != frame.replication.server_tick {
             return Err(ServerError::new(
@@ -1437,11 +1591,32 @@ impl Impl {
                     if visible.is_empty() {
                         continue;
                     }
-                    let message = S2CReliable::Events {
-                        server_tick: tick,
-                        events: visible,
-                    };
-                    queue_reliable_or_mark_overflow(peer, &message)?;
+                    let mut remaining = visible.into_iter();
+                    loop {
+                        let events = remaining
+                            .by_ref()
+                            .take(MAX_RELIABLE_EVENTS_PER_TICK)
+                            .collect::<Vec<_>>();
+                        if events.is_empty() {
+                            break;
+                        }
+                        let messages = match split_events_for_reliable(tick, events) {
+                            Ok(messages) => messages,
+                            Err(_) => {
+                                peer.reliable_overflowed = true;
+                                break;
+                            }
+                        };
+                        for message in messages {
+                            queue_reliable_or_mark_overflow(peer, &message)?;
+                            if peer.reliable_overflowed {
+                                break;
+                            }
+                        }
+                        if peer.reliable_overflowed {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1666,13 +1841,37 @@ fn accept_usercmds(active: &mut ActivePeer, batch: UserCmdBatch) {
         if active
             .last_cmd_received
             .is_some_and(|last| !sequence_is_newer(command.cmd_seq, last))
-            || active.pending_cmds.len() >= MAX_PENDING_USERCMDS
         {
             continue;
         }
         active.last_cmd_received = Some(command.cmd_seq);
+        while active.pending_cmds.len() >= MAX_PENDING_USERCMDS {
+            let oldest = active
+                .pending_cmds
+                .pop_front()
+                .expect("a full pending queue has an oldest command");
+            let successor = active
+                .pending_cmds
+                .pop_front()
+                .expect("a two-command queue has a successor");
+            active
+                .pending_cmds
+                .push_back(fold_usercmds(oldest, successor));
+        }
         active.pending_cmds.push_back(command);
     }
+}
+
+fn fold_usercmds(older: UserCmd, newer: UserCmd) -> UserCmd {
+    let mut folded = newer;
+    folded.weapon.select = folded.weapon.select.or(older.weapon.select);
+    folded.weapon.cycle = older
+        .weapon
+        .cycle
+        .saturating_add(folded.weapon.cycle)
+        .clamp(-10, 10);
+    folded.weapon.fire |= older.weapon.fire;
+    folded
 }
 
 fn acknowledge_snapshots(
@@ -1747,6 +1946,18 @@ fn valid_player_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
 }
 
+fn reliable_message_len(message: &S2CReliable) -> Result<usize, ProtocolError> {
+    let mut event_scratch = [0_u8; MAX_RELIABLE_EVENT_BATCH_BYTES];
+    match message.encode(&mut event_scratch) {
+        Ok(length) => Ok(length),
+        Err(ProtocolError::BufferFull) => {
+            let mut scratch = vec![0_u8; qf_protocol::types::MAX_RELIABLE_MESSAGE];
+            message.encode(&mut scratch)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn queue_reliable_or_mark_overflow(
     peer: &mut PeerSession,
     message: &S2CReliable,
@@ -1754,18 +1965,129 @@ fn queue_reliable_or_mark_overflow(
     if peer.reliable_overflowed {
         return Ok(());
     }
-    match peer.endpoint.queue_reliable(message) {
-        Ok(()) => Ok(()),
-        Err(ProtocolError::BufferFull) => {
-            peer.reliable_overflowed = true;
-            Ok(())
+    let class = message.reliability_class();
+    if peer.deferred_reliable.is_empty() {
+        match peer
+            .endpoint
+            .queue_reliable_with_class(message, class)
+            .map_err(protocol_error)?
+        {
+            ReliableAdmission::Queued => return Ok(()),
+            ReliableAdmission::Backpressure if class == ReliableClass::Cosmetic => {
+                // Cosmetic-only messages are intentionally dropped under transient pressure.
+                return Ok(());
+            }
+            ReliableAdmission::Backpressure => {}
         }
-        Err(error) => Err(protocol_error(error)),
+    } else if class == ReliableClass::Cosmetic {
+        // Keep cosmetic traffic from consuming the bounded FIFO reserved for critical progress.
+        return Ok(());
     }
+    let encoded_bytes = reliable_message_len(message).map_err(protocol_error)?;
+    if peer.deferred_reliable.len() >= MAX_DEFERRED_RELIABLE_MESSAGES
+        || encoded_bytes > MAX_DEFERRED_RELIABLE_BYTES.saturating_sub(peer.deferred_reliable_bytes)
+    {
+        // The wire enum has no overload-specific reason; only exhausting this hard critical
+        // backlog bound follows the existing terminal peer-overflow path.
+        peer.reliable_overflowed = true;
+        return Ok(());
+    }
+    peer.deferred_reliable.push_back(DeferredReliable {
+        message: message.clone(),
+        class,
+        encoded_bytes,
+    });
+    peer.deferred_reliable_bytes += encoded_bytes;
+    Ok(())
 }
 
 fn protocol_error(error: impl std::fmt::Display) -> ServerError {
     ServerError::new(format!("network protocol error: {error}"))
+}
+
+#[cfg(test)]
+mod legacy_v2_version_mismatch_tests {
+    use super::{
+        LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM, legacy_v2_hello_nonce,
+        legacy_v2_version_mismatch_datagram,
+    };
+    use qf_protocol::codec::{PacketHeader, PacketKind, decode_header};
+    use qf_protocol::messages::handshake::{HandshakeMsg, RejectReason, decode_handshake};
+    use qf_protocol::{ProtocolError, encode_handshake_datagram, types::HEADER_LEN};
+
+    fn legacy_hello(name: &str) -> ([u8; MAX_DATAGRAM], usize) {
+        let mut bytes = [0_u8; MAX_DATAGRAM];
+        let length = encode_handshake_datagram(
+            PacketHeader {
+                kind: PacketKind::Handshake,
+                payload_len: 0,
+                sequence: 0,
+                ack: 0,
+                ack_bits: 0,
+                session_token: 0,
+                tick: 0,
+            },
+            &HandshakeMsg::Hello {
+                client_nonce: 0x1020_3040_5060_7080,
+                version: LEGACY_PROTOCOL_VERSION,
+                name: name.into(),
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        bytes[4] = LEGACY_PROTOCOL_VERSION;
+        (bytes, length)
+    }
+
+    #[test]
+    fn legacy_hello_gets_readable_version_rejection_without_amplification() {
+        let (request, request_len) = legacy_hello("legacy-client-name-long-enough");
+        let nonce = legacy_v2_hello_nonce(&request[..request_len]).unwrap();
+        let reply = legacy_v2_version_mismatch_datagram(nonce, request_len)
+            .unwrap()
+            .unwrap();
+        let bytes = reply.as_slice();
+        assert!(bytes.len() <= request_len);
+        assert!(bytes.len() <= MAX_DATAGRAM);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([bytes[6], bytes[7]])),
+            bytes.len() - HEADER_LEN
+        );
+        let (short_request, short_request_len) = legacy_hello("player");
+        let short_nonce = legacy_v2_hello_nonce(&short_request[..short_request_len]).unwrap();
+        let short_reply = legacy_v2_version_mismatch_datagram(short_nonce, short_request_len)
+            .unwrap()
+            .unwrap();
+        assert_eq!(short_reply.as_slice().len(), short_request_len);
+        assert_eq!(
+            decode_handshake(&short_reply.as_slice()[HEADER_LEN..]).unwrap(),
+            HandshakeMsg::ConnectRejected {
+                client_nonce: short_nonce,
+                reason: RejectReason::VersionMismatch,
+                message: "Use v3".into(),
+            }
+        );
+        assert_eq!(bytes[4], LEGACY_PROTOCOL_VERSION);
+        assert_eq!(
+            decode_header(bytes),
+            Err(ProtocolError::UnsupportedVersion(LEGACY_PROTOCOL_VERSION))
+        );
+        assert_eq!(
+            decode_handshake(&bytes[HEADER_LEN..]).unwrap(),
+            HandshakeMsg::ConnectRejected {
+                client_nonce: nonce,
+                reason: RejectReason::VersionMismatch,
+                message: "Server requires QFNP v3".into(),
+            }
+        );
+
+        let (mut malformed, malformed_len) = legacy_hello("bad-length");
+        malformed[HEADER_LEN + 10..HEADER_LEN + 12].copy_from_slice(&0_u16.to_be_bytes());
+        assert!(legacy_v2_hello_nonce(&malformed[..malformed_len]).is_none());
+        let (mut invalid_token, invalid_token_len) = legacy_hello("valid-name");
+        invalid_token[20..24].copy_from_slice(&1_u32.to_be_bytes());
+        assert!(legacy_v2_hello_nonce(&invalid_token[..invalid_token_len]).is_none());
+    }
 }
 
 #[cfg(test)]

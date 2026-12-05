@@ -88,25 +88,32 @@ pub fn teleport_sound(origin: Vec3, entering: bool) -> SoundEvent {
     }
 }
 
-/// Converts supported [`crate::entities::TriggerEvent`] values to sound requests.
+/// Converts supported attributed trigger events to sound requests.
 ///
-/// `from` is the player's position before the trigger frame and `to` is the
-/// position after it; they differ for teleports.  Jump pads emit only their
-/// positioned pad sound here because the movement Pmove event supplies the jump
-/// voice.  Teleports emit exit and entering sounds in that order.  Unsupported
-/// trigger variants produce no sound requests.
-pub fn sounds_for_trigger_event(event: &TriggerEvent, from: Vec3, to: Vec3) -> Vec<SoundEvent> {
+/// The event's actual world-space origins are used; a listener pose is never a substitute for
+/// source attribution. Jump pads emit only the positioned pad sound because movement Pmove
+/// supplies the jump voice. Teleports emit exit and entering sounds in that order.
+pub fn sounds_for_attributed_trigger(event: &TriggerEvent) -> Vec<SoundEvent> {
     match event {
-        // The player's jump voice comes from the pmove JumpPad event.
-        TriggerEvent::JumpPad { .. } => {
-            let [_, pad] = jump_pad_sounds(from);
+        TriggerEvent::JumpPad { origin, .. } => {
+            let [_, pad] = jump_pad_sounds(*origin);
             vec![pad]
         }
-        TriggerEvent::Teleport { .. } => {
-            vec![teleport_sound(from, false), teleport_sound(to, true)]
-        }
+        TriggerEvent::Teleport {
+            origin,
+            destination,
+            ..
+        } => vec![
+            teleport_sound(*origin, false),
+            teleport_sound(destination.origin, true),
+        ],
         _ => Vec::new(),
     }
+}
+
+/// Backward-compatible wrapper. Source positions always come from the event, never listener state.
+pub fn sounds_for_trigger_event(event: &TriggerEvent, _from: Vec3, _to: Vec3) -> Vec<SoundEvent> {
+    sounds_for_attributed_trigger(event)
 }
 /// Maps a [`crate::combat::pickups::PickupEvent`] to one device-free sound.
 ///

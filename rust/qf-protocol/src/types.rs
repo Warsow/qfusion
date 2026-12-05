@@ -6,11 +6,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"QFNP";
-/// Canonical QF network protocol version. Version 2 is the complete greenfield wire contract:
-/// snapshot inventories use InventoryWire, roster identity/pose fields are optional, mover
-/// tombstones use movers_removed, local movement locking is explicit in LocalPlayerSnap,
-/// and snapshot deltas use CMP1-qualified baselines. No pre-version-2 deployments are supported.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Canonical QF network protocol version. Version 3 adds attributed movement and trigger events,
+/// directed actual-damage feedback, and recipient-specific hit confirmation. Older wire layouts
+/// are intentionally rejected rather than being misread as the new event contract.
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 28;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - HEADER_LEN;
@@ -18,6 +17,22 @@ pub const MAX_SLOTS: u8 = 64;
 pub const MAX_USERCMD_BATCH: usize = 4;
 pub const MAX_SNAPSHOT_FRAGMENTS: u8 = 4;
 pub const MAX_RELIABLE_MESSAGE: usize = 65536;
+/// Maximum reliable payload carried by one ordered chunk.
+pub const MAX_RELIABLE_CHUNK_DATA: usize = 900;
+/// Maximum encoded event message size produced by the reliable event packer.
+pub const MAX_RELIABLE_EVENT_BATCH_BYTES: usize = MAX_RELIABLE_CHUNK_DATA;
+/// Maximum input event count accepted by one tick's event splitter.
+pub const MAX_RELIABLE_EVENTS_PER_TICK: usize = 256;
+/// Hard limit on outstanding messages, including messages not yet acknowledged.
+pub const MAX_RELIABLE_PENDING_MESSAGES: usize = 256;
+/// Hard byte budget for outstanding encoded reliable messages.
+pub const MAX_RELIABLE_PENDING_BYTES: usize = 1024 * 1024;
+/// Hard byte budget for completed but not yet consumed inbound reliable messages.
+pub const MAX_RELIABLE_INCOMING_BYTES: usize = 1024 * 1024;
+/// Cosmetic traffic may use only this share, reserving room for critical messages.
+pub const MAX_RELIABLE_COSMETIC_MESSAGES: usize = 192;
+/// Cosmetic traffic may use only this byte share, reserving room for critical messages.
+pub const MAX_RELIABLE_COSMETIC_BYTES: usize = 768 * 1024;
 pub const MAX_FRAGMENT_DATA: usize = 1153;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -113,6 +128,24 @@ impl BoundedDatagram {
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+}
+
+/// Delivery class used only for admission budgeting; all accepted messages retain FIFO order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReliableClass {
+    /// Commands, state transitions, combat feedback, and other data callers must not discard.
+    Critical,
+    /// Presentation-only events that callers may explicitly coalesce or drop after backpressure.
+    Cosmetic,
+}
+
+/// Result of a bounded reliable admission attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReliableAdmission {
+    /// The complete message was enqueued atomically.
+    Queued,
+    /// No bytes or sequence numbers were consumed; caller must retry or apply an explicit policy.
+    Backpressure,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

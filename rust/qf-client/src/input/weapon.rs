@@ -1,6 +1,6 @@
 //! Turns fire, number keys and wheel steps into the engine's per-tick [`qf_sim::combat::PlayerInput`].
 //!
-//! Fire is level-triggered (held). Select and cycle are one-shot: [`crate::input::weapon::WeaponInput::take`]
+//! Fire combines the physical held level with one coalesced press latch. Select and cycle are one-shot: [`crate::input::weapon::WeaponInput::take`]
 //! hands them over once and clears them, so a keypress that lands between ticks is not lost
 //! and is not applied twice.
 
@@ -10,6 +10,7 @@ use qf_sim::combat::{PlayerInput, WeaponId};
 #[derive(Debug, Default)]
 pub struct WeaponInput {
     fire: bool,
+    fire_latched: bool,
     select: Option<WeaponId>,
     cycle: i32,
 }
@@ -17,14 +18,26 @@ pub struct WeaponInput {
 impl WeaponInput {
     /// Set the level-triggered fire state.
     ///
-    /// This remains true across ticks until [`Self::clear`] or another `false` call.
+    /// A transition to held also latches one fire request until [`Self::take`] or [`Self::clear`].
     pub fn set_fire(&mut self, held: bool) {
+        if held && !self.fire {
+            self.fire_latched = true;
+        }
         self.fire = held;
     }
 
     /// Return whether fire is currently held.
     pub fn is_firing(&self) -> bool {
         self.fire
+    }
+
+    /// Returns the next-tick input without consuming any pending one-shot state.
+    pub fn peek(&self) -> PlayerInput {
+        PlayerInput {
+            fire: self.fire || self.fire_latched,
+            select: self.select,
+            cycle: self.cycle,
+        }
     }
 
     /// `1`..`9` select the weapons in `WeaponId::ALL` order and `0` the tenth.
@@ -76,10 +89,11 @@ impl WeaponInput {
         *self = Self::default();
     }
 
-    /// The input for the next tick; select and cycle are consumed.
+    /// The input for the next tick; select, cycle, and the fire latch are consumed.
     pub fn take(&mut self) -> PlayerInput {
+        let latched = std::mem::take(&mut self.fire_latched);
         PlayerInput {
-            fire: self.fire,
+            fire: self.fire || latched,
             select: self.select.take(),
             cycle: std::mem::take(&mut self.cycle),
         }
@@ -133,6 +147,26 @@ mod tests {
         let mut input = WeaponInput::default();
         input.set_fire(true);
         input.clear();
+        assert!(!input.take().fire);
+    }
+
+    #[test]
+    fn released_tap_is_latched_once_and_peek_is_non_consuming() {
+        let mut input = WeaponInput::default();
+        input.set_fire(true);
+        input.set_fire(false);
+        assert!(input.peek().fire);
+        assert!(input.peek().fire);
+        assert!(input.take().fire);
+        assert!(!input.take().fire);
+    }
+
+    #[test]
+    fn held_fire_consumes_latch_without_a_ghost_tick() {
+        let mut input = WeaponInput::default();
+        input.set_fire(true);
+        assert!(input.take().fire);
+        input.set_fire(false);
         assert!(!input.take().fire);
     }
 }

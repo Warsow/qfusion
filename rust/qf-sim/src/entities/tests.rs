@@ -221,11 +221,52 @@ fn player_on_jump_pad_is_launched_deterministically() {
         triggered,
         vec![TriggerEvent::JumpPad {
             entity: 1,
+            actor: None,
+            origin: Vec3::new(0.0, 0.0, 24.0),
             velocity: expected
         }]
     );
     let (again, _, _) = run();
     assert_eq!(again, state);
+}
+
+#[test]
+fn registered_player_slot_is_attributed_without_changing_true_touch_origin() {
+    use crate::combat::player::Team;
+    use crate::movement::player::NoclipPlayer;
+    use crate::sim::{Sim, SimEvent};
+
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
+    ]);
+    let entities = [ent(&[
+        ("classname", "trigger_push"),
+        ("model", "*1"),
+        ("angle", "-1"),
+    ])];
+    let mut map = MapEntities::spawn(&entities, &boxes);
+    map.init_roster();
+    assert_eq!(map.add_roster_player(Team::Alpha), 0);
+    let origin = Vec3::new(0.0, 0.0, 24.0);
+    let mut sim = Sim::new(map, 17);
+    sim.add_player(
+        0,
+        WalkPlayer::from_noclip(&NoclipPlayer {
+            position: origin,
+            view_angles: qf_math::ViewAngles::ZERO,
+        }),
+    );
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+
+    let attributed = sim
+        .drain_events()
+        .into_iter()
+        .find_map(|event| match event {
+            SimEvent::Trigger(TriggerEvent::JumpPad { actor, origin, .. }) => Some((actor, origin)),
+            _ => None,
+        });
+    assert_eq!(attributed, Some((Some(0), origin)));
 }
 
 #[test]
@@ -312,9 +353,17 @@ fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
     assert_eq!(state.pm_time, 1);
     // Delta angles make the next command's view equal the destination view.
     assert_eq!(state.delta_angles, [0, 16384, 0]);
+    let trigger_events = map.drain_events();
     assert!(matches!(
-        map.drain_events().as_slice(),
-        [TriggerEvent::Teleport { entity: 0, .. }]
+        trigger_events.as_slice(),
+        [TriggerEvent::Teleport {
+            entity: 0,
+            actor: None,
+            origin,
+            destination: Destination { origin: destination, .. },
+            ..
+        }] if *origin == Vec3::new(0.0, 0.0, 24.0)
+            && *destination == Vec3::new(1000.0, 2000.0, 3000.0)
     ));
 }
 

@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use qf_content::bsp::Bsp;
 use qf_math::Vec3;
-use qf_protocol::NetGameEvent;
+use qf_protocol::{NetGameEvent, SlotId};
 use qf_sim::{
     combat::{Team, WeaponId},
     entities::{FiredSimTimer, MoverWorld, SimTimerSpec, TimerId},
@@ -55,6 +55,7 @@ pub(crate) struct GameAccess<'a> {
     pub(crate) cvars: &'a BTreeMap<String, String>,
     pub(crate) due_timers: &'a mut Vec<FiredSimTimer>,
     pub(crate) emitted: &'a mut Vec<NetGameEvent>,
+    pub(crate) slot_revisions: &'a mut [u64; qf_protocol::types::MAX_SLOTS as usize],
     pub(crate) kill_candidates: &'a mut Vec<(u8, Option<u8>, WeaponId)>,
     pub(crate) attribution: Option<DamageAttribution>,
     pub(crate) movement_locked: &'a mut bool,
@@ -77,6 +78,7 @@ impl<'a> GameAccess<'a> {
         cvars: &'a BTreeMap<String, String>,
         due_timers: &'a mut Vec<FiredSimTimer>,
         emitted: &'a mut Vec<NetGameEvent>,
+        slot_revisions: &'a mut [u64; qf_protocol::types::MAX_SLOTS as usize],
         kill_candidates: &'a mut Vec<(u8, Option<u8>, WeaponId)>,
         attribution: Option<DamageAttribution>,
         movement_locked: &'a mut bool,
@@ -96,6 +98,7 @@ impl<'a> GameAccess<'a> {
             cvars,
             due_timers,
             emitted,
+            slot_revisions,
             kill_candidates,
             attribution,
             movement_locked,
@@ -225,7 +228,15 @@ impl<'a> GameAccess<'a> {
         )
     }
 
+    fn bump_slot_revision(&mut self, slot: u8) {
+        let revision = &mut self.slot_revisions[usize::from(slot)];
+        *revision = revision.wrapping_add(1);
+    }
+
     fn set_team(&mut self, slot: u8, team: Team) {
+        if self.player(slot).is_some_and(|player| player.team != team) {
+            self.bump_slot_revision(slot);
+        }
         let _ = self
             .sim
             .map_mut()
@@ -238,6 +249,9 @@ impl<'a> GameAccess<'a> {
     }
 
     fn set_float(&mut self, slot: u8, value: f32, health: bool) {
+        let before = self
+            .player(slot)
+            .map(|player| (player.health, player.armor));
         let _ = self
             .sim
             .map_mut()
@@ -248,6 +262,38 @@ impl<'a> GameAccess<'a> {
                     player.armor = value.max(0.0);
                 }
             });
+        if self.attribution.is_some()
+            && let Some(((health_before, armor_before), (health_after, armor_after))) = before.zip(
+                self.player(slot)
+                    .map(|player| (player.health, player.armor)),
+            )
+        {
+            let applied =
+                (health_before - health_after).max(0.0) + (armor_before - armor_after).max(0.0);
+            self.emit_damage_feedback(slot, applied);
+        }
+    }
+
+    fn emit_damage_feedback(&mut self, victim: u8, applied_damage: f32) {
+        if !applied_damage.is_finite() || applied_damage <= 0.0 {
+            return;
+        }
+        let Ok(victim_id) = SlotId::new(victim) else {
+            return;
+        };
+        if let Ok(event) = NetGameEvent::victim_damage_feedback(victim_id, applied_damage) {
+            self.emitted.push(event);
+        }
+        if let Some(attacker) = self
+            .attribution
+            .and_then(|attribution| attribution.attacker)
+            .filter(|attacker| *attacker != victim)
+            && let Ok(attacker_id) = SlotId::new(attacker)
+            && let Ok(event) =
+                NetGameEvent::hit_confirmation(attacker_id, victim_id, applied_damage)
+        {
+            self.emitted.push(event);
+        }
     }
 
     fn emit(&mut self, kind: &str, fields: &BTreeMap<String, ScriptValue>) -> ServerResult<()> {
@@ -559,6 +605,9 @@ impl GametypeAccess for GameAccess<'_> {
                 let origin = expect_vec3(&args[1], "origin")?;
                 let yaw = expect_number(&args[2], "yaw")? as f32;
                 self.sim.set_alive(slot, true);
+                if self.player(slot).is_some() {
+                    self.bump_slot_revision(slot);
+                }
                 self.sim
                     .map_mut()
                     .set_player_motion(slot, origin, Vec3::ZERO, yaw, 0.0);
@@ -566,12 +615,19 @@ impl GametypeAccess for GameAccess<'_> {
             }
             "ghost" => {
                 let slot = self.slot(&args[0], "id")?;
+                if self.player(slot).is_some_and(|player| player.alive) {
+                    self.bump_slot_revision(slot);
+                }
                 self.sim.set_alive(slot, false);
                 Unit
             }
             "set_noclip" => {
                 let slot = self.slot(&args[0], "id")?;
-                self.sim.set_noclip(slot, expect_bool(&args[1], "noclip")?);
+                let noclip = expect_bool(&args[1], "noclip")?;
+                if self.sim.noclip(slot) != noclip {
+                    self.bump_slot_revision(slot);
+                }
+                self.sim.set_noclip(slot, noclip);
                 Unit
             }
             "set_health" | "set_armor" => {
@@ -583,10 +639,26 @@ impl GametypeAccess for GameAccess<'_> {
             "apply_damage" => {
                 let slot = self.slot(&args[0], "id")?;
                 let amount = expect_number(&args[1], "amount")? as f32;
+                let before = self
+                    .player(slot)
+                    .map(|player| (player.health, player.armor));
                 let killed = self
                     .sim
                     .apply_player_damage(usize::from(slot), amount)
                     .unwrap_or(false);
+                let applied_damage = before
+                    .zip(
+                        self.player(slot)
+                            .map(|player| (player.health, player.armor)),
+                    )
+                    .map(
+                        |((health_before, armor_before), (health_after, armor_after))| {
+                            (health_before - health_after).max(0.0)
+                                + (armor_before - armor_after).max(0.0)
+                        },
+                    )
+                    .unwrap_or(0.0);
+                self.emit_damage_feedback(slot, applied_damage);
                 if killed {
                     let attribution = self.attribution.unwrap_or(DamageAttribution {
                         attacker: None,

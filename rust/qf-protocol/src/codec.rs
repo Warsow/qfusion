@@ -2,7 +2,7 @@
 
 use crate::types::{HEADER_LEN, MAX_DATAGRAM, PROTOCOL_MAGIC, PROTOCOL_VERSION, ProtocolError};
 
-/// The two top-level packet kinds in protocol version 2.
+/// The two top-level packet kinds in protocol version 3.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketKind {
     Handshake = 1,
@@ -38,7 +38,7 @@ pub struct PacketHeader {
     pub tick: u32,
 }
 
-/// Encode a version-2 packet header into scratch space.
+/// Encode a version-3 packet header into scratch space.
 ///
 /// Only the fixed 28-byte header is written. `payload_len` is independently
 /// bounded to ensure that the complete datagram cannot exceed 1,200 bytes.
@@ -65,7 +65,7 @@ pub fn encode_header(
     Ok(())
 }
 
-/// Decode and validate a complete version-2 packet datagram header.
+/// Decode and validate a complete version-3 packet datagram header.
 pub fn decode_header(bytes: &[u8]) -> Result<PacketHeader, ProtocolError> {
     let actual = bytes.len();
     if actual < HEADER_LEN {
@@ -396,7 +396,7 @@ mod tests {
         let mut out = [0u8; MAX_DATAGRAM];
         encode_header(&header(), &mut out).unwrap();
         assert_eq!(&out[0..4], b"QFNP");
-        assert_eq!(out[4], 2);
+        assert_eq!(out[4], PROTOCOL_VERSION);
         assert_eq!(out[5], 2);
         assert_eq!(&out[6..8], &1172u16.to_be_bytes());
         assert_eq!(&out[8..12], &0x0102_0304u32.to_be_bytes());
@@ -445,10 +445,17 @@ mod tests {
         ));
 
         let mut bad = out;
-        bad[4] = 3;
+        bad[4] = 2;
         assert_eq!(
             decode_header(&bad),
-            Err(ProtocolError::UnsupportedVersion(3))
+            Err(ProtocolError::UnsupportedVersion(2))
+        );
+
+        let mut bad = out;
+        bad[4] = 99;
+        assert_eq!(
+            decode_header(&bad),
+            Err(ProtocolError::UnsupportedVersion(99))
         );
 
         let mut bad = out;

@@ -80,8 +80,9 @@ pub enum EditorNavKey {
 #[allow(clippy::too_many_arguments)]
 /// Route one keyboard event into held state and queued client commands.
 ///
-/// If `code` is present, its pressed/released state is recorded first.  In menu context, only
-/// F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
+/// In game context, a physical key updates gameplay state before commands are routed. UI contexts
+/// retain only modifier keys for global shortcuts; gameplay keys never enter held state. In menu
+/// context, only F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
 /// are not.  In game context, the method additionally routes Escape, sensitivity `+`/`-`,
 /// weapon digits/wheel-independent weapon keys, and configurable character commands.
 /// Repeated and released key events do not create one-shot commands.
@@ -98,7 +99,20 @@ pub fn route_keyboard_input(
     queue: &mut CommandQueue,
 ) {
     if let Some(code) = code {
-        state.update_physical_key(code, element_state);
+        if context == InputContext::Game {
+            state.update_physical_key(code, element_state);
+        } else if matches!(
+            code,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::AltLeft | KeyCode::AltRight
+        ) {
+            if element_state == ElementState::Pressed {
+                state.pressed_keys.insert(code);
+            } else {
+                state.pressed_keys.remove(&code);
+            }
+        } else if element_state == ElementState::Released {
+            state.pressed_keys.remove(&code);
+        }
     }
     if context == InputContext::Menu {
         if element_state == ElementState::Pressed && !repeat {
@@ -180,7 +194,7 @@ pub fn translate_keyboard_input(
 ///
 /// Left fire is held only while the window is grabbed and no UI is active.  Pressing left
 /// while not grabbed is left to the host window to acquire grab.  Right mouse updates the
-/// special-action held state independently of grab/UI.
+/// special-action edge only while grabbed and outside UI.
 pub fn route_mouse_input(
     state: &mut InputState,
     button: MouseButton,
@@ -197,7 +211,9 @@ pub fn route_mouse_input(
             );
         }
         MouseButton::Right => {
-            state.right_mouse_down = element_state == ElementState::Pressed;
+            state.set_special_held(
+                element_state == ElementState::Pressed && state.mouse_grabbed && !ui_active,
+            );
         }
         _ => {}
     }
@@ -432,5 +448,57 @@ mod tests {
         assert_eq!(state.cursor, [12.0, 34.0]);
         route_focused(&mut state, false, false);
         assert!(!state.mouse_grabbed);
+    }
+
+    #[test]
+    fn menu_keys_and_right_click_never_latch_gameplay_input() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let binds = Keybinds::default();
+        let mut queue = CommandQueue::default();
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::KeyW),
+            &Key::Character("w".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert!(!state.pressed_keys.contains(&KeyCode::KeyW));
+        state.set_grab_state(true);
+        route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, true);
+        assert!(!state.right_mouse_down);
+        assert!(!state.peek_special_edge());
+    }
+
+    #[test]
+    fn focus_menu_and_generation_changes_clear_all_gameplay_edges() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.set_grab_state(true);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, false);
+        route_mouse_input(&mut state, MouseButton::Left, ElementState::Pressed, false);
+        assert!(state.peek_action_edges().0);
+        assert!(state.peek_action_edges().1);
+        assert!(state.weapon_input.peek().fire);
+
+        route_focused(&mut state, false, false);
+        assert!(!state.pressed_keys.contains(&KeyCode::Space));
+        assert!(!state.right_mouse_down);
+        assert!(!state.weapon_input.peek().fire);
+        route_focused(&mut state, true, false);
+        assert!(!state.peek_action_edges().0);
+        assert!(!state.peek_action_edges().1);
+
+        state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+        state.set_special_held(true);
+        state.weapon_input.set_fire(true);
+        state.on_generation_transition();
+        assert!(!state.pressed_keys.contains(&KeyCode::KeyW));
+        assert!(!state.right_mouse_down);
+        assert!(!state.weapon_input.peek().fire);
+        assert!(!state.peek_action_edges().0);
+        assert!(!state.peek_action_edges().1);
     }
 }

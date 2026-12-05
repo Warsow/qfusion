@@ -299,6 +299,7 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
         return;
     };
     let player_slot = player.slot;
+    let origin = player.state.origin;
     let velocity = teleport_player(&mut player.state, &player.context, &destination);
     let bounds = absolute_box(&player.state);
     world.resource_mut::<Player>().0 = Some(player);
@@ -312,6 +313,8 @@ fn teleport_local(world: &mut World, lump: usize, destination: Destination) {
         world,
         TriggerEvent::Teleport {
             entity: lump,
+            actor: player_slot,
+            origin,
             destination,
             velocity,
         },
@@ -503,6 +506,8 @@ fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
                 return;
             }
             if player.state.pm_type == PmType::Normal {
+                let origin = player.state.origin;
+                let actor = player.slot;
                 player.state.velocity = velocity;
                 player.state.flags &= !(PMF_WALLJUMPCOUNT | PMF_ON_GROUND);
                 player.state.flags |= PMF_JUMPPAD_TIME;
@@ -518,6 +523,8 @@ fn touch_entity(world: &mut World, entity: Entity, time_ms: i64) {
                     world,
                     TriggerEvent::JumpPad {
                         entity: lump,
+                        actor,
+                        origin,
                         velocity,
                     },
                 );

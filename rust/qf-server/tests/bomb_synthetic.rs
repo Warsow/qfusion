@@ -313,7 +313,7 @@ fn a_jump_pad_speed_above_the_plant_limit_keeps_the_bomb_carried() {
     let entities = vec![
         entity(&[("classname", "worldspawn"), ("gravity", "850")]),
         common::origin_entity("team_ctf_alphaspawn", point(1_000.0, 0.0, 24.0)),
-        common::origin_entity("team_ctf_betaspawn", point(-100.0, 0.0, 24.0)),
+        common::origin_entity("team_ctf_betaspawn", point(-200.0, 0.0, 24.0)),
         entity(&[
             ("classname", "misc_capture_area_indicator"),
             ("targetname", "site"),
@@ -346,8 +346,13 @@ fn a_jump_pad_speed_above_the_plant_limit_keeps_the_bomb_carried() {
     h.add_human(1, "defender", Team::Beta);
     h.tick();
     live_round(&mut h);
+    assert_eq!(
+        h.roster(0).pose.unwrap().origin,
+        point(-200.0, 0.0, 24.0),
+        "the attacker starts at its mapped spawn, away from the jump pad"
+    );
 
-    for _ in 0..40 {
+    for _ in 0..80 {
         h.tick_with(&[(0, walk(0.0, 1.0), PlayerInput::default())]);
         if h.events.iter().any(|event| {
             matches!(
@@ -378,7 +383,7 @@ fn a_jump_pad_speed_above_the_plant_limit_keeps_the_bomb_carried() {
 }
 
 #[test]
-fn round_state_resets_between_rounds_and_swaps_roles_on_round_sixteen() {
+fn round_state_resets_and_role_swap_keeps_mapped_spawn_pools_through_round_seventeen() {
     let fast_script = BOMB_SCRIPT
         .replace(
             "cvar_float(g, \"g_bomb_roundtime\", 60.0)",
@@ -400,27 +405,68 @@ fn round_state_resets_between_rounds_and_swaps_roles_on_round_sixteen() {
             "now - this.state_since >= 3000",
             "now - this.state_since >= 8",
         );
-    let map = bomb_map(
-        &[point(0.0, 0.0, 24.0)],
-        &[point(1_000.0, 0.0, 24.0)],
+    let attack_spawns = [
+        (point(0.0, 0.0, 24.0), 30.0),
+        (point(160.0, 0.0, 24.0), 45.0),
+    ];
+    let defend_spawns = [
+        (point(1_000.0, 0.0, 24.0), 90.0),
+        (point(1_160.0, 0.0, 24.0), 135.0),
+    ];
+    let attack_origins: Vec<_> = attack_spawns.iter().map(|(origin, _)| *origin).collect();
+    let defend_origins: Vec<_> = defend_spawns.iter().map(|(origin, _)| *origin).collect();
+    let mut map = bomb_map(
+        &attack_origins,
+        &defend_origins,
         point(-1_000.0, 0.0, 24.0),
         false,
     );
-    let models = world_models(false);
-    let mut h = Harness::new(test_match(
-        &fast_script,
-        &map,
-        &models,
-        common::SyntheticWorld::default(),
-        15,
+    let (mut attack_index, mut defend_index) = (0, 0);
+    for spawn in &mut map {
+        let classname = spawn
+            .properties
+            .iter()
+            .find(|(key, _)| key.as_str() == "classname")
+            .map(|(_, value)| value.as_str());
+        if classname == Some("team_ctf_betaspawn") {
+            spawn.properties.push((
+                "angle".to_owned(),
+                attack_spawns[attack_index].1.to_string(),
+            ));
+            attack_index += 1;
+        } else if classname == Some("team_ctf_alphaspawn") {
+            spawn.properties.push((
+                "angle".to_owned(),
+                defend_spawns[defend_index].1.to_string(),
+            ));
+            defend_index += 1;
+        }
+    }
+    map.push(entity(&[
+        ("classname", "trigger_push"),
+        ("model", "*1"),
+        ("angle", "0"),
+        ("speed", "800"),
+    ]));
+    let mut models = world_models(false);
+    models.push(model(
+        point(4_968.0, 4_968.0, 468.0),
+        point(5_032.0, 5_032.0, 532.0),
     ));
-    h.add_human(0, "alpha", Team::Alpha);
-    h.add_human(1, "beta", Team::Beta);
+    let world = common::SyntheticWorld::with_wall(
+        point(4_940.0, 4_940.0, 440.0),
+        point(5_060.0, 5_060.0, 560.0),
+    );
+    let mut h = Harness::new(test_match(&fast_script, &map, &models, world, 15));
+    h.add_human(0, "alpha-one", Team::Alpha);
+    h.add_human(1, "alpha-two", Team::Alpha);
+    h.add_human(2, "beta-one", Team::Beta);
+    h.add_human(3, "beta-two", Team::Beta);
     h.tick();
     h.start_match();
     h.tick();
 
-    for round in 1..=16 {
+    for round in 1..=17 {
         h.run_until(100, |h| {
             let hud = h.bomb_hud(0);
             hud.round == round && hud.round_state == "round"
@@ -431,19 +477,71 @@ fn round_state_resets_between_rounds_and_swaps_roles_on_round_sixteen() {
         } else {
             Team::Beta
         };
+        let expected_attacker = if round <= 15 { Team::Alpha } else { Team::Beta };
+        assert_eq!(
+            attacker_team, expected_attacker,
+            "the role swap takes effect at round {round}"
+        );
+
+        let mut attacker_origins = Vec::new();
+        for (slot, team) in [
+            (0, Team::Alpha),
+            (1, Team::Alpha),
+            (2, Team::Beta),
+            (3, Team::Beta),
+        ] {
+            let player = h.roster(slot);
+            assert_eq!(player.team, team);
+            let pose = player.pose.expect("active player spawn pose");
+            let expected_pool = if team == attacker_team {
+                &attack_spawns
+            } else {
+                &defend_spawns
+            };
+            let mapped_spawn = expected_pool
+                .iter()
+                .find(|(origin, _)| *origin == pose.origin)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "round {round}, slot {slot} spawned at {:?}, outside its mapped pool",
+                        pose.origin
+                    )
+                });
+            assert!(
+                (pose.yaw - mapped_spawn.1).abs() < 0.01,
+                "round {round}, slot {slot} keeps the mapped spawn yaw"
+            );
+            if team == attacker_team {
+                assert!(
+                    !attacker_origins.contains(&pose.origin),
+                    "round {round} attackers occupy distinct mapped spawn origins"
+                );
+                attacker_origins.push(pose.origin);
+                assert!(
+                    (pose.origin - point(4_951.0, 5_000.0, 24.0)).length() > 100.0,
+                    "attackers never spawn beside the distant jump pad"
+                );
+            }
+        }
+        assert_eq!(
+            attacker_origins.len(),
+            2,
+            "both current attackers occupy mapped attack spawns"
+        );
+
         let desired_winner = if round % 2 == 1 {
             Team::Alpha
         } else {
             Team::Beta
         };
-        let victim = if desired_winner == attacker_team {
-            if attacker_team == Team::Alpha { 1 } else { 0 }
-        } else if attacker_team == Team::Alpha {
-            0
+        let losing_slots = if desired_winner == Team::Alpha {
+            [2, 3]
         } else {
-            1
+            [0, 1]
         };
-        assert!(h.command(victim, "suicide", ""));
+        for slot in losing_slots {
+            assert!(h.command(slot, "suicide", ""));
+        }
         h.tick();
         assert_eq!(h.bomb_hud(0).round_state, "finished");
         let score = h.bomb_hud(0).score;
@@ -454,20 +552,14 @@ fn round_state_resets_between_rounds_and_swaps_roles_on_round_sixteen() {
     }
 
     let switched = h.bomb_hud(0);
-    assert_eq!(
-        h.roster(0).pose.unwrap().origin[0],
-        1_000.0,
-        "Alpha uses the defender spawn after the swap"
-    );
-    assert_eq!(
-        h.roster(1).pose.unwrap().origin[0],
-        0.0,
-        "Beta uses the attacker spawn after the swap"
-    );
-    assert_eq!(switched.round, 16);
+    assert_eq!(switched.round, 17);
     assert!(
         !switched.attacker,
-        "Alpha attacks first and the legacy swap rule makes Beta attack after round 15"
+        "Alpha attacks first; Beta takes the mapped attacker pool from round 16 on"
+    );
+    assert!(
+        h.bomb_hud(2).attacker,
+        "after the swap, Beta uses the mapped attack pool and Alpha the mapped defender pool"
     );
 }
 

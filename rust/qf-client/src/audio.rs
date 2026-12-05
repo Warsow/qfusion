@@ -6,24 +6,222 @@
 //! test and explosion sounds.  Construction fails when the default audio device cannot be
 //! started or content initialization cannot proceed.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use qf_audio::{AudioDevice, AudioError, AudioSystem};
 use qf_content::assets::paths::sounds;
 use qf_content::assets::{AssetKind, AssetManager, AssetReference};
-use qf_sim::combat::{Inventory, Projectile, WeaponEvent};
+use qf_sim::combat::{Inventory, Projectile, WeaponEvent, WeaponId};
 use qf_sim::entities::{MoverPose, TriggerEvent};
 use qf_sim::movement::pmove::PredictedEvent;
 use qf_sim::sound::{
     ATTN_NORM, MoverSounds, SOUND_ROCKET_EXPLOSION, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
-    SoundChannel, SoundEvent, SoundName, SoundPosition, WeaponSounds, sound_for_pmove_event,
-    sounds_for_trigger_event,
+    SOUND_WEAPON_HIT, SoundChannel, SoundEvent, SoundName, SoundPosition, WeaponSounds,
+    sound_for_pmove_event,
 };
 
-use crate::session::AudioInitData;
+use crate::session::{AttributedMovementEvent, AudioInitData, CombatFeedback};
 
 const EXPLOSION_SOUND: &str = SOUND_ROCKET_EXPLOSION;
 const TEST_SOUND: &str = sounds::MENU_OK;
+const LOCAL_ECHO_LIMIT_MS: u64 = 1_000;
+const LOCAL_ECHO_CAPACITY: usize = 64;
+const LOCAL_ECHO_TICK_WINDOW: u32 = 125;
+
+/// Distinct local predicted shot credits. Protocol WeaponEvents have no shot ID or command sequence.
+/// This is therefore conservative identity policy, not perfect echo correlation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalEchoKind {
+    Fired,
+    Tracer,
+}
+
+/// Identity used to correlate a local prediction with one server echo.
+/// Missing identity is represented by None and is never treated as a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalEchoIdentity {
+    pub slot: usize,
+    pub weapon: WeaponId,
+    pub kind: LocalEchoKind,
+    pub server_tick: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EchoCredit {
+    identity: LocalEchoIdentity,
+    created_at_ms: u64,
+}
+
+/// Bounded, frame-time echo-credit registry.
+///
+/// It is intentionally conservative: stale credits, missing identity, remote slots, and unmatched
+/// server events pass through. The authority-side net layer remains the primary correlator because
+/// weapon events themselves have no shot ID.
+pub struct LocalEchoPolicy {
+    credits: VecDeque<EchoCredit>,
+    now_ms: u64,
+}
+
+impl Default for LocalEchoPolicy {
+    fn default() -> Self {
+        Self {
+            credits: VecDeque::with_capacity(LOCAL_ECHO_CAPACITY),
+            now_ms: 0,
+        }
+    }
+}
+
+impl LocalEchoPolicy {
+    /// Advance the bounded lifetime clock by a real frame duration.
+    pub fn advance(&mut self, dt: f32) {
+        let elapsed_ms = (dt.max(0.0) * 1_000.0).min(u64::MAX as f32) as u64;
+        self.now_ms = self.now_ms.saturating_add(elapsed_ms);
+        self.credits.retain(|credit| {
+            self.now_ms.saturating_sub(credit.created_at_ms) <= LOCAL_ECHO_LIMIT_MS
+        });
+    }
+
+    /// Record exactly one local predicted Fired or Tracer credit.
+    pub fn record(&mut self, identity: LocalEchoIdentity) {
+        if self.credits.len() == LOCAL_ECHO_CAPACITY {
+            self.credits.pop_front();
+        }
+        self.credits.push_back(EchoCredit {
+            identity,
+            created_at_ms: self.now_ms,
+        });
+    }
+
+    /// Consume only an exact live identity match.
+    pub fn consume(&mut self, identity: Option<LocalEchoIdentity>) -> bool {
+        let Some(identity) = identity else {
+            return false;
+        };
+        self.credits.retain(|credit| {
+            self.now_ms.saturating_sub(credit.created_at_ms) <= LOCAL_ECHO_LIMIT_MS
+        });
+        let index = self.credits.iter().position(|credit| {
+            let expected = credit.identity;
+            if expected.slot != identity.slot
+                || expected.weapon != identity.weapon
+                || expected.kind != identity.kind
+            {
+                return false;
+            }
+            let delta = identity.server_tick.wrapping_sub(expected.server_tick);
+            let distance = if delta < 0x8000_0000 {
+                delta
+            } else {
+                delta.wrapping_neg()
+            };
+            distance <= LOCAL_ECHO_TICK_WINDOW
+        });
+        match index {
+            Some(index) => {
+                self.credits.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Translate an authorized remote Pmove event using the emitted actor origin.
+///
+/// Local actor echoes are not re-emitted: the local frame's predicted Pmove remains the sole
+/// local movement mix. Unknown/remote-attributed sources never use listener-eye coordinates.
+pub fn attributed_movement_sound(
+    event: AttributedMovementEvent,
+    local_player: usize,
+) -> Option<SoundEvent> {
+    if event.actor == local_player {
+        return None;
+    }
+    let mut sound = sound_for_pmove_event(event.kind);
+    match &mut sound {
+        SoundEvent::Play { position, .. } => {
+            *position = SoundPosition::World {
+                origin: event.origin,
+                attenuation: ATTN_NORM,
+            };
+        }
+        _ => return None,
+    }
+    Some(sound)
+}
+
+/// Translate only attributed trigger types that have a real spatial source/destination.
+///
+/// An absent actor means unknown source; the event is omitted rather than assigned to the local
+/// listener or another player. No prior/current listener eye is used.
+pub fn attributed_trigger_sounds(event: &TriggerEvent, _local_player: usize) -> Vec<SoundEvent> {
+    match event {
+        TriggerEvent::JumpPad {
+            actor: Some(_),
+            origin,
+            ..
+        } => {
+            vec![SoundEvent::Play {
+                sound: SoundName::Path(qf_sim::sound::SOUND_JUMPPAD.into()),
+                position: SoundPosition::World {
+                    origin: *origin,
+                    attenuation: ATTN_NORM,
+                },
+                volume: 1.0,
+                channel: SoundChannel::Auto,
+            }]
+        }
+        TriggerEvent::Teleport {
+            actor: Some(_),
+            origin,
+            destination,
+            ..
+        } => vec![
+            qf_sim::sound::teleport_sound(*origin, false),
+            qf_sim::sound::teleport_sound(destination.origin, true),
+        ],
+        TriggerEvent::JumpPad { actor: None, .. } | TriggerEvent::Teleport { actor: None, .. } => {
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Translate recipient-filtered actual applied damage.
+///
+/// Victim damage is intentionally not a fabricated hit confirmation. Only a HitConfirm whose
+/// attacker is the local slot produces the existing local hit-confirm tier.
+pub fn combat_feedback_sounds(feedback: &[CombatFeedback], local_player: usize) -> Vec<SoundEvent> {
+    let mut damage = 0.0f32;
+    for item in feedback {
+        if let CombatFeedback::HitConfirm {
+            attacker,
+            applied_damage,
+            ..
+        } = *item
+            && attacker == local_player
+            && applied_damage > 0.0
+        {
+            damage += applied_damage;
+        }
+    }
+    if damage <= 0.0 {
+        return Vec::new();
+    }
+    let tier = match damage {
+        d if d >= 70.0 => 3,
+        d if d >= 35.0 => 2,
+        d if d >= 15.0 => 1,
+        _ => 0,
+    };
+    vec![SoundEvent::Play {
+        sound: SoundName::Path(SOUND_WEAPON_HIT[tier].into()),
+        position: SoundPosition::Local,
+        volume: 1.0,
+        channel: SoundChannel::Auto,
+    }]
+}
 
 /// One frame of data consumed by [`GameSound::update`].
 pub struct FrameAudio<'a> {
@@ -62,6 +260,7 @@ pub struct GameSound {
     system: AudioSystem<Arc<AssetManager>>,
     movers: MoverSounds,
     weapons: WeaponSounds,
+    echo_policy: LocalEchoPolicy,
     last_eye: Option<[f32; 3]>,
 }
 
@@ -113,6 +312,7 @@ impl GameSound {
             system,
             movers: MoverSounds::from_specs(mover_specs),
             weapons: WeaponSounds::default(),
+            echo_policy: LocalEchoPolicy::default(),
             last_eye: None,
         };
         sound.print_reports();
@@ -138,27 +338,67 @@ impl GameSound {
         )
     }
 
+    /// Record or advance the bounded local echo policy. This compatibility API is for callers
+    /// with an agreed server tick; WeaponEvents themselves have no shot ID or command sequence.
+    pub fn record_local_echo(&mut self, identity: LocalEchoIdentity) {
+        self.echo_policy.record(identity);
+    }
+
+    /// Consume only a matching live local echo identity; missing/remote/stale identities pass.
+    pub fn consume_authoritative_echo(&mut self, identity: Option<LocalEchoIdentity>) -> bool {
+        self.echo_policy.consume(identity)
+    }
+
+    /// Translate and dispatch authorized attributed movement for remote actors.
+    pub fn handle_attributed_movement(
+        &mut self,
+        events: &[AttributedMovementEvent],
+        local_player: usize,
+    ) {
+        for &event in events {
+            if let Some(sound) = attributed_movement_sound(event, local_player) {
+                self.system.handle_event(&sound);
+            }
+        }
+        self.print_reports();
+    }
+
+    /// Dispatch trigger audio using the trigger own origin/destination.
+    pub fn handle_attributed_triggers(&mut self, events: &[TriggerEvent], local_player: usize) {
+        for event in events {
+            for sound in attributed_trigger_sounds(event, local_player) {
+                self.system.handle_event(&sound);
+            }
+        }
+        self.print_reports();
+    }
+
+    /// Dispatch only actual recipient-filtered hit confirmation from the authority.
+    pub fn handle_combat_feedback(&mut self, feedback: &[CombatFeedback], local_player: usize) {
+        for sound in combat_feedback_sounds(feedback, local_player) {
+            self.system.handle_event(&sound);
+        }
+        self.print_reports();
+    }
+
     /// Update listener, movers, movement, triggers, weapons, and pickups for one frame.
     ///
     /// `dt` is the frame duration in seconds.  The first listener update uses the current eye
     /// as both the previous and new position.  Runtime reports and dropped/active voice statistics
     /// are emitted to tracing after the frame.
     pub fn update(&mut self, frame: FrameAudio<'_>) {
+        self.echo_policy.advance(frame.dt);
         for event in self.movers.update(frame.movers, frame.dt) {
             self.system.handle_event(&event);
         }
-        let from = self.last_eye.replace(frame.eye).unwrap_or(frame.eye);
+        let _ = self.last_eye.replace(frame.eye).unwrap_or(frame.eye);
         self.system
             .set_listener(qf_math::Vec3::from_array(frame.eye), frame.yaw);
         for &event in frame.movement {
             self.system.handle_event(&sound_for_pmove_event(event));
         }
         for trigger in frame.triggers {
-            for event in sounds_for_trigger_event(
-                trigger,
-                qf_math::Vec3::from_array(from),
-                qf_math::Vec3::from_array(frame.eye),
-            ) {
+            for event in attributed_trigger_sounds(trigger, frame.local_player) {
                 self.system.handle_event(&event);
             }
         }
@@ -225,5 +465,173 @@ impl GameSound {
         for report in self.system.take_reports() {
             tracing::warn!(%report, "content diagnostic");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qf_math::Vec3;
+    use qf_sim::entities::Destination;
+    use qf_sim::movement::pmove::{PmEvent, PredictedEvent};
+
+    #[test]
+    fn attributed_local_and_remote_movement_mix_is_actor_correct() {
+        let origin = Vec3::new(100.0, 200.0, 300.0);
+        let kind = PredictedEvent {
+            event: PmEvent::Jump,
+            parameter: 0,
+        };
+        assert!(
+            attributed_movement_sound(
+                AttributedMovementEvent {
+                    actor: 2,
+                    kind,
+                    origin
+                },
+                2,
+            )
+            .is_none(),
+            "the local predicted jump remains the sole local mix"
+        );
+        let remote = attributed_movement_sound(
+            AttributedMovementEvent {
+                actor: 3,
+                kind,
+                origin,
+            },
+            2,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                remote,
+                SoundEvent::Play {
+                    position: SoundPosition::World { origin: source, .. },
+                    ..
+                } if source == origin
+            ),
+            "remote movement must use the emitted world origin"
+        );
+    }
+
+    #[test]
+    fn triggers_use_true_origin_destination_and_unknown_actor_is_omitted() {
+        let origin = Vec3::new(11.0, 12.0, 13.0);
+        let destination = Vec3::new(21.0, 22.0, 23.0);
+        let teleport = TriggerEvent::Teleport {
+            entity: 7,
+            actor: Some(3),
+            origin,
+            destination: Destination {
+                origin: destination,
+                angles: Vec3::ZERO,
+            },
+            velocity: Vec3::ZERO,
+        };
+        let sounds = attributed_trigger_sounds(&teleport, 2);
+        assert_eq!(sounds.len(), 2);
+        assert!(
+            matches!(
+                &sounds[0],
+                SoundEvent::Play { position: SoundPosition::World { origin: source, .. }, .. }
+                    if *source == origin
+            ),
+            "exit uses the trigger origin"
+        );
+        assert!(
+            matches!(
+                &sounds[1],
+                SoundEvent::Play { position: SoundPosition::World { origin: source, .. }, .. }
+                    if *source == destination
+            ),
+            "entry uses the true teleport destination"
+        );
+
+        let unknown = TriggerEvent::JumpPad {
+            entity: 8,
+            actor: None,
+            origin: Vec3::new(99.0, 99.0, 99.0),
+            velocity: Vec3::Z,
+        };
+        assert!(attributed_trigger_sounds(&unknown, 2).is_empty());
+    }
+
+    #[test]
+    fn echo_policy_rejects_missing_stale_remote_and_unmatched_identity() {
+        let mut policy = LocalEchoPolicy::default();
+        let identity = LocalEchoIdentity {
+            slot: 2,
+            weapon: WeaponId::Instagun,
+            kind: LocalEchoKind::Fired,
+            server_tick: 10,
+        };
+        policy.record(identity);
+        assert!(!policy.consume(None));
+        assert!(!policy.consume(Some(LocalEchoIdentity {
+            slot: 3,
+            ..identity
+        })));
+        assert!(!policy.consume(Some(LocalEchoIdentity {
+            server_tick: 300,
+            ..identity
+        })));
+        assert!(policy.consume(Some(identity)));
+        assert!(
+            !policy.consume(Some(identity)),
+            "one credit is consumed once"
+        );
+
+        policy.record(identity);
+        policy.advance(1.1);
+        assert!(
+            !policy.consume(Some(identity)),
+            "expired identity passes through"
+        );
+    }
+
+    #[test]
+    fn actual_local_hit_confirmation_is_tiered_but_victim_damage_is_not_invented() {
+        let feedback = [
+            CombatFeedback::VictimDamage {
+                victim: 2,
+                applied_damage: 25.0,
+            },
+            CombatFeedback::HitConfirm {
+                attacker: 2,
+                victim: 3,
+                applied_damage: 25.0,
+            },
+        ];
+        let sounds = combat_feedback_sounds(&feedback, 2);
+        assert_eq!(sounds.len(), 1);
+        assert!(
+            matches!(
+                &sounds[0],
+                SoundEvent::Play {
+                    position: SoundPosition::Local,
+                    sound: SoundName::Path(path),
+                    ..
+                } if path.as_str() == qf_sim::sound::SOUND_WEAPON_HIT[1]
+            ),
+            "25 applied damage maps to tier 1 local confirmation"
+        );
+
+        let remote = [CombatFeedback::HitConfirm {
+            attacker: 3,
+            victim: 2,
+            applied_damage: 25.0,
+        }];
+        assert!(combat_feedback_sounds(&remote, 2).is_empty());
+        assert!(
+            combat_feedback_sounds(
+                &[CombatFeedback::VictimDamage {
+                    victim: 2,
+                    applied_damage: 25.0
+                }],
+                2
+            )
+            .is_empty()
+        );
     }
 }

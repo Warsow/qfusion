@@ -12,8 +12,8 @@ use qf_render::canvas::{Canvas, Screen};
 use qf_sim::combat::Team;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio::GameSound;
@@ -22,31 +22,13 @@ use crate::client_renderer::ClientRenderer;
 use crate::command::{ClientCommand, CommandQueue};
 use crate::config::keybinds::Keybinds;
 use crate::hud::HudController;
+use crate::input::MAX_ARROW_LOOK_ELAPSED;
 use crate::input::{
     InputState, route_cursor_moved, route_focused, route_keyboard_input, route_mouse_input,
     route_mouse_wheel,
 };
-use crate::session::{ConnectionUiStatus, NetworkSession};
-use crate::session_factory::SessionLaunch;
+use crate::session::{ConnectionUiStatus, LaunchProgress, SessionController, SessionLaunchWorker};
 use crate::ui::{MenuKey, UiManager};
-
-#[derive(Default)]
-struct ProtocolClock {
-    origin: Option<Instant>,
-}
-
-impl ProtocolClock {
-    fn time_at(&mut self, instant: Instant) -> qf_protocol::MonoTime {
-        let origin = *self.origin.get_or_insert(instant);
-        qf_protocol::MonoTime(instant.saturating_duration_since(origin))
-    }
-
-    fn elapsed_at(&self, instant: Instant) -> Duration {
-        self.origin.map_or(Duration::ZERO, |origin| {
-            instant.saturating_duration_since(origin)
-        })
-    }
-}
 
 /// Top-level state for one windowed QFusion client run.
 pub struct App {
@@ -59,7 +41,7 @@ pub struct App {
     /// Initial or currently verified assets used by world and overlay presentation.
     pub assets: Arc<AssetManager>,
     /// Network-only session and optional local-server child owner.
-    pub session: NetworkSession,
+    pub session: SessionController,
     /// Held keyboard/mouse/weapon input and current view angles.
     pub input: InputState,
     /// Commands emitted by event routing and waiting for frame-boundary handling.
@@ -73,7 +55,6 @@ pub struct App {
     /// Short-lived visual effects.
     pub fx: qf_render::fx::Fx,
     /// Lazily anchored monotonic clock shared with the connection phase.
-    protocol_clock: ProtocolClock,
     /// Previous successful redraw instant for frame elapsed-time calculation.
     pub last_frame: Option<Instant>,
     /// Optional frame count at which a profiling run exits.
@@ -89,19 +70,31 @@ pub struct App {
     /// CLI recording path retained until a local walking state becomes available.
     pub(crate) auto_record_path: Option<PathBuf>,
     shutdown_done: bool,
+    shutdown_requested: bool,
+    launch_worker: Option<SessionLaunchWorker>,
+    launch_progress: LaunchProgress,
+    pub(crate) lobby_menu_open: bool,
+    pub(crate) team_menu_open: bool,
+    pub(crate) last_lobby_context: Option<crate::ui::LobbyMenuContext>,
+    pub(crate) pending_team: Option<(crate::command::TeamChoice, Instant)>,
+    pub(crate) pending_ready: Option<(bool, Instant)>,
+    pub(crate) command_notice: Option<String>,
+    render_paused: bool,
+    render_error: Option<String>,
+    next_render_retry: Option<Instant>,
 }
 
 impl App {
     pub(crate) fn protocol_time_at(&mut self, instant: Instant) -> qf_protocol::MonoTime {
-        self.protocol_clock.time_at(instant)
+        self.session.protocol_time_at(instant)
     }
 
     pub(crate) fn protocol_elapsed_at(&self, instant: Instant) -> Duration {
-        self.protocol_clock.elapsed_at(instant)
+        self.session.protocol_elapsed_at(instant)
     }
 
     /// Construct a session-owning app; verified map-bound state waits for activation.
-    pub fn new(options: &CliOptions, launch: SessionLaunch, trace_frames: Option<u64>) -> Self {
+    pub fn new(options: &CliOptions, trace_frames: Option<u64>) -> Self {
         let (keybinds, warnings) = Keybinds::load_default();
         for warning in warnings {
             tracing::warn!(%warning, "keybind ignored");
@@ -111,14 +104,13 @@ impl App {
             renderer: None,
             audio: None,
             assets: Arc::new(AssetManager::new()),
-            session: launch.session,
+            session: SessionController::new(),
             input: InputState::new([0.0; 3], options.sensitivity, options.fov),
             commands: CommandQueue::default(),
             keybinds,
             hud: None,
             ui: UiManager::default(),
             fx: qf_render::fx::Fx::default(),
-            protocol_clock: ProtocolClock::default(),
             last_frame: None,
             trace_frames,
             traced_frames: 0,
@@ -127,6 +119,18 @@ impl App {
             remote_beam_slots: Default::default(),
             auto_record_path: options.record_path.clone(),
             shutdown_done: false,
+            shutdown_requested: false,
+            launch_worker: None,
+            launch_progress: LaunchProgress::Preparing,
+            lobby_menu_open: false,
+            team_menu_open: false,
+            last_lobby_context: None,
+            pending_team: None,
+            pending_ready: None,
+            command_notice: None,
+            render_paused: false,
+            render_error: None,
+            next_render_retry: None,
         }
     }
 
@@ -155,7 +159,7 @@ impl App {
                 &snapshot.entity_assets,
                 &active.audio_init_data().static_assets,
                 &snapshot.movers,
-                &visibility,
+                visibility,
             )
             .map_err(|error| error.to_string())?;
 
@@ -225,9 +229,15 @@ impl App {
                 format!("{}  [ESC / ENTER TO EXIT]", bounded_ascii(&error, 112)),
             ),
             ConnectionUiStatus::Disconnected => {
-                ("DISCONNECTED".to_owned(), "[ESC TO EXIT]".to_owned())
+                ("STARTING SESSION".to_owned(), self.launch_progress.detail())
             }
-            ConnectionUiStatus::Active => ("CONNECTED".to_owned(), String::new()),
+            ConnectionUiStatus::Active => (
+                "CONNECTED".to_owned(),
+                self.command_notice
+                    .clone()
+                    .or_else(|| self.render_error.clone())
+                    .unwrap_or_default(),
+            ),
         };
         let title = bounded_ascii(&title, 112);
         let detail = bounded_ascii(&detail, 112);
@@ -261,20 +271,172 @@ impl App {
         canvas
     }
 
-    /// Flush recording and shut down the network session/managed child exactly once.
+    /// Cancel startup and stop the sole network-session owner.
     pub(crate) fn shutdown_session(&mut self) {
+        self.shutdown_requested = true;
         if self.shutdown_done {
+            if let Some(worker) = &self.launch_worker {
+                worker.cancel();
+            }
             return;
         }
         if let Some(path) = self.auto_record_path.take() {
-            tracing::warn!(
-                path = %path.display(),
-                "recording path remained pending and was not started before shutdown"
-            );
+            tracing::warn!(path = %path.display(), "recording path remained pending and was not started before shutdown");
+        }
+        if let Some(worker) = &self.launch_worker {
+            worker.cancel();
         }
         self.stop_recording();
         self.session.shutdown();
         self.shutdown_done = true;
+    }
+
+    pub(crate) fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.shutdown_session();
+        event_loop.exit();
+    }
+
+    fn start_session_launch(&mut self) {
+        if self.shutdown_requested
+            || self.fatal_error.is_some()
+            || self.launch_worker.is_some()
+            || self.session.is_installed()
+        {
+            return;
+        }
+        match SessionLaunchWorker::start(self.options.clone(), false) {
+            Ok(worker) => self.launch_worker = Some(worker),
+            Err(error) => {
+                self.launch_progress = LaunchProgress::Failed(error.clone());
+                self.fatal_error = Some(error);
+            }
+        }
+    }
+
+    fn poll_session_launch(&mut self) {
+        let completion = if let Some(worker) = &mut self.launch_worker {
+            self.launch_progress = worker.progress();
+            worker.try_take_result()
+        } else {
+            None
+        };
+        let Some(result) = completion else { return };
+        self.launch_worker = None;
+        match result {
+            Ok(mut launch) if self.shutdown_requested => {
+                launch.session.shutdown();
+                self.launch_progress = LaunchProgress::Cancelled;
+            }
+            Ok(launch) => {
+                if let Err(error) = self.session.install(launch) {
+                    self.fatal_error = Some(error);
+                } else {
+                    self.launch_progress = LaunchProgress::Ready;
+                }
+            }
+            Err(_) if self.shutdown_requested => self.launch_progress = LaunchProgress::Cancelled,
+            Err(error) => {
+                self.launch_progress = LaunchProgress::Failed(error.clone());
+                self.fatal_error = Some(error);
+            }
+        }
+    }
+
+    pub(crate) fn observe_surface_outcome(
+        &mut self,
+        outcome: crate::client_renderer::SurfaceAcquireOutcome,
+    ) {
+        if outcome.is_acquired() {
+            self.render_paused = false;
+            self.render_error = None;
+            self.next_render_retry = None;
+        } else {
+            self.render_paused = true;
+            self.next_render_retry = Some(Instant::now() + Duration::from_millis(100));
+            if outcome.is_unrecoverable() {
+                self.render_error =
+                    Some("PRESENTATION PAUSED: unrecoverable surface validation error".into());
+            }
+        }
+        self.refresh_window_title();
+    }
+
+    pub(crate) fn set_command_notice(&mut self, notice: impl Into<String>) {
+        self.command_notice = Some(notice.into());
+        self.refresh_window_title();
+    }
+
+    fn refresh_window_title(&self) {
+        let Some(window) = &self.window else { return };
+        let mut title = "qfusion".to_owned();
+        if let Some(notice) = self
+            .command_notice
+            .as_deref()
+            .or(self.render_error.as_deref())
+        {
+            title.push_str(" — ");
+            title.push_str(&bounded_ascii(notice, 96));
+        }
+        window.set_title(&title);
+    }
+
+    pub(crate) fn refresh_authoritative_ui(&mut self) {
+        let Some(context) = self.lobby_menu_context() else {
+            return;
+        };
+        if self.lobby_menu_open && self.last_lobby_context.as_ref() != Some(&context) {
+            let selected = self.ui.menu.selected();
+            self.ui.open_in_game(&context);
+            self.ui.menu.set_selected(selected);
+        }
+        if self.team_menu_open && self.last_lobby_context.as_ref() != Some(&context) {
+            let selected = self.ui.menu.selected();
+            self.ui.open_team(context.team_choice);
+            self.ui.menu.set_selected(selected);
+        }
+        if let Some((team, _)) = self.pending_team
+            && context.team_choice == team
+        {
+            self.pending_team = None;
+            self.command_notice = None;
+            if self.team_menu_open {
+                self.team_menu_open = false;
+                if team == crate::command::TeamChoice::Spectator {
+                    let selected = self.ui.menu.selected();
+                    self.ui.open_in_game(&context);
+                    self.ui.menu.set_selected(selected);
+                    self.lobby_menu_open = true;
+                    self.input.on_ui_transition(true);
+                    self.set_mouse_grab(false);
+                } else {
+                    self.lobby_menu_open = false;
+                    self.ui.close_menu();
+                    self.set_mouse_grab(true);
+                }
+            }
+            self.refresh_window_title();
+        }
+        if let Some((ready, _)) = self.pending_ready
+            && context.is_ready == ready
+        {
+            self.pending_ready = None;
+            self.command_notice = None;
+            self.refresh_window_title();
+        }
+        let now = Instant::now();
+        if self.pending_team.is_some_and(|(_, submitted)| {
+            now.saturating_duration_since(submitted) > Duration::from_secs(3)
+        }) {
+            self.pending_team = None;
+            self.set_command_notice("TEAM CHANGE NOT CONFIRMED BY SERVER");
+        }
+        if self.pending_ready.is_some_and(|(_, submitted)| {
+            now.saturating_duration_since(submitted) > Duration::from_secs(3)
+        }) {
+            self.pending_ready = None;
+            self.set_command_notice("READY CHANGE NOT CONFIRMED BY SERVER");
+        }
+        self.last_lobby_context = Some(context);
     }
 
     /// Create the window and one status-capable renderer on resume.
@@ -328,13 +490,11 @@ impl App {
         let status = self.connection_status();
         let is_error = matches!(status, ConnectionUiStatus::Error(_));
         if is_error && (is_escape || is_enter) {
-            self.shutdown_session();
-            event_loop.exit();
+            self.request_exit(event_loop);
             return true;
         }
         if self.session.active().is_none() && is_escape {
-            self.shutdown_session();
-            event_loop.exit();
+            self.request_exit(event_loop);
             return true;
         }
         self.session.active().is_none() || self.fatal_error.is_some()
@@ -347,11 +507,17 @@ impl App {
         _id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(
+            &event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::RedrawRequested
+        ) && let Ok((jump, special)) = self.session.take_pending_action_edges()
+        {
+            self.input.commit_action_edges(jump, special);
+        }
         match event {
-            WindowEvent::CloseRequested => {
-                self.shutdown_session();
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.request_exit(event_loop),
             WindowEvent::KeyboardInput { event, .. } => {
                 if self.handle_connection_key(event_loop, &event) {
                     return;
@@ -361,7 +527,23 @@ impl App {
                     _ => None,
                 };
                 if let Some(code) = code {
-                    self.input.update_physical_key(code, event.state);
+                    if self.ui.input_context() == crate::command::InputContext::Game {
+                        self.input.update_physical_key(code, event.state);
+                    } else if matches!(
+                        code,
+                        KeyCode::ShiftLeft
+                            | KeyCode::ShiftRight
+                            | KeyCode::AltLeft
+                            | KeyCode::AltRight
+                    ) {
+                        if event.state == ElementState::Pressed {
+                            self.input.pressed_keys.insert(code);
+                        } else {
+                            self.input.pressed_keys.remove(&code);
+                        }
+                    } else if event.state == ElementState::Released {
+                        self.input.pressed_keys.remove(&code);
+                    }
                 }
                 if event.state == ElementState::Pressed && !event.repeat {
                     if self.ui.hud_editor.is_some() {
@@ -492,7 +674,27 @@ impl App {
                     renderer.resize(size.width, size.height);
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => {
+                if self.last_frame.is_some_and(|last| {
+                    Instant::now().saturating_duration_since(last) > MAX_ARROW_LOOK_ELAPSED
+                }) {
+                    self.input.clear_gameplay_inputs();
+                }
+                let retry = self
+                    .next_render_retry
+                    .is_some_and(|deadline| Instant::now() >= deadline);
+                if retry {
+                    self.render_paused = false;
+                }
+                if !self.render_paused
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(ClientRenderer::is_drawable)
+                {
+                    self.redraw(event_loop);
+                }
+            }
             _ => {}
         }
     }
@@ -517,6 +719,7 @@ fn bounded_ascii(text: &str, max_chars: usize) -> String {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.create_window(event_loop);
+        self.start_session_launch();
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -529,6 +732,37 @@ impl ApplicationHandler for App {
         self.handle_window_event(event_loop, id, event);
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_session_launch();
+        self.refresh_authoritative_ui();
+        if self.shutdown_requested && self.launch_worker.is_none() {
+            event_loop.exit();
+            return;
+        }
+        let drawable = self
+            .renderer
+            .as_ref()
+            .is_some_and(ClientRenderer::is_drawable);
+        let retry = self
+            .next_render_retry
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if retry {
+            self.render_paused = false;
+            self.next_render_retry = Some(Instant::now() + Duration::from_millis(100));
+        }
+        if drawable
+            && (!self.render_paused || retry)
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
+        }
+        let interval = if drawable && !self.render_paused {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(100)
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + interval));
+    }
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.shutdown_session();
     }
@@ -542,47 +776,13 @@ impl Drop for App {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-    use std::time::Duration;
-
-    use qf_protocol::MonoTime;
-
-    use super::ProtocolClock;
-    use crate::session::net::{ClientPhase, ConnectConfig};
+    use super::*;
 
     #[test]
-    fn delayed_first_redraw_starts_handshake_at_protocol_zero() {
-        let session_created = std::time::Instant::now();
-        let mut phase = ClientPhase::connect(
-            ConnectConfig {
-                addr: "127.0.0.1:27910".parse::<SocketAddr>().unwrap(),
-                nonce: 7,
-                name: "delayed-window".into(),
-                user_info: Vec::new(),
-                password: None,
-                initial_team: None,
-                no_downloads: false,
-                downloads_dir: None,
-            },
-            MonoTime::ZERO,
-        )
-        .unwrap();
-        let mut app_clock = ProtocolClock::default();
-
-        let first_redraw = session_created + Duration::from_secs(6);
-        let first_now = app_clock.time_at(first_redraw);
-        assert_eq!(first_now, MonoTime::ZERO);
-
-        let mut datagram = [0_u8; 1200];
-        assert!(
-            phase
-                .poll_transmit(first_now, &mut datagram)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            app_clock.time_at(first_redraw + Duration::from_millis(125)),
-            MonoTime(Duration::from_millis(125))
-        );
+    fn protocol_clock_is_zero_until_the_session_origin_is_installed() {
+        let session = SessionController::new();
+        let now = Instant::now();
+        assert_eq!(session.protocol_time_at(now), qf_protocol::MonoTime::ZERO);
+        assert_eq!(session.protocol_elapsed_at(now), Duration::ZERO);
     }
 }

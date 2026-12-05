@@ -1,6 +1,7 @@
 //! Deterministic interpolation of fully materialized authoritative snapshots.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use qf_protocol::{MonoTime, PlayerRosterEntry};
@@ -10,7 +11,15 @@ use qf_sim::entities::MoverPose;
 use super::types::AuthoritativeWorldState;
 
 const HISTORY_LIMIT: usize = 8;
+const ANCHOR_WINDOW_LIMIT: usize = 8;
+const ANCHOR_OBSERVATION_AGE: Duration = Duration::from_millis(500);
+const ANCHOR_NORMAL_SLEW: Duration = Duration::from_millis(2);
+const ANCHOR_HARD_RESYNC_THRESHOLD: Duration = Duration::from_millis(128);
+const ANCHOR_HARD_RESYNC_SLEW: Duration = Duration::from_millis(16);
 const FIXED_TICK_DURATION: Duration = Duration::from_millis(8);
+const ADAPTIVE_MIN_DELAY: Duration = Duration::from_millis(8);
+const ADAPTIVE_MAX_DELAY: Duration = Duration::from_millis(24);
+const EXTRAPOLATION_LIMIT: Duration = Duration::from_millis(24);
 
 /// A presentation snapshot sampled from the retained authoritative state history.
 #[derive(Clone, Debug)]
@@ -29,19 +38,46 @@ struct HistoryEntry {
     world: AuthoritativeWorldState,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InterpolationAnchor {
+    tick: u32,
+    arrival: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AnchorObservation {
+    observed: MonoTime,
+    candidate: Duration,
+}
+
 /// Retains recent authoritative snapshots and produces deterministic remote presentation poses.
 #[derive(Clone, Debug)]
 pub struct SnapshotInterpolator {
     snapshot_hz: u16,
     history: Vec<HistoryEntry>,
+    anchor: Option<InterpolationAnchor>,
+    anchor_candidates: VecDeque<AnchorObservation>,
+    last_sample_render: Option<MonoTime>,
+    last_sample_server: Option<i128>,
+    jitter_millis: u32,
+    delay_millis: u32,
 }
 
 impl SnapshotInterpolator {
     /// Creates an interpolator for snapshots arriving at the negotiated snapshot rate.
     pub fn new(snapshot_hz: u16) -> Self {
+        let snapshot_hz = snapshot_hz.max(1);
+        let initial_delay =
+            snapshot_interval_for(snapshot_hz).clamp(ADAPTIVE_MIN_DELAY, ADAPTIVE_MAX_DELAY);
         Self {
-            snapshot_hz: snapshot_hz.max(1),
+            snapshot_hz,
             history: Vec::new(),
+            anchor: None,
+            anchor_candidates: VecDeque::with_capacity(ANCHOR_WINDOW_LIMIT),
+            last_sample_render: None,
+            last_sample_server: None,
+            jitter_millis: 0,
+            delay_millis: initial_delay.as_millis().min(u32::MAX as u128) as u32,
         }
     }
 
@@ -57,6 +93,10 @@ impl SnapshotInterpolator {
         }
 
         for entry in &mut self.history {
+            entry
+                .world
+                .projectiles
+                .retain(|&id, _| world.projectiles.contains_key(&id));
             for (&slot, player) in &mut entry.world.players {
                 if world
                     .players
@@ -81,41 +121,57 @@ impl SnapshotInterpolator {
         if self.history.len() > HISTORY_LIMIT {
             self.history.drain(..self.history.len() - HISTORY_LIMIT);
         }
+        self.update_anchor(now.0, world.server_tick);
+        self.update_adaptive_delay();
     }
 
     /// Samples a presentation state at deterministic caller time.
-    pub fn sample(&self, now: MonoTime) -> Option<InterpolatedWorld> {
+    pub fn sample(&mut self, now: MonoTime) -> Option<InterpolatedWorld> {
         if self.history.is_empty() {
             return None;
         }
 
-        let render_time = MonoTime(now.0.saturating_sub(self.interpolation_delay()));
-        let anchor = self.history.first()?;
+        let anchor = self.anchor?;
+        let presentation_nanos =
+            i128::try_from(now.0.saturating_sub(self.interpolation_delay()).as_nanos())
+                .unwrap_or(i128::MAX);
+        let anchor_nanos = i128::try_from(anchor.arrival.as_nanos()).unwrap_or(i128::MAX);
+        let raw_relative = presentation_nanos.saturating_sub(anchor_nanos);
+        let server_relative = match self.last_sample_server {
+            Some(last) => raw_relative.max(last),
+            None => raw_relative,
+        };
+        let render_time = MonoTime(duration_from_relative_nanos(
+            anchor.arrival,
+            server_relative,
+        ));
+        let oldest = self.history.first()?;
         let newest = self.history.last()?;
 
         let mut sampled = if self.history.len() == 1 {
-            if render_time.0 < anchor.arrival.0 {
+            let oldest_virtual = tick_time(anchor, oldest.world.server_tick);
+            if render_time.0 < oldest_virtual.0 {
                 return None;
             }
-            let elapsed = render_time.0.saturating_sub(anchor.arrival.0);
-            sample_at_or_after(&anchor.world, elapsed, self.snapshot_interval())
+            let elapsed = render_time.0.saturating_sub(oldest_virtual.0);
+            sample_at_or_after(&oldest.world, elapsed, self.extrapolation_limit())
         } else {
-            let oldest_virtual = tick_time(anchor, anchor);
-            let newest_virtual = tick_time(anchor, newest);
+            let oldest_virtual = tick_time(anchor, oldest.world.server_tick);
+            let newest_virtual = tick_time(anchor, newest.world.server_tick);
 
             if render_time.0 < oldest_virtual.0 {
                 return None;
             }
             if render_time.0 >= newest_virtual.0 {
                 let elapsed = render_time.0.saturating_sub(newest_virtual.0);
-                sample_at_or_after(&newest.world, elapsed, self.snapshot_interval())
+                sample_at_or_after(&newest.world, elapsed, self.extrapolation_limit())
             } else {
                 let mut sample = None;
                 for pair in self.history.windows(2) {
                     let older = &pair[0];
                     let newer = &pair[1];
-                    let older_virtual = tick_time(anchor, older);
-                    let newer_virtual = tick_time(anchor, newer);
+                    let older_virtual = tick_time(anchor, older.world.server_tick);
+                    let newer_virtual = tick_time(anchor, newer.world.server_tick);
                     if render_time.0 >= older_virtual.0 && render_time.0 < newer_virtual.0 {
                         let t = fraction(render_time.0, older_virtual.0, newer_virtual.0);
                         sample = Some(interpolate_world(&older.world, &newer.world, t));
@@ -127,33 +183,148 @@ impl SnapshotInterpolator {
         };
 
         self.filter_to_latest_authority(&mut sampled, newest);
+        self.last_sample_render = Some(render_time);
+        self.last_sample_server = Some(server_relative);
         Some(sampled)
     }
 
     /// Drops all retained snapshots.
     pub fn clear(&mut self) {
         self.history.clear();
+        self.anchor = None;
+        self.anchor_candidates.clear();
+        self.last_sample_render = None;
+        self.last_sample_server = None;
+        self.jitter_millis = 0;
+        self.delay_millis = self
+            .snapshot_interval()
+            .clamp(ADAPTIVE_MIN_DELAY, ADAPTIVE_MAX_DELAY)
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
     }
 
     fn snapshot_interval(&self) -> Duration {
-        Duration::from_millis((1000_u64 / u64::from(self.snapshot_hz)).max(1))
+        snapshot_interval_for(self.snapshot_hz)
     }
 
+    /// Target delay is clamped to 8..=24 ms.  The base follows the measured
+    /// server tick gap at 8 ms/tick; measured arrival jitter adds only a
+    /// smoothed contribution.  For negotiated periods above 24 ms, 24 ms is
+    /// the presentation target and extrapolation is separately capped at
+    /// 24 ms.  This can visibly advance the last snapshot during long loss,
+    /// trading continuity for bounded prediction instead of an unbounded
+    /// velocity extrapolation.
     fn interpolation_delay(&self) -> Duration {
-        let nominal = self.snapshot_interval();
-        let nominal_millis = nominal.as_millis().max(1);
-        if self.history.len() >= 2 {
-            let mut max_deviation = 0_u128;
-            for pair in self.history.windows(2) {
-                let actual = pair[1].arrival.0.saturating_sub(pair[0].arrival.0);
-                max_deviation = max_deviation.max(actual.as_millis().abs_diff(nominal_millis));
+        Duration::from_millis(u64::from(self.delay_millis))
+    }
+
+    fn extrapolation_limit(&self) -> Duration {
+        self.snapshot_interval().min(EXTRAPOLATION_LIMIT)
+    }
+
+    fn update_anchor(&mut self, now: Duration, server_tick: u32) {
+        if let Some(anchor) = self.anchor {
+            let candidate_delta = signed_tick_delta(server_tick, anchor.tick);
+            let candidate = duration_add_signed(
+                now,
+                candidate_delta * FIXED_TICK_DURATION.as_millis() as i64,
+            );
+
+            let cutoff = now.saturating_sub(ANCHOR_OBSERVATION_AGE);
+            self.anchor_candidates
+                .retain(|observation| observation.observed.0 >= cutoff);
+
+            if self.anchor_candidates.len() == ANCHOR_WINDOW_LIMIT {
+                self.anchor_candidates.pop_front();
             }
-            if max_deviation * 10 <= nominal_millis {
-                return Duration::from_millis(16);
+            self.anchor_candidates.push_back(AnchorObservation {
+                observed: MonoTime(now),
+                candidate,
+            });
+
+            let mut candidates = self
+                .anchor_candidates
+                .iter()
+                .map(|observation| observation.candidate)
+                .collect::<Vec<Duration>>();
+            candidates.sort_unstable_by_key(Duration::as_nanos);
+
+            if let Some(robust) = candidates.first().copied() {
+                let difference = robust.as_nanos().abs_diff(anchor.arrival.as_nanos());
+                if difference > ANCHOR_HARD_RESYNC_THRESHOLD.as_nanos() {
+                    let arrival =
+                        bounded_duration_step(anchor.arrival, robust, ANCHOR_HARD_RESYNC_SLEW);
+                    self.anchor = Some(InterpolationAnchor {
+                        tick: anchor.tick,
+                        arrival,
+                    });
+                } else {
+                    let arrival = bounded_duration_step(anchor.arrival, robust, ANCHOR_NORMAL_SLEW);
+                    self.anchor = Some(InterpolationAnchor {
+                        tick: anchor.tick,
+                        arrival,
+                    });
+                }
             }
+        } else {
+            self.anchor = Some(InterpolationAnchor {
+                tick: server_tick,
+                arrival: now,
+            });
+            self.anchor_candidates.clear();
+            self.anchor_candidates.push_back(AnchorObservation {
+                observed: MonoTime(now),
+                candidate: now,
+            });
         }
-        let half_millis = (nominal.as_millis() / 2).clamp(16, 24);
-        Duration::from_millis(half_millis as u64)
+    }
+
+    fn update_adaptive_delay(&mut self) {
+        let mut deviations = Vec::with_capacity(self.history.len().saturating_sub(1));
+        let mut tick_gaps = Vec::with_capacity(self.history.len().saturating_sub(1));
+
+        for pair in self.history.windows(2) {
+            let tick_gap = signed_tick_delta(pair[0].world.server_tick, pair[1].world.server_tick);
+            if tick_gap <= 0 {
+                continue;
+            }
+            let tick_gap = tick_gap as u32;
+            tick_gaps.push(tick_gap);
+            let expected = FIXED_TICK_DURATION
+                .checked_mul(tick_gap)
+                .unwrap_or(Duration::MAX);
+            let actual = pair[1].arrival.0.saturating_sub(pair[0].arrival.0);
+            deviations.push(actual.as_millis().abs_diff(expected.as_millis()));
+        }
+
+        if let Some(&deviation) = deviations.iter().max_by_key(|&&value| value) {
+            let deviation = deviation.min(u32::MAX as u128) as u32;
+            self.jitter_millis = self
+                .jitter_millis
+                .saturating_mul(3)
+                .saturating_add(deviation)
+                / 4;
+        }
+
+        tick_gaps.sort_unstable();
+        let base_millis = tick_gaps
+            .get(tick_gaps.len() / 2)
+            .copied()
+            .unwrap_or_else(|| {
+                let nominal = self.snapshot_interval();
+                ((nominal.as_millis() + FIXED_TICK_DURATION.as_millis() - 1)
+                    / FIXED_TICK_DURATION.as_millis())
+                .min(u32::MAX as u128) as u32
+            })
+            .saturating_mul(8)
+            .clamp(8, 24);
+
+        let target = base_millis
+            .saturating_add(self.jitter_millis / 2)
+            .clamp(8, 24);
+
+        self.delay_millis = (self.delay_millis.saturating_mul(3).saturating_add(target)) / 4;
+        self.delay_millis = self.delay_millis.clamp(8, 24);
     }
 
     fn filter_to_latest_authority(&self, sampled: &mut InterpolatedWorld, newest: &HistoryEntry) {
@@ -170,6 +341,9 @@ impl SnapshotInterpolator {
             newest.world.movers.contains_key(&mover.entity)
                 && newest.world.visibility.get(&lump) != Some(&false)
         });
+        sampled
+            .projectiles
+            .retain(|projectile| newest.world.projectiles.contains_key(&projectile.id));
     }
 }
 
@@ -183,26 +357,55 @@ fn compare_ticks(a: u32, b: u32) -> Ordering {
     }
 }
 
-fn tick_time(anchor_entry: &HistoryEntry, entry: &HistoryEntry) -> MonoTime {
-    let forward = entry
-        .world
-        .server_tick
-        .wrapping_sub(anchor_entry.world.server_tick);
-    let delta_ticks = if forward < 0x8000_0000 {
-        i128::from(forward)
+fn tick_time(anchor: InterpolationAnchor, server_tick: u32) -> MonoTime {
+    let delta_ticks = signed_tick_delta(anchor.tick, server_tick);
+    let delta_millis = delta_ticks.saturating_mul(FIXED_TICK_DURATION.as_millis() as i64);
+    MonoTime(duration_add_signed(anchor.arrival, delta_millis))
+}
+
+fn snapshot_interval_for(snapshot_hz: u16) -> Duration {
+    Duration::from_millis((1000_u64 / u64::from(snapshot_hz)).max(1))
+}
+
+fn signed_tick_delta(from: u32, to: u32) -> i64 {
+    let forward = to.wrapping_sub(from);
+    if forward < 0x8000_0000 {
+        i64::from(forward)
     } else {
-        i128::from(forward) - 0x1_0000_0000_i128
-    };
-    if delta_ticks >= 0 {
-        let duration = FIXED_TICK_DURATION
-            .checked_mul(delta_ticks as u32)
-            .unwrap_or(Duration::MAX);
-        MonoTime(anchor_entry.arrival.0.saturating_add(duration))
+        i64::from(forward) - 0x1_0000_0000_i64
+    }
+}
+
+fn duration_from_relative_nanos(anchor: Duration, relative: i128) -> Duration {
+    let anchor_nanos = i128::try_from(anchor.as_nanos()).unwrap_or(i128::MAX);
+    let absolute_nanos = anchor_nanos.saturating_add(relative).max(0);
+    match u64::try_from(absolute_nanos) {
+        Ok(nanos) => Duration::from_nanos(nanos),
+        Err(_) => Duration::from_nanos(u64::MAX),
+    }
+}
+
+fn duration_add_signed(base: Duration, delta_millis: i64) -> Duration {
+    if delta_millis >= 0 {
+        base.saturating_add(Duration::from_millis(delta_millis as u64))
     } else {
-        let duration = FIXED_TICK_DURATION
-            .checked_mul(delta_ticks.unsigned_abs() as u32)
-            .unwrap_or(Duration::MAX);
-        MonoTime(anchor_entry.arrival.0.saturating_sub(duration))
+        base.saturating_sub(Duration::from_millis(delta_millis.unsigned_abs()))
+    }
+}
+
+fn bounded_duration_step(old: Duration, target: Duration, max_step: Duration) -> Duration {
+    let old_nanos = old.as_nanos();
+    let target_nanos = target.as_nanos();
+    if target_nanos >= old_nanos {
+        let step = target_nanos
+            .saturating_sub(old_nanos)
+            .min(max_step.as_nanos());
+        Duration::from_nanos(old_nanos.saturating_add(step).min(u64::MAX as u128) as u64)
+    } else {
+        let step = old_nanos
+            .saturating_sub(target_nanos)
+            .min(max_step.as_nanos());
+        Duration::from_nanos(old_nanos.saturating_sub(step).min(u64::MAX as u128) as u64)
     }
 }
 
@@ -481,7 +684,7 @@ mod tests {
 
     #[test]
     fn no_history_and_before_history_return_none() {
-        let interpolator = SnapshotInterpolator::new(20);
+        let mut interpolator = SnapshotInterpolator::new(20);
         assert!(interpolator.sample(mt(100)).is_none());
 
         let mut interpolator = SnapshotInterpolator::new(20);
@@ -811,6 +1014,50 @@ mod tests {
     }
 
     #[test]
+    fn projectile_redaction_purges_burst_and_prevents_reentry() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        let mut a = world(100);
+        a.projectiles.insert(
+            7,
+            projectile(7, qf_math::Vec3::ZERO, qf_math::Vec3::new(100.0, 0.0, 0.0)),
+        );
+        let mut b = world(106);
+        b.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(50.0, 0.0, 0.0),
+                qf_math::Vec3::new(100.0, 0.0, 0.0),
+            ),
+        );
+        let c = world(112);
+
+        for snapshot in [&a, &b, &c] {
+            interpolator.push(mt(100), snapshot);
+        }
+
+        assert!(
+            interpolator.history[..]
+                .iter()
+                .all(|entry| !entry.world.projectiles.contains_key(&7))
+        );
+        assert!(interpolator.sample(mt(160)).unwrap().projectiles.is_empty());
+
+        let mut d = world(118);
+        d.projectiles.insert(
+            7,
+            projectile(7, qf_math::Vec3::new(500.0, 0.0, 0.0), qf_math::Vec3::ZERO),
+        );
+        interpolator.push(mt(150), &d);
+        let after_reentry = interpolator.sample(mt(280)).unwrap();
+        assert_eq!(after_reentry.projectiles.len(), 1);
+        assert_eq!(after_reentry.projectiles[0].id, 7);
+        assert_eq!(
+            after_reentry.projectiles[0].origin,
+            qf_math::Vec3::new(500.0, 0.0, 0.0)
+        );
+    }
+    #[test]
     fn stale_and_tick_wrapped_states_are_ordered() {
         let mut interpolator = SnapshotInterpolator::new(20);
         let mut near_wrap = world(u32::MAX - 2);
@@ -833,6 +1080,442 @@ mod tests {
         assert_eq!(sampled.players.len(), 1);
     }
 
+    #[test]
+    fn steady_125hz_targets_eight_milliseconds() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        for i in 0_u32..8 {
+            interpolator.push(mt(u64::from(i) * 8), &world(100 + i));
+        }
+        assert_eq!(interpolator.interpolation_delay(), Duration::from_millis(8));
+        assert_eq!(interpolator.anchor.unwrap().tick, 100);
+    }
+
+    #[test]
+    fn burst_arrivals_smooth_and_remain_bounded() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        for i in 0_u32..6 {
+            interpolator.push(mt(100), &world(100 + i * 6));
+        }
+        let delay = interpolator.interpolation_delay();
+        assert!((8..=24).contains(&delay.as_millis()));
+        assert_eq!(delay, Duration::from_millis(24));
+    }
+
+    #[test]
+    fn true_outlier_eviction_does_not_move_virtual_anchor() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        for i in 0_u32..6 {
+            interpolator.push(mt(100 + u64::from(i) * 48), &world(100 + i * 6));
+        }
+        let before = interpolator.anchor.unwrap();
+
+        interpolator.push(mt(700), &world(136));
+        interpolator.push(mt(750), &world(142));
+        let after = interpolator.anchor.unwrap();
+
+        assert_eq!(before.arrival, after.arrival);
+        assert_eq!(tick_time(before, 106), tick_time(after, 106));
+        assert_eq!(interpolator.history.len(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn sustained_drift_tracks_fifty_over_forty_eight_ms() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        interpolator.push(mt(100), &world(100));
+        let before = interpolator.anchor.unwrap();
+
+        let mut last_world = world(100);
+        for i in 1_u32..20 {
+            let mut snapshot = world(100 + i * 6);
+            snapshot.projectiles.insert(
+                7,
+                projectile(
+                    7,
+                    qf_math::Vec3::new((i * 48) as f32, 0.0, 0.0),
+                    qf_math::Vec3::new(1000.0, 0.0, 0.0),
+                ),
+            );
+            last_world = snapshot.clone();
+            interpolator.push(mt(100 + u64::from(i) * 50), &snapshot);
+        }
+        let after = interpolator.anchor.unwrap();
+
+        assert!(after.arrival >= before.arrival);
+        assert!(after.arrival > before.arrival);
+        assert!(tick_time(after, 100 + 19 * 6).0 >= tick_time(before, 100 + 19 * 6).0);
+
+        let presented = interpolator.sample(mt(1050)).unwrap();
+        assert!(
+            presented
+                .projectiles
+                .iter()
+                .any(|projectile| projectile.origin.x >= 900.0)
+        );
+        assert_eq!(
+            interpolator
+                .history
+                .last()
+                .map(|entry| entry.world.server_tick),
+            Some(last_world.server_tick)
+        );
+    }
+
+    #[test]
+    fn trace1_late_plus36_relocks_from_raw_observation_window() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        let mut tick100 = world(100);
+        tick100.projectiles.insert(
+            7,
+            projectile(7, qf_math::Vec3::ZERO, qf_math::Vec3::new(1000.0, 0.0, 0.0)),
+        );
+        interpolator.push(mt(0), &tick100);
+
+        for tick_offset in 1_u32..8 {
+            let mut snapshot = world(100 + tick_offset);
+            let origin = qf_math::Vec3::new((tick_offset * 8) as f32, 0.0, 0.0);
+            snapshot.projectiles.insert(
+                7,
+                projectile(7, origin, qf_math::Vec3::new(1000.0, 0.0, 0.0)),
+            );
+            interpolator.push(mt(u64::from(tick_offset) * 8), &snapshot);
+        }
+
+        let mut tick108 = world(108);
+        tick108.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(64.0, 0.0, 0.0),
+                qf_math::Vec3::new(1000.0, 0.0, 0.0),
+            ),
+        );
+        interpolator.push(mt(100), &tick108);
+
+        assert_eq!(interpolator.anchor.unwrap().arrival, Duration::ZERO);
+        let isolated = interpolator.sample(mt(100)).unwrap();
+        let isolated_x = isolated.projectiles[0].origin.x;
+        assert_eq!(isolated_x, 72.0);
+
+        let mut last_x = isolated_x;
+        for tick in 109_u32..=132 {
+            let tick_offset = tick - 100;
+            let mut snapshot = world(tick);
+            let origin = qf_math::Vec3::new((tick_offset * 8) as f32, 0.0, 0.0);
+            snapshot.projectiles.insert(
+                7,
+                projectile(7, origin, qf_math::Vec3::new(1000.0, 0.0, 0.0)),
+            );
+            let arrival = 100 + u64::from(tick - 108) * 8;
+            interpolator.push(mt(arrival), &snapshot);
+
+            let presented = interpolator.sample(mt(arrival)).unwrap();
+            let x = presented.projectiles[0].origin.x;
+            assert!(x >= last_x);
+            last_x = x;
+
+            if tick == 128 {
+                let relocked = interpolator.anchor.unwrap().arrival;
+                assert!(relocked >= Duration::from_millis(28));
+                assert!(relocked <= Duration::from_millis(36));
+            }
+            if tick == 132 {
+                assert_eq!(
+                    interpolator.anchor.unwrap().arrival,
+                    Duration::from_millis(36)
+                );
+            }
+        }
+
+        assert_eq!(
+            interpolator.anchor.unwrap().arrival,
+            Duration::from_millis(36)
+        );
+    }
+    #[test]
+    fn trace2_push104_sample40_has_no_world_reversal() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        for tick_offset in 0_u32..4 {
+            let mut snapshot = world(100 + tick_offset);
+            let origin = qf_math::Vec3::new((tick_offset * 8) as f32, 0.0, 0.0);
+            snapshot.projectiles.insert(
+                7,
+                projectile(7, origin, qf_math::Vec3::new(1000.0, 0.0, 0.0)),
+            );
+            interpolator.push(mt(u64::from(tick_offset) * 10), &snapshot);
+        }
+
+        let at39 = interpolator.sample(mt(39)).unwrap();
+        assert_eq!(at39.projectiles[0].origin.x, 31.0);
+
+        let mut tick104 = world(104);
+        tick104.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(32.0, 0.0, 0.0),
+                qf_math::Vec3::new(1000.0, 0.0, 0.0),
+            ),
+        );
+        interpolator.push(mt(40), &tick104);
+
+        let at40 = interpolator.sample(mt(40)).unwrap();
+        assert_eq!(at40.projectiles[0].origin.x, 32.0);
+        assert!(at40.projectiles[0].origin.x >= at39.projectiles[0].origin.x);
+        assert_eq!(interpolator.anchor.unwrap().arrival, Duration::ZERO);
+    }
+
+    #[test]
+    fn isolated_late_arrival_eviction_preserves_sampled_position() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        let with_stationary_projectile = |tick| {
+            let mut snapshot = world(tick);
+            snapshot.projectiles.insert(
+                7,
+                projectile(7, qf_math::Vec3::new(42.0, 0.0, 0.0), qf_math::Vec3::ZERO),
+            );
+            snapshot
+        };
+
+        for tick_offset in 0_u32..8 {
+            let snapshot = with_stationary_projectile(100 + tick_offset);
+            interpolator.push(mt(u64::from(tick_offset) * 8), &snapshot);
+        }
+        let before = interpolator.anchor.unwrap();
+
+        let late = with_stationary_projectile(108);
+        interpolator.push(mt(100), &late);
+        assert_eq!(interpolator.anchor.unwrap(), before);
+        let sampled_before = interpolator.sample(mt(100)).unwrap();
+        let sampled_x = sampled_before.projectiles[0].origin.x;
+        assert_eq!(sampled_x, 42.0);
+
+        for tick in 109_u32..=124 {
+            let snapshot = with_stationary_projectile(tick);
+            let arrival = u64::from(tick - 100) * 8;
+            interpolator.push(mt(arrival), &snapshot);
+            if tick == 116 {
+                assert_eq!(interpolator.anchor.unwrap(), before);
+            }
+        }
+
+        assert_eq!(interpolator.anchor.unwrap(), before);
+        assert_eq!(interpolator.anchor_candidates.len(), ANCHOR_WINDOW_LIMIT);
+        assert!(
+            interpolator
+                .anchor_candidates
+                .iter()
+                .all(|observation| observation.observed != mt(100))
+        );
+        let sampled_after = interpolator.sample(mt(228)).unwrap();
+        assert_eq!(sampled_after.projectiles[0].origin.x, sampled_x);
+    }
+    #[test]
+    fn snapshot_rate_change_moves_target_only_within_bounded_delay() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        interpolator.push(mt(0), &world(100));
+        interpolator.push(mt(8), &world(101));
+        let before = interpolator.interpolation_delay();
+
+        interpolator.snapshot_hz = 20;
+        for tick_offset in 2_u32..8 {
+            interpolator.push(mt(u64::from(tick_offset) * 50), &world(100 + tick_offset));
+        }
+
+        let after = interpolator.interpolation_delay();
+        assert!(after >= Duration::from_millis(8));
+        assert!(after <= Duration::from_millis(24));
+        assert!(after.as_millis() >= before.as_millis().min(24));
+
+        interpolator.snapshot_hz = 125;
+        interpolator.push(mt(400), &world(108));
+        let restored = interpolator.interpolation_delay();
+        assert!(restored >= Duration::from_millis(8));
+        assert!(restored <= Duration::from_millis(24));
+    }
+    #[test]
+    fn clock_offset_tracks_rate_change_smoothly() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        interpolator.push(mt(0), &world(100));
+        interpolator.push(mt(8), &world(101));
+        interpolator.push(mt(16), &world(102));
+        let before = interpolator.anchor.unwrap();
+
+        for i in 3_u32..12 {
+            interpolator.push(mt(u64::from(i) * 16), &world(100 + i));
+        }
+        let after = interpolator.anchor.unwrap();
+
+        assert!(after.arrival >= before.arrival);
+        assert!(
+            after
+                .arrival
+                .as_millis()
+                .abs_diff(before.arrival.as_millis())
+                <= 24
+        );
+    }
+
+    #[test]
+    fn clock_offset_is_wrap_safe_and_virtual_ticks_stay_ordered() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        interpolator.push(mt(100), &world(u32::MAX - 2));
+        interpolator.push(mt(150), &world(0));
+        interpolator.push(mt(200), &world(2));
+
+        let anchor = interpolator.anchor.unwrap();
+        let first = tick_time(anchor, u32::MAX - 2);
+        let second = tick_time(anchor, 0);
+        let third = tick_time(anchor, 2);
+        assert!(first.0 <= second.0);
+        assert!(second.0 <= third.0);
+    }
+
+    #[test]
+    fn hard_resync_does_not_reset_last_sample_server_or_reverse_projectiles() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        for tick_offset in 0_u32..2 {
+            let mut snapshot = world(100 + tick_offset);
+            snapshot.projectiles.insert(
+                7,
+                projectile(
+                    7,
+                    qf_math::Vec3::new((tick_offset * 8) as f32, 0.0, 0.0),
+                    qf_math::Vec3::new(1000.0, 0.0, 0.0),
+                ),
+            );
+            interpolator.push(mt(u64::from(tick_offset) * 8), &snapshot);
+        }
+
+        let before = interpolator.sample(mt(16)).unwrap();
+        let before_x = before.projectiles[0].origin.x;
+        let last_before_resync = interpolator.last_sample_server;
+        assert_eq!(last_before_resync, Some(8_000_000));
+
+        let mut resync = world(102);
+        resync.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(16.0, 0.0, 0.0),
+                qf_math::Vec3::new(1000.0, 0.0, 0.0),
+            ),
+        );
+        interpolator.push(mt(600), &resync);
+
+        assert!(
+            interpolator
+                .anchor_candidates
+                .iter()
+                .all(|observation| observation.observed.0 >= Duration::from_millis(100))
+        );
+        assert_eq!(interpolator.anchor_candidates.len(), 1);
+        assert_eq!(
+            interpolator.anchor_candidates.front().unwrap().candidate,
+            Duration::from_millis(584)
+        );
+        assert!(Duration::from_millis(584).as_nanos() > Duration::from_millis(128).as_nanos());
+        assert_eq!(
+            interpolator.anchor.unwrap().arrival,
+            Duration::from_millis(16)
+        );
+        assert_eq!(interpolator.last_sample_server, last_before_resync);
+
+        let mut last_x = before_x;
+        for now_ms in [600_u64, 608, 616, 624, 632] {
+            let presented = interpolator.sample(mt(now_ms)).unwrap();
+            let x = presented.projectiles[0].origin.x;
+            assert!(x >= last_x);
+            last_x = x;
+        }
+    }
+
+    #[test]
+    fn trace_2_anchor_increase_clamps_relative_server_coordinate() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+
+        let mut world39 = world(100);
+        world39.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(31.0, 0.0, 0.0),
+                qf_math::Vec3::new(1000.0, 0.0, 0.0),
+            ),
+        );
+        interpolator.push(mt(0), &world39);
+
+        let mut world40 = world(101);
+        world40.projectiles.insert(
+            7,
+            projectile(
+                7,
+                qf_math::Vec3::new(32.0, 0.0, 0.0),
+                qf_math::Vec3::new(1000.0, 0.0, 0.0),
+            ),
+        );
+        interpolator.push(mt(8), &world40);
+
+        let x39 = interpolator.sample(mt(39)).unwrap().projectiles[0].origin.x;
+        assert_eq!(interpolator.last_sample_server, Some(31_000_000));
+
+        let mut anchor = interpolator.anchor.unwrap();
+        anchor.arrival = Duration::from_millis(2);
+        interpolator.anchor = Some(anchor);
+
+        let x40 = interpolator.sample(mt(40)).unwrap().projectiles[0].origin.x;
+        assert!(x40 >= x39);
+        assert_eq!(interpolator.last_sample_server, Some(31_000_000));
+        assert_eq!(interpolator.last_sample_render, Some(mt(33)));
+    }
+
+    #[test]
+    fn presentation_sample_time_is_monotonic() {
+        let mut interpolator = SnapshotInterpolator::new(20);
+        interpolator.push(mt(100), &world(100));
+        interpolator.push(mt(150), &world(106));
+
+        let _ = interpolator.sample(mt(300)).unwrap();
+        let first_render = interpolator.last_sample_render;
+        let _ = interpolator.sample(mt(200)).unwrap();
+        let second_render = interpolator.last_sample_render;
+
+        assert_eq!(first_render, second_render);
+    }
+
+    #[test]
+    fn loss_increases_tick_gap_delay_and_stays_bounded() {
+        let mut interpolator = SnapshotInterpolator::new(125);
+        interpolator.push(mt(0), &world(100));
+        interpolator.push(mt(16), &world(102));
+        interpolator.push(mt(32), &world(105));
+        let delay = interpolator.interpolation_delay();
+        assert!(delay >= Duration::from_millis(8));
+        assert!(delay <= Duration::from_millis(24));
+        assert!(delay >= Duration::from_millis(8));
+    }
+
+    #[test]
+    fn lower_snapshot_rates_use_twenty_four_millisecond_ceiling() {
+        assert_eq!(
+            SnapshotInterpolator::new(10).interpolation_delay(),
+            Duration::from_millis(24)
+        );
+        assert_eq!(
+            SnapshotInterpolator::new(20).interpolation_delay(),
+            Duration::from_millis(24)
+        );
+    }
+
+    #[test]
+    fn rollover_and_wrap_signed_tick_deltas() {
+        assert_eq!(signed_tick_delta(u32::MAX - 1, 0), 2);
+        assert_eq!(signed_tick_delta(0, u32::MAX - 1), -2);
+        let anchor = InterpolationAnchor {
+            tick: u32::MAX - 1,
+            arrival: Duration::from_millis(100),
+        };
+        assert_eq!(tick_time(anchor, 0), MonoTime(Duration::from_millis(116)));
+    }
     #[test]
     fn history_is_capped_at_eight() {
         let mut interpolator = SnapshotInterpolator::new(20);

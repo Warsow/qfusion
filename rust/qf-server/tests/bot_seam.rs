@@ -260,6 +260,74 @@ fn recipient_queries_and_option_output_close_saved_wall_probe_channels() {
     }
 }
 #[test]
+fn bot_uses_strict_center_los_even_when_wire_hull_peeks_around_cover() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "wire-bot-separation", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.ready = false; g.set_movement_locked(false); }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            if id == 1 {
+                g.set_team(id, 1);
+                g.spawn_at(id, [800.0, 0.0, 24.0], 180.0);
+            } else {
+                g.set_team(id, 0);
+                g.spawn_at(id, [0.0, 0.0, 24.0], 0.0);
+            }
+        }
+        fn on_command(g, id, name, args) {
+            if name == "ready" { this.ready = true; return true; }
+            false
+        }
+        fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", round_state: "round", ready: this.ready, can_shoot: false } }
+    "#;
+    let map = bomb_map(
+        &[point(0.0, 0.0, 24.0)],
+        &[point(800.0, 0.0, 24.0)],
+        point(0.0, 500.0, 24.0),
+        false,
+    );
+    let world =
+        common::SyntheticWorld::with_wall(point(400.0, -100.0, 0.0), point(450.0, 2.0, 180.0));
+    let mut h = Harness::new(test_match(script, &map, &world_models(false), world, 0xA63));
+    h.add_bot(
+        0,
+        "strict-observer",
+        Box::new(RhaiBotHost::compile(OBSERVER_BOT).unwrap()),
+    );
+    h.add_human(1, "partial-peek", Team::Beta);
+    h.tick();
+    h.ticks(4);
+
+    let viewer_roster = h
+        .frame()
+        .roster_views
+        .as_slice()
+        .to_vec()
+        .into_iter()
+        .find(|(slot, _)| slot.as_u8() == 0)
+        .unwrap()
+        .1;
+    let enemy = viewer_roster
+        .iter()
+        .find(|entry| entry.slot.as_u8() == 1)
+        .unwrap();
+    assert!(
+        enemy.pose.is_some(),
+        "the directed wire roster may reveal a genuinely visible hull point"
+    );
+    assert!(
+        matches!(
+            enemy.pose.as_ref().unwrap().inventory,
+            qf_protocol::InventoryWire::Absent
+        ),
+        "a wire peek never authorizes enemy inventory"
+    );
+    assert!(
+        !h.local(0).is_ready,
+        "bot enemy observations remain strict center-eye LOS"
+    );
+}
+#[test]
 fn bot_visible_enemy_observation_respects_static_wall_occlusion() {
     assert!(
         visibility_run(false),

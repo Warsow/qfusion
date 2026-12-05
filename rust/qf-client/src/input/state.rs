@@ -26,6 +26,8 @@ use qf_sim::movement::walk::WalkCommand;
 use winit::event::ElementState;
 use winit::keyboard::KeyCode;
 
+use crate::command::InputContext;
+
 use super::weapon::WeaponInput;
 
 /// Mouse-count conversion to yaw/pitch degrees.
@@ -39,6 +41,18 @@ pub const MIN_SENSITIVITY: f32 = 0.5;
 
 /// Default sensitivity used when construction callers do not provide another value.
 pub const DEFAULT_SENSITIVITY: f32 = 3.0;
+
+/// Maximum elapsed frame time applied to held-arrow look.
+pub const MAX_ARROW_LOOK_ELAPSED_MILLIS: u64 = 64;
+
+/// Maximum held-arrow look elapsed time, in seconds.
+pub const MAX_ARROW_LOOK_ELAPSED_SECONDS: f32 = MAX_ARROW_LOOK_ELAPSED_MILLIS as f32 / 1000.0;
+
+/// Maximum post-stall arrow-look elapsed duration.
+pub const MAX_ARROW_LOOK_ELAPSED: Duration = Duration::from_millis(64);
+
+/// Alias for the maximum post-stall arrow-look interval in seconds.
+pub const MAX_POST_STALL_ARROW_LOOK_SECONDS: f32 = 0.064;
 
 /// Maximum absolute pitch angle, in degrees.
 pub const MAX_PITCH: f32 = 89.0;
@@ -66,6 +80,11 @@ pub struct InputState {
     pub skip_next_motion: bool,
     /// Accumulated mouse motion `(x, y)` awaiting the next frame step.
     pub mouse_delta: [f64; 2],
+    pending_jump_edge: bool,
+    pending_special_edge: bool,
+    observed_jump_held: bool,
+    observed_special_held: bool,
+    input_context: InputContext,
 }
 
 impl InputState {
@@ -85,18 +104,244 @@ impl InputState {
             cursor: [0.0; 2],
             skip_next_motion: false,
             mouse_delta: [0.0; 2],
+            pending_jump_edge: false,
+            pending_special_edge: false,
+            observed_jump_held: false,
+            observed_special_held: false,
+            input_context: InputContext::Game,
         }
     }
 
-    /// Insert or remove a physical key code from [`Self::pressed_keys`].
+    /// Insert or remove a physical key code and retain only one fresh tap edge per press.
+    ///
+    /// Repeated Winit `Pressed` events are ignored once the code is already held. Releasing a
+    /// tapped key preserves its one-shot edge until the session owner explicitly commits it;
+    /// subsequent catch-up ticks use the actual held state instead.
     pub fn update_physical_key(&mut self, code: KeyCode, element_state: ElementState) {
+        if self.input_context != InputContext::Game {
+            if element_state == ElementState::Released {
+                self.pressed_keys.remove(&code);
+            }
+            self.sync_tap_edges();
+            return;
+        }
+
         if element_state == ElementState::Pressed {
-            self.pressed_keys.insert(code);
+            let newly_pressed = self.pressed_keys.insert(code);
+            if newly_pressed && code == KeyCode::Space {
+                self.pending_jump_edge = true;
+            }
         } else {
             self.pressed_keys.remove(&code);
         }
+        self.sync_tap_edges();
+    }
+    fn sync_tap_edges(&mut self) {
+        let jump_held = self.pressed_keys.contains(&KeyCode::Space);
+        if jump_held && !self.observed_jump_held {
+            self.pending_jump_edge = true;
+        }
+        self.observed_jump_held = jump_held;
+
+        if self.right_mouse_down && !self.observed_special_held {
+            self.pending_special_edge = true;
+        }
+        self.observed_special_held = self.right_mouse_down;
     }
 
+    /// Set the physical right-mouse/special held state and latch one fresh tap edge.
+    pub fn set_special_held(&mut self, held: bool) {
+        if self.input_context != InputContext::Game {
+            self.right_mouse_down = false;
+            self.pending_special_edge = false;
+            self.observed_special_held = false;
+            return;
+        }
+        self.right_mouse_down = held;
+        self.sync_tap_edges();
+    }
+
+    /// Non-consumingly peek whether a fresh jump tap should be released once.
+    pub fn peek_jump_edge(&mut self) -> bool {
+        self.sync_tap_edges();
+        self.pending_jump_edge
+    }
+
+    /// Non-consumingly peek whether a fresh special/dash tap should be released once.
+    pub fn peek_special_edge(&mut self) -> bool {
+        self.sync_tap_edges();
+        self.pending_special_edge
+    }
+
+    /// Peek both fresh tap edges without consuming either one.
+    pub fn peek_action_edges(&mut self) -> (bool, bool) {
+        self.sync_tap_edges();
+        (self.pending_jump_edge, self.pending_special_edge)
+    }
+
+    /// Commit a jump tap only after the later session owner accepts the command.
+    pub fn commit_jump_edge(&mut self) {
+        self.pending_jump_edge = false;
+    }
+
+    /// Commit a special/dash tap only after the later session owner accepts the command.
+    pub fn commit_special_edge(&mut self) {
+        self.pending_special_edge = false;
+    }
+
+    /// Commit either accepted fresh tap edge after an accepted command handoff.
+    pub fn commit_action_edges(&mut self, jump: bool, special: bool) {
+        if jump {
+            self.pending_jump_edge = false;
+        }
+        if special {
+            self.pending_special_edge = false;
+        }
+    }
+
+    /// Clear both retained tap edges without changing actual held state.
+    pub fn clear_tap_edges(&mut self) {
+        self.pending_jump_edge = false;
+        self.pending_special_edge = false;
+    }
+
+    pub fn peek_jump_tap_edge(&mut self) -> bool {
+        self.peek_jump_edge()
+    }
+    pub fn commit_jump_tap_edge(&mut self) {
+        self.commit_jump_edge();
+    }
+    pub fn take_jump_tap_edge(&mut self) -> bool {
+        self.take_jump_edge()
+    }
+    pub fn peek_special_tap_edge(&mut self) -> bool {
+        self.peek_special_edge()
+    }
+    pub fn commit_special_tap_edge(&mut self) {
+        self.commit_special_edge();
+    }
+    pub fn take_special_tap_edge(&mut self) -> bool {
+        self.take_special_edge()
+    }
+    pub fn commit_accepted_jump_edge(&mut self) {
+        self.commit_jump_edge();
+    }
+    pub fn commit_accepted_special_edge(&mut self) {
+        self.commit_special_edge();
+    }
+    /// Commit both fresh edges after a successful command handoff.
+    pub fn commit_accepted_action_edges(&mut self, jump: bool, special: bool) {
+        self.commit_action_edges(jump, special);
+    }
+
+    /// Consume and return a retained jump tap edge explicitly.
+    pub fn take_jump_tap(&mut self) -> bool {
+        self.take_jump_edge()
+    }
+
+    /// Consume and return a retained special/dash tap edge explicitly.
+    pub fn take_special_tap(&mut self) -> bool {
+        self.take_special_edge()
+    }
+    /// Consume and return a jump tap edge explicitly.
+    pub fn take_jump_edge(&mut self) -> bool {
+        self.sync_tap_edges();
+        std::mem::take(&mut self.pending_jump_edge)
+    }
+
+    /// Consume and return a special/dash tap edge explicitly.
+    pub fn take_special_edge(&mut self) -> bool {
+        self.sync_tap_edges();
+        std::mem::take(&mut self.pending_special_edge)
+    }
+
+    /// Return the current jump edge without consumption.
+    pub fn jump_edge_pending(&self) -> bool {
+        self.pending_jump_edge
+    }
+
+    /// Return the current special/dash edge without consumption.
+    pub fn special_edge_pending(&self) -> bool {
+        self.pending_special_edge
+    }
+
+    /// Short aliases for explicit jump-edge peek/commit.
+    pub fn peek_jump_tap(&mut self) -> bool {
+        self.peek_jump_edge()
+    }
+    pub fn commit_jump_tap(&mut self) {
+        self.commit_jump_edge();
+    }
+    pub fn consume_jump_edge(&mut self) -> bool {
+        self.take_jump_edge()
+    }
+
+    /// Short aliases for explicit special-edge peek/commit.
+    pub fn peek_special_tap(&mut self) -> bool {
+        self.peek_special_edge()
+    }
+    pub fn commit_special_tap(&mut self) {
+        self.commit_special_edge();
+    }
+    pub fn consume_special_edge(&mut self) -> bool {
+        self.take_special_edge()
+    }
+
+    /// Alternate plain-name aliases for owner-side edge coordination.
+    pub fn peek_jump(&mut self) -> bool {
+        self.peek_jump_edge()
+    }
+    pub fn commit_jump(&mut self) {
+        self.commit_jump_edge()
+    }
+    pub fn peek_special(&mut self) -> bool {
+        self.peek_special_edge()
+    }
+    pub fn commit_special(&mut self) {
+        self.commit_special_edge()
+    }
+
+    /// Set the active input context and fully neutralize gameplay state on UI/editor transitions.
+    pub fn set_input_context(&mut self, context: InputContext) {
+        if context != InputContext::Game || self.input_context != context {
+            self.clear_gameplay_inputs();
+        }
+        self.input_context = context;
+    }
+
+    /// Enable or disable gameplay input for UI modes.
+    pub fn set_gameplay_context(&mut self, enabled: bool) {
+        if enabled {
+            self.set_input_context(InputContext::Game);
+        } else {
+            self.set_input_context(InputContext::Menu);
+        }
+    }
+
+    /// Fully clear gameplay input when entering a menu.
+    pub fn on_menu_transition(&mut self) {
+        self.set_input_context(InputContext::Menu);
+    }
+
+    /// Fully clear gameplay input when entering the HUD editor or console.
+    pub fn on_editor_transition(&mut self) {
+        self.set_input_context(InputContext::HudEditor);
+    }
+
+    /// Fully clear gameplay input for a UI-active transition.
+    pub fn on_ui_transition(&mut self, ui_active: bool) {
+        if ui_active {
+            self.on_menu_transition();
+        } else {
+            self.set_input_context(InputContext::Game);
+        }
+    }
+
+    /// Fully clear gameplay input when entering a generation/respawn/round transition.
+    pub fn on_generation_transition(&mut self) {
+        self.clear_gameplay_inputs();
+        self.set_grab_state(false);
+    }
     /// Return `-1`, `0`, or `1` for a positive/negative physical-key axis pair.
     ///
     /// The positive key contributes `1` and the negative key contributes `-1`.
@@ -138,26 +383,30 @@ impl InputState {
         self.mouse_delta[1] += delta.1;
     }
 
-    /// Change grab state and reset gameplay-sensitive pending input.
+    /// Change grab state and fully reset gameplay-sensitive pending input on transitions.
     ///
-    /// Releasing the grab clears weapon fire/selection/cycle and pending mouse motion.  Every
-    /// grab-state change sets [`Self::skip_next_motion`] to the new grabbed value, avoiding
-    /// large cursor jumps after the host acquires or releases grab.
+    /// Every grab-state change discards held gameplay keys, both tap edges, weapon state, mouse
+    /// motion, and cursor jumps.  A repeated same-state call retains the already-neutral state.
     pub fn set_grab_state(&mut self, grabbed: bool) {
-        self.mouse_grabbed = grabbed;
-        if !grabbed {
-            self.weapon_input.clear();
+        if self.mouse_grabbed != grabbed || !grabbed {
+            self.clear_gameplay_inputs();
         }
+        self.mouse_grabbed = grabbed;
         self.skip_next_motion = grabbed;
         self.mouse_delta = [0.0; 2];
     }
 
-    /// Clear held gameplay keys, right mouse, weapon input, and mouse delta.
+    /// Clear held gameplay keys, right mouse, weapon input, both tap edges, and mouse delta.
     pub fn clear_gameplay_inputs(&mut self) {
         self.pressed_keys.clear();
         self.right_mouse_down = false;
         self.weapon_input.clear();
         self.mouse_delta = [0.0; 2];
+        self.pending_jump_edge = false;
+        self.pending_special_edge = false;
+        self.observed_jump_held = false;
+        self.observed_special_held = false;
+        self.skip_next_motion = true;
     }
 
     /// Clear gameplay inputs and release mouse grab after a window focus loss.
@@ -165,7 +414,6 @@ impl InputState {
         self.clear_gameplay_inputs();
         self.set_grab_state(false);
     }
-
     /// Adjust sensitivity by `delta`, enforcing [`MIN_SENSITIVITY`] as the lower bound.
     ///
     /// The method returns the effective sensitivity.  There is no upper clamp.
@@ -195,48 +443,68 @@ impl InputState {
         is_walking: bool,
         in_game: bool,
     ) -> WalkCommand {
-        let look_speed = 90.0 * elapsed.as_secs_f32();
+        let gameplay_allowed = in_game && self.input_context == InputContext::Game;
+        if !gameplay_allowed {
+            self.clear_gameplay_inputs();
+        } else {
+            self.sync_tap_edges();
+        }
+
         let mut view_angles = self.view_angles;
-        view_angles[0] += self.key_axis(KeyCode::ArrowUp, KeyCode::ArrowDown) * look_speed;
-        view_angles[1] += self.key_axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * look_speed;
-
         let [dx, dy] = std::mem::take(&mut self.mouse_delta);
-        let sensitivity_scale = if zoom_time > 0 {
-            qf_render::camera::zoomed_fov(self.fov, qf_sim::movement::pmove::ZOOM_TIME) / self.fov
-        } else {
-            1.0
-        };
-        let degrees = DEGREES_PER_COUNT * self.sensitivity * sensitivity_scale;
-        view_angles[1] -= dx as f32 * degrees;
-        view_angles[0] = (view_angles[0] - dy as f32 * degrees).clamp(-MAX_PITCH, MAX_PITCH);
 
-        let up = if is_walking {
-            self.key_axis(KeyCode::Space, KeyCode::KeyC)
+        if gameplay_allowed {
+            let elapsed_seconds = elapsed.as_secs_f32().min(MAX_ARROW_LOOK_ELAPSED_SECONDS);
+            let look_speed = 90.0 * elapsed_seconds;
+            view_angles[0] += self.key_axis(KeyCode::ArrowUp, KeyCode::ArrowDown) * look_speed;
+            view_angles[1] += self.key_axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * look_speed;
+
+            let sensitivity_scale = if zoom_time > 0 {
+                qf_render::camera::zoomed_fov(self.fov, qf_sim::movement::pmove::ZOOM_TIME)
+                    / self.fov
+            } else {
+                1.0
+            };
+            let degrees = DEGREES_PER_COUNT * self.sensitivity * sensitivity_scale;
+            view_angles[1] -= dx as f32 * degrees;
+            view_angles[0] = (view_angles[0] - dy as f32 * degrees).clamp(-MAX_PITCH, MAX_PITCH);
+        }
+
+        let crouch_held = self.pressed_keys.contains(&KeyCode::KeyC);
+        let jump_axis = self.key_axis(KeyCode::Space, KeyCode::KeyC);
+        let fresh_jump_edge =
+            gameplay_allowed && self.pending_jump_edge && !crouch_held && jump_axis >= 0.0;
+
+        let up = if gameplay_allowed {
+            if is_walking {
+                if fresh_jump_edge { 1.0 } else { jump_axis }
+            } else {
+                let held_vertical = jump_axis + self.key_axis(KeyCode::KeyR, KeyCode::KeyF);
+                (held_vertical + if fresh_jump_edge { 1.0 } else { 0.0 }).clamp(-1.0, 1.0)
+            }
         } else {
-            (self.key_axis(KeyCode::Space, KeyCode::KeyC)
-                + self.key_axis(KeyCode::KeyR, KeyCode::KeyF))
-            .clamp(-1.0, 1.0)
+            0.0
         };
+
         let command = WalkCommand {
-            forward: if in_game {
+            forward: if gameplay_allowed {
                 self.key_axis(KeyCode::KeyW, KeyCode::KeyS)
             } else {
                 0.0
             },
-            right: if in_game {
+            right: if gameplay_allowed {
                 self.key_axis(KeyCode::KeyD, KeyCode::KeyA)
             } else {
                 0.0
             },
-            up: if in_game { up } else { 0.0 },
-            special: in_game && self.right_mouse_down,
-            zoom: in_game && self.shift_held(),
+            up,
+            special: gameplay_allowed && (self.pending_special_edge || self.right_mouse_down),
+            zoom: gameplay_allowed && self.shift_held(),
             view_angles: qf_math::ViewAngles::from_array(view_angles),
         };
         self.view_angles = view_angles;
         command
     }
-
     /// Merge a simulation view with client look state after a simulation step.
     ///
     /// Explicit teleports or gametype respawns (`rewritten`) replace the client view with
@@ -278,6 +546,7 @@ mod tests {
         state.pressed_keys.insert(KeyCode::Space);
         let command = state.step_frame_input(Duration::ZERO, 0, false, true);
         assert_eq!(command.up, 1.0);
+        state.commit_jump_edge();
         state.pressed_keys.clear();
         state.pressed_keys.insert(KeyCode::KeyC);
         let command = state.step_frame_input(Duration::ZERO, 0, false, true);
@@ -336,5 +605,177 @@ mod tests {
         assert_eq!(command.forward, 1.0);
         assert_eq!(command.right, -1.0);
         assert_eq!(state.adjust_sensitivity(-5.0), MIN_SENSITIVITY);
+    }
+    #[test]
+    fn jump_tap_survives_between_frames_until_commit() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        assert!(state.peek_jump_edge());
+
+        let first = state.step_frame_input(Duration::from_millis(16), 0, true, true);
+        assert_eq!(first.up, 1.0);
+
+        state.update_physical_key(KeyCode::Space, ElementState::Released);
+        let released = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(released.up, 1.0);
+
+        state.commit_jump_edge();
+        let consumed = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(consumed.up, 0.0);
+        assert!(!state.jump_edge_pending());
+    }
+
+    #[test]
+    fn zero_tick_failed_handoff_keeps_one_fresh_edge() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+
+        let attempted = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(attempted.up, 1.0);
+        assert!(state.peek_jump_edge());
+
+        let retried = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(retried.up, 1.0);
+        assert!(state.peek_jump_edge());
+
+        state.commit_jump_edge();
+        state.update_physical_key(KeyCode::Space, ElementState::Released);
+        assert_eq!(
+            state.step_frame_input(Duration::ZERO, 0, true, true).up,
+            0.0
+        );
+    }
+
+    #[test]
+    fn held_jump_and_special_remain_true_over_multiple_catchup_ticks() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        state.set_special_held(true);
+
+        assert_eq!(
+            state.step_frame_input(Duration::ZERO, 0, true, true).up,
+            1.0
+        );
+        assert!(
+            state
+                .step_frame_input(Duration::ZERO, 0, true, true)
+                .special
+        );
+        state.commit_action_edges(true, true);
+
+        for _ in 0..3 {
+            let catchup = state.step_frame_input(Duration::ZERO, 0, true, true);
+            assert_eq!(catchup.up, 1.0);
+            assert!(catchup.special);
+        }
+
+        state.update_physical_key(KeyCode::Space, ElementState::Released);
+        state.set_special_held(false);
+        let released = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(released.up, 0.0);
+        assert!(!released.special);
+    }
+
+    #[test]
+    fn key_repeat_does_not_create_new_jump_or_special_edges() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        state.set_special_held(true);
+
+        assert!(state.peek_jump_edge());
+        assert!(state.peek_special_edge());
+        state.commit_action_edges(true, true);
+
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        state.set_special_held(true);
+        assert!(!state.peek_jump_edge());
+        assert!(!state.peek_special_edge());
+    }
+
+    #[test]
+    fn special_tap_is_one_shot_across_release() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.set_special_held(true);
+        assert!(state.peek_special_edge());
+
+        let first = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert!(first.special);
+
+        state.set_special_held(false);
+        let released = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert!(released.special);
+
+        state.commit_special_edge();
+        assert!(
+            !state
+                .step_frame_input(Duration::ZERO, 0, true, true)
+                .special
+        );
+    }
+
+    #[test]
+    fn focus_menu_editor_and_generation_clear_pending_and_held_input() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+        state.set_special_held(true);
+        state.on_focus_lost();
+        assert!(state.pressed_keys.is_empty());
+        assert!(!state.right_mouse_down);
+        assert!(!state.jump_edge_pending());
+        assert!(!state.special_edge_pending());
+
+        state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+        state.on_menu_transition();
+        assert!(state.pressed_keys.is_empty());
+        let menu = state.step_frame_input(Duration::from_millis(10), 0, true, true);
+        assert_eq!((menu.forward, menu.right, menu.up), (0.0, 0.0, 0.0));
+        assert!(!menu.special);
+        assert!(!menu.zoom);
+
+        state.on_editor_transition();
+        state.update_physical_key(KeyCode::KeyD, ElementState::Pressed);
+        let editor = state.step_frame_input(Duration::ZERO, 0, false, false);
+        assert_eq!((editor.forward, editor.right, editor.up), (0.0, 0.0, 0.0));
+
+        state.on_generation_transition();
+        assert!(state.pressed_keys.is_empty());
+        assert!(!state.mouse_grabbed);
+        assert!(!state.jump_edge_pending());
+        assert!(!state.special_edge_pending());
+    }
+
+    #[test]
+    fn held_movement_zoom_noclip_and_look_are_preserved() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+        state.update_physical_key(KeyCode::KeyD, ElementState::Pressed);
+        state.update_physical_key(KeyCode::ShiftLeft, ElementState::Pressed);
+        state.update_physical_key(KeyCode::KeyR, ElementState::Pressed);
+        state.update_physical_key(KeyCode::ArrowRight, ElementState::Pressed);
+
+        let walking = state.step_frame_input(Duration::from_millis(10), 1, true, true);
+        assert_eq!(walking.forward, 1.0);
+        assert_eq!(walking.right, 1.0);
+        assert!(walking.zoom);
+        assert!((walking.view_angles.to_array()[1] - 0.9).abs() < 0.0001);
+
+        let noclip = state.step_frame_input(Duration::ZERO, 0, false, true);
+        assert_eq!(noclip.up, 1.0);
+    }
+
+    #[test]
+    fn long_stall_caps_arrow_look_but_mouse_and_pitch_rules_remain_bounded() {
+        let mut state = InputState::new([80.0, 0.0, 0.0], 3.0, 100.0);
+        state.update_physical_key(KeyCode::ArrowUp, ElementState::Pressed);
+        let command = state.step_frame_input(Duration::from_secs(10), 0, true, true);
+        assert!((command.view_angles.to_array()[0] - 85.76).abs() < 0.001);
+
+        state.pressed_keys.clear();
+        state.view_angles = [80.0, 0.0, 0.0];
+        state.mouse_delta = [0.0, 3000.0];
+        let mouse = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(mouse.view_angles.to_array()[0], -89.0);
     }
 }

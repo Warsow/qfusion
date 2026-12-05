@@ -788,18 +788,29 @@ pub(crate) fn write_trigger_event(
     value: &TriggerEvent,
 ) -> Result<(), ProtocolError> {
     match value {
-        TriggerEvent::JumpPad { entity, velocity } => {
+        TriggerEvent::JumpPad {
+            entity,
+            actor,
+            origin,
+            velocity,
+        } => {
             w.write_u8(0)?;
             write_usize_u32(w, *entity, "trigger.entity")?;
+            write_option_u8_slot(w, *actor)?;
+            write_vec3(w, origin)?;
             write_vec3(w, velocity)
         }
         TriggerEvent::Teleport {
             entity,
+            actor,
+            origin,
             destination,
             velocity,
         } => {
             w.write_u8(1)?;
             write_usize_u32(w, *entity, "trigger.entity")?;
+            write_option_u8_slot(w, *actor)?;
+            write_vec3(w, origin)?;
             write_vec3(w, &destination.origin)?;
             write_vec3(w, &destination.angles)?;
             write_vec3(w, velocity)
@@ -868,16 +879,25 @@ pub(crate) fn read_trigger_event(r: &mut WireReader<'_>) -> Result<TriggerEvent,
     match r.read_u8()? {
         0 => Ok(TriggerEvent::JumpPad {
             entity: read_usize_u32(r)?,
+            actor: read_option_u8_slot(r)?,
+            origin: read_vec3(r)?,
             velocity: read_vec3(r)?,
         }),
         1 => {
             let entity = read_usize_u32(r)?;
+            let actor = read_option_u8_slot(r)?;
             let origin = read_vec3(r)?;
+            let destination_origin = read_vec3(r)?;
             let angles = read_vec3(r)?;
             let velocity = read_vec3(r)?;
             Ok(TriggerEvent::Teleport {
                 entity,
-                destination: Destination { origin, angles },
+                actor,
+                origin,
+                destination: Destination {
+                    origin: destination_origin,
+                    angles,
+                },
                 velocity,
             })
         }

@@ -41,6 +41,10 @@ pub enum TriggerEvent {
     JumpPad {
         /// Stable lump index of the jump pad.
         entity: usize,
+        /// Engine slot of the actor, or None when the simulation has no slot identity.
+        actor: Option<u8>,
+        /// Actor's true world origin at the trigger touch.
+        origin: Vec3,
         /// Velocity to apply after the touch.
         velocity: Vec3,
     },
@@ -48,6 +52,10 @@ pub enum TriggerEvent {
     Teleport {
         /// Stable lump index of the teleporter.
         entity: usize,
+        /// Engine slot of the actor, or None when the simulation has no slot identity.
+        actor: Option<u8>,
+        /// Actor's true world origin immediately before teleporting.
+        origin: Vec3,
         /// Destination origin and view angles.
         destination: Destination,
         /// Velocity that remains after teleport processing.

@@ -274,12 +274,14 @@ impl FixedTickAccumulator {
 pub struct SessionEvents {
     /// Number of fixed simulation ticks represented by this step.
     pub ticks: usize,
-    /// Trigger events encountered during the represented ticks.
+    /// Recipient-filtered authoritative trigger events with their authorized actor origins.
     pub triggers: Vec<TriggerEvent>,
     /// Weapon simulation events encountered during the represented ticks.
     pub weapons: Vec<WeaponEvent>,
     /// Predicted-movement events for the local player.
     pub movement: Vec<qf_sim::movement::pmove::PredictedEvent>,
+    /// Authorized authoritative movement events attributed to remote or local actors.
+    pub attributed_movement: Vec<AttributedMovementEvent>,
     /// Pickup visibility changes as `(pickup slot, visible)` pairs.
     pub visibility: Vec<(usize, bool)>,
     /// Detailed pickup state changes, such as pick-up or respawn.
@@ -301,6 +303,51 @@ pub struct KillFeedEntry {
     pub weapon: WeaponId,
 }
 
+/// One nonspatial roster record. It carries no pose, inventory, or other spatial authorization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRosterEntry {
+    /// Zero-based server player slot.
+    pub slot: usize,
+    /// Replicated display name, or a stable slot label when the server omitted it.
+    pub name: String,
+    /// Authoritative team.
+    pub team: Team,
+    /// Whether the player is alive.
+    pub alive: bool,
+    /// Whether the player is ready in the lobby.
+    pub ready: bool,
+    /// Whether the slot is controlled by a bot.
+    pub is_bot: bool,
+    /// Whether the player carries the objective.
+    pub is_carrier: bool,
+    /// Whether this entry represents the local player.
+    pub is_local: bool,
+}
+
+/// Actor-attributed movement presentation with an authorized source position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttributedMovementEvent {
+    /// Zero-based host slot of the actor.
+    pub actor: usize,
+    /// Authoritative movement event.
+    pub kind: qf_sim::movement::pmove::PredictedEvent,
+    /// Actor origin supplied by the authorized wire event.
+    pub origin: Vec3,
+}
+
+/// Recipient-filtered actual damage feedback from the authority.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CombatFeedback {
+    /// Damage applied to the local recipient.
+    VictimDamage { victim: usize, applied_damage: f32 },
+    /// Damage applied to a victim by the local recipient.
+    HitConfirm {
+        attacker: usize,
+        victim: usize,
+        applied_damage: f32,
+    },
+}
+
 /// Events and queued presentation effects produced by one session step.
 #[derive(Debug, Default)]
 pub struct SessionStepOutput {
@@ -316,6 +363,14 @@ pub struct SessionStepOutput {
     pub explosions: Vec<Vec3>,
     /// Kill-feed entries produced during the step.
     pub kills: Vec<KillFeedEntry>,
+    /// Recipient-filtered actual damage/hit feedback.
+    pub combat_feedback: Vec<CombatFeedback>,
+    /// Latest authoritative nonspatial roster metadata, including pose-redacted players.
+    pub roster: Vec<SessionRosterEntry>,
+    /// One-shot movement edges whose command reached the UDP socket.
+    pub committed_action_edges: (bool, bool),
+    /// Whether a role/team/alive transition requires neutralizing pending UI input.
+    pub input_reset: bool,
     /// Script announcement strings produced during the step.
     pub announcements: Vec<String>,
 }
@@ -426,15 +481,32 @@ pub struct SessionSnapshot {
     pub loadout: Option<Loadout>,
 }
 
-/// A movement and weapon-input bundle associated with a session step.
+/// Frame input projected into fresh and catch-up fixed ticks.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionInput {
-    /// Movement, button, and view-angle command for the step.
+    /// First-tick movement, including any pending jump/dash tap.
     pub walk: WalkCommand,
-    /// Weapon input intended for the first fixed tick.
-    pub weapon_first_tick: PlayerInput,
-    /// Firing permission associated with the input state.
-    pub can_shoot: bool,
+    /// Physical held movement used by later catch-up ticks.
+    pub held_walk: WalkCommand,
+    /// Pending F3 jump and dash edges, committed only after socket handoff.
+    pub action_edges: (bool, bool),
+    /// Actual physical fire-button level, excluding a released tap latch.
+    pub fire_held: Option<bool>,
+    /// Non-consuming weapon input used only for zero-tick presentation preview.
+    pub preview_weapon: PlayerInput,
+}
+
+impl SessionInput {
+    /// Adapts a legacy combined walk command with no explicit tap metadata.
+    pub fn from_walk(walk: WalkCommand) -> Self {
+        Self {
+            walk,
+            held_walk: walk,
+            action_edges: (false, false),
+            fire_held: None,
+            preview_weapon: PlayerInput::default(),
+        }
+    }
 }
 
 #[cfg(test)]

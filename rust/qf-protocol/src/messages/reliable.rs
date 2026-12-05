@@ -3,11 +3,15 @@ use std::num::NonZeroU32;
 use qf_math::Vec3;
 use qf_sim::combat::{PickupEvent, WeaponEvent, WeaponId};
 use qf_sim::entities::TriggerEvent;
+use qf_sim::movement::pmove::{PmEvent, PredictedEvent};
 use qf_sim::sound::SoundEvent;
 
 use crate::codec::{WireReader, WireWriter};
 use crate::sim_codec;
-use crate::types::{MAX_RELIABLE_MESSAGE, ProtocolError, SlotId, SpawnCount};
+use crate::types::{
+    MAX_RELIABLE_EVENT_BATCH_BYTES, MAX_RELIABLE_EVENTS_PER_TICK, MAX_RELIABLE_MESSAGE,
+    ProtocolError, ReliableClass, SlotId, SpawnCount,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TeamChoiceWire {
@@ -89,6 +93,149 @@ pub enum NetGameEvent {
     Announcement {
         text: String,
     },
+    /// A player movement event with an explicitly authorized world-space actor origin.
+    Pmove {
+        actor: SlotId,
+        kind: PredictedEvent,
+        origin: Vec3,
+    },
+    /// Actual applied damage, delivered only on the victim's feedback channel.
+    VictimDamage {
+        victim: SlotId,
+        applied_damage: f32,
+    },
+    /// Actual applied damage confirmation, delivered only on the attacker's channel.
+    HitConfirm {
+        attacker: SlotId,
+        victim: SlotId,
+        applied_damage: f32,
+    },
+}
+
+impl NetGameEvent {
+    /// Builds a movement event. The caller must only supply an origin authorized for its recipient.
+    pub fn attributed_pmove(actor: SlotId, kind: PredictedEvent, origin: Vec3) -> Self {
+        Self::Pmove {
+            actor,
+            kind,
+            origin,
+        }
+    }
+
+    /// Builds a movement event only when this recipient may observe the actor pose.
+    pub fn attributed_pmove_for_recipient(
+        actor: SlotId,
+        kind: PredictedEvent,
+        origin: Vec3,
+        actor_pose_is_authorized: bool,
+    ) -> Option<Self> {
+        actor_pose_is_authorized.then(|| Self::attributed_pmove(actor, kind, origin))
+    }
+
+    /// Includes a spatial trigger only for recipients authorized to observe its attributed actor.
+    /// Unknown actors are omitted rather than assigned to a listener or another player.
+    pub fn trigger_for_recipient(
+        event: TriggerEvent,
+        actor_pose_is_authorized: bool,
+    ) -> Option<Self> {
+        let spatial_actor = match &event {
+            TriggerEvent::JumpPad { actor, .. } | TriggerEvent::Teleport { actor, .. } => {
+                Some(*actor)
+            }
+            _ => None,
+        };
+        match spatial_actor {
+            None => Some(Self::Trigger(event)),
+            Some(Some(_)) if actor_pose_is_authorized => Some(Self::Trigger(event)),
+            Some(_) => None,
+        }
+    }
+
+    /// Builds victim-only feedback from damage actually applied by authority, never requested damage.
+    pub fn victim_damage_feedback(
+        victim: SlotId,
+        applied_damage: f32,
+    ) -> Result<Self, ProtocolError> {
+        validate_applied_damage(applied_damage)?;
+        Ok(Self::VictimDamage {
+            victim,
+            applied_damage,
+        })
+    }
+
+    /// Builds attacker-only confirmation from the amount actually applied by authority.
+    pub fn hit_confirmation(
+        attacker: SlotId,
+        victim: SlotId,
+        applied_damage: f32,
+    ) -> Result<Self, ProtocolError> {
+        validate_applied_damage(applied_damage)?;
+        Ok(Self::HitConfirm {
+            attacker,
+            victim,
+            applied_damage,
+        })
+    }
+
+    /// Creates victim feedback only for the victim's own reliable channel.
+    pub fn victim_damage_for_recipient(
+        recipient: SlotId,
+        victim: SlotId,
+        applied_damage: f32,
+    ) -> Result<Option<Self>, ProtocolError> {
+        validate_applied_damage(applied_damage)?;
+        Ok((recipient == victim).then_some(Self::VictimDamage {
+            victim,
+            applied_damage,
+        }))
+    }
+
+    /// Creates hit confirmation only for the attacker's reliable channel.
+    pub fn hit_confirmation_for_recipient(
+        recipient: SlotId,
+        attacker: SlotId,
+        victim: SlotId,
+        applied_damage: f32,
+    ) -> Result<Option<Self>, ProtocolError> {
+        validate_applied_damage(applied_damage)?;
+        Ok((recipient == attacker).then_some(Self::HitConfirm {
+            attacker,
+            victim,
+            applied_damage,
+        }))
+    }
+
+    /// Conservative admission class: only presentation events are cosmetic; unknown/stateful event types remain critical.
+    pub fn reliability_class(&self) -> ReliableClass {
+        match self {
+            Self::Pmove { .. } | Self::Explosion { .. } => ReliableClass::Cosmetic,
+            Self::Sound(SoundEvent::Play { .. }) => ReliableClass::Cosmetic,
+            Self::Sound(SoundEvent::LoopStart { .. } | SoundEvent::LoopStop { .. }) => {
+                ReliableClass::Critical
+            }
+            Self::Weapon(
+                WeaponEvent::Fired { .. }
+                | WeaponEvent::Tracer { .. }
+                | WeaponEvent::Projectile { .. }
+                | WeaponEvent::Impact { .. },
+            ) => ReliableClass::Cosmetic,
+            Self::Trigger(_)
+            | Self::Pickup { .. }
+            | Self::KillFeed { .. }
+            | Self::Announcement { .. }
+            | Self::VictimDamage { .. }
+            | Self::HitConfirm { .. }
+            | Self::Weapon(WeaponEvent::Damage { .. }) => ReliableClass::Critical,
+        }
+    }
+}
+
+fn validate_applied_damage(value: f32) -> Result<(), ProtocolError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(invalid("damage_feedback.applied_damage"))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -399,6 +546,37 @@ fn write_net_event(w: &mut WireWriter<'_>, event: &NetGameEvent) -> Result<(), P
             w.write_u8(6)?;
             w.write_str(text)
         }
+        NetGameEvent::Pmove {
+            actor,
+            kind,
+            origin,
+        } => {
+            w.write_u8(7)?;
+            w.write_u8(actor.as_u8())?;
+            w.write_u8(kind.event as u8)?;
+            w.write_i32(kind.parameter)?;
+            sim_codec::write_vec3(w, origin)
+        }
+        NetGameEvent::VictimDamage {
+            victim,
+            applied_damage,
+        } => {
+            validate_applied_damage(*applied_damage)?;
+            w.write_u8(8)?;
+            w.write_u8(victim.as_u8())?;
+            w.write_f32(*applied_damage, "damage_feedback.applied_damage")
+        }
+        NetGameEvent::HitConfirm {
+            attacker,
+            victim,
+            applied_damage,
+        } => {
+            validate_applied_damage(*applied_damage)?;
+            w.write_u8(9)?;
+            w.write_u8(attacker.as_u8())?;
+            w.write_u8(victim.as_u8())?;
+            w.write_f32(*applied_damage, "damage_feedback.applied_damage")
+        }
     }
 }
 
@@ -431,7 +609,111 @@ fn read_net_event(r: &mut WireReader<'_>) -> Result<NetGameEvent, ProtocolError>
         6 => Ok(NetGameEvent::Announcement {
             text: r.read_str()?.to_owned(),
         }),
+        7 => Ok(NetGameEvent::Pmove {
+            actor: SlotId::new(r.read_u8()?)?,
+            kind: PredictedEvent {
+                event: match r.read_u8()? {
+                    9 => PmEvent::Dash,
+                    10 => PmEvent::WallJump,
+                    11 => PmEvent::WallJumpFailed,
+                    12 => PmEvent::DoubleJump,
+                    13 => PmEvent::Jump,
+                    14 => PmEvent::JumpPad,
+                    15 => PmEvent::Fall,
+                    _ => return Err(invalid("pmove.event")),
+                },
+                parameter: r.read_i32()?,
+            },
+            origin: sim_codec::read_vec3(r)?,
+        }),
+        8 => {
+            let victim = SlotId::new(r.read_u8()?)?;
+            let applied_damage = r.read_f32("damage_feedback.applied_damage")?;
+            validate_applied_damage(applied_damage)?;
+            Ok(NetGameEvent::VictimDamage {
+                victim,
+                applied_damage,
+            })
+        }
+        9 => {
+            let attacker = SlotId::new(r.read_u8()?)?;
+            let victim = SlotId::new(r.read_u8()?)?;
+            let applied_damage = r.read_f32("damage_feedback.applied_damage")?;
+            validate_applied_damage(applied_damage)?;
+            Ok(NetGameEvent::HitConfirm {
+                attacker,
+                victim,
+                applied_damage,
+            })
+        }
         _ => Err(invalid("net_game_event")),
+    }
+}
+
+/// Packs one server tick into class-homogeneous, single-chunk reliable event messages.
+/// Event order and tick identity are preserved. No event is silently omitted: oversized or
+/// excessive input returns an error, and callers must separately handle admission backpressure.
+pub fn split_events_for_reliable(
+    server_tick: u32,
+    events: Vec<NetGameEvent>,
+) -> Result<Vec<S2CReliable>, ProtocolError> {
+    if events.len() > MAX_RELIABLE_EVENTS_PER_TICK {
+        return Err(invalid("events.count"));
+    }
+
+    let mut scratch = vec![0_u8; MAX_RELIABLE_MESSAGE];
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_size = 7_usize;
+    let mut current_class = None;
+
+    for event in events {
+        let event_class = event.reliability_class();
+        let event_size = {
+            let mut writer = WireWriter::new(&mut scratch);
+            write_net_event(&mut writer, &event)?;
+            writer.position()
+        };
+        if event_size + 7 > MAX_RELIABLE_EVENT_BATCH_BYTES {
+            return Err(invalid("events.event_too_large"));
+        }
+        if !current.is_empty()
+            && (current_class != Some(event_class)
+                || current_size + event_size > MAX_RELIABLE_EVENT_BATCH_BYTES)
+        {
+            batches.push(S2CReliable::Events {
+                server_tick,
+                events: std::mem::take(&mut current),
+            });
+            current_size = 7;
+        }
+        current_size += event_size;
+        current_class = Some(event_class);
+        current.push(event);
+    }
+    if !current.is_empty() {
+        batches.push(S2CReliable::Events {
+            server_tick,
+            events: current,
+        });
+    }
+    Ok(batches)
+}
+
+impl S2CReliable {
+    /// Conservative queue class for this message; mixed event batches are critical.
+    pub fn reliability_class(&self) -> ReliableClass {
+        match self {
+            Self::Events { events, .. }
+                if !events.is_empty()
+                    && events
+                        .iter()
+                        .all(|event| event.reliability_class() == ReliableClass::Cosmetic) =>
+            {
+                ReliableClass::Cosmetic
+            }
+            _ => ReliableClass::Critical,
+        }
     }
 }
 

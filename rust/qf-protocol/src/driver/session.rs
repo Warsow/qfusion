@@ -13,7 +13,8 @@ use crate::messages::{
     encode_snapshot, encode_usercmd_batch,
 };
 use crate::types::{
-    HEADER_LEN, MAX_DATAGRAM, MAX_PAYLOAD, MonoTime, ProtocolError, SessionToken, update_ack_window,
+    HEADER_LEN, MAX_DATAGRAM, MAX_PAYLOAD, MAX_RELIABLE_CHUNK_DATA, MonoTime, ProtocolError,
+    ReliableAdmission, ReliableClass, SessionToken, update_ack_window,
 };
 
 const SESSION_OVERHEAD: usize = 11;
@@ -118,6 +119,25 @@ impl<Out: ReliableDirectionPair<In>, In: ReliableWire> SessionEndpoint<Out, In> 
     pub fn queue_reliable(&mut self, message: &Out) -> Result<(), ProtocolError> {
         self.channel.queue(message)
     }
+
+    /// Attempts bounded admission with reserved capacity for critical reliable messages.
+    /// Backpressure means the message was not queued and must be retained, retried, aggregated,
+    /// or explicitly discarded by the caller according to its class.
+    pub fn queue_reliable_with_class(
+        &mut self,
+        message: &Out,
+        class: ReliableClass,
+    ) -> Result<ReliableAdmission, ProtocolError> {
+        self.channel.queue_with_class(message, class)
+    }
+
+    /// Convenience path for explicitly coalescible presentation-only messages.
+    pub fn queue_cosmetic_reliable(
+        &mut self,
+        message: &Out,
+    ) -> Result<ReliableAdmission, ProtocolError> {
+        self.channel.queue_cosmetic(message)
+    }
     pub fn handle_datagram(
         &mut self,
         now: MonoTime,
@@ -156,7 +176,7 @@ impl<Out: ReliableDirectionPair<In>, In: ReliableWire> SessionEndpoint<Out, In> 
             let chunk_count = reader.read_u16()?;
             let total_len = reader.read_u32()?;
             let chunk_len = usize::from(reader.read_u16()?);
-            if chunk_len > 900 {
+            if chunk_len > MAX_RELIABLE_CHUNK_DATA {
                 return Err(ProtocolError::InvalidField("session.chunk_length"));
             }
             chunks.push(ReliableChunk {

@@ -193,6 +193,7 @@ fn main() {
 fn main() {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let manifest = PathBuf::from(env::var_os("QF_TEST_MANIFEST").unwrap());
+    assert_eq!(env::current_dir().unwrap(), manifest.parent().unwrap());
     assert_eq!(args.len(), 5);
     assert_eq!(args[0], "build");
     assert_eq!(args[1], "--manifest-path");
@@ -218,6 +219,8 @@ fn main() {
         .to_path_buf();
     let manifest = workspace_root.join("Cargo.toml");
     let path = isolated_path_without_server(&tools_dir);
+    let cargo_home = scratch.0.join("empty-cargo-home");
+    fs::create_dir_all(&cargo_home).expect("create isolated Cargo home");
     let pid_file = scratch.0.join("server.pid");
     let mut launch = Command::new(&client);
     add_map_args(&mut launch, &fixture);
@@ -226,6 +229,11 @@ fn main() {
         .arg(scratch.0.join("session.png"))
         .args(["--hud", "qf-local-launch-e2e-missing-hud", "--freeplay"])
         .env_remove("QF_SERVER_BIN")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_HOME", &cargo_home)
         .env("APPDATA", scratch.0.join("empty-appdata"))
         .env("QF_TEST_MANIFEST", manifest)
         .env("QF_TEST_SERVER_STUB", &server_stub)

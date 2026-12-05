@@ -22,18 +22,29 @@ fn predicted_event(hash: &mut Fnv, value: &PredictedEvent) {
 fn trigger_event(hash: &mut Fnv, value: &crate::entities::TriggerEvent) {
     use crate::entities::TriggerEvent::*;
     match value {
-        JumpPad { entity, velocity } => {
+        JumpPad {
+            entity,
+            actor,
+            origin,
+            velocity,
+        } => {
             hash.u8(0);
             hash.u64(*entity as u64);
+            hash.opt(actor.as_ref(), Fnv::u8_ref);
+            hash.vec3(*origin);
             hash.vec3(*velocity);
         }
         Teleport {
             entity,
+            actor,
+            origin,
             destination,
             velocity,
         } => {
             hash.u8(1);
             hash.u64(*entity as u64);
+            hash.opt(actor.as_ref(), Fnv::u8_ref);
+            hash.vec3(*origin);
             hash.vec3(destination.origin);
             hash.angles(destination.angles);
             hash.vec3(*velocity);

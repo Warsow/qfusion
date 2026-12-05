@@ -277,28 +277,44 @@ mod tests {
     fn trigger_events_map_to_sounds() {
         let pad = TriggerEvent::JumpPad {
             entity: 0,
+            actor: Some(3),
+            origin: Vec3::new(8.0, 9.0, 10.0),
             velocity: qf_math::Vec3::ZERO,
         };
-        assert_eq!(
-            sounds_for_trigger_event(&pad, Vec3::ONE, Vec3::splat(2.0)).len(),
-            1
-        );
+        let pad_sounds = sounds_for_attributed_trigger(&pad);
+        assert_eq!(pad_sounds.len(), 1);
+        assert!(matches!(
+            &pad_sounds[0],
+            SoundEvent::Play {
+                position: SoundPosition::World { origin, .. },
+                ..
+            } if *origin == Vec3::new(8.0, 9.0, 10.0)
+        ));
         let tele = TriggerEvent::Teleport {
             entity: 0,
+            actor: Some(4),
+            origin: Vec3::new(11.0, 12.0, 13.0),
             destination: crate::entities::Destination {
-                origin: qf_math::Vec3::ZERO,
+                origin: Vec3::new(20.0, 21.0, 22.0),
                 angles: qf_math::Vec3::ZERO,
             },
             velocity: qf_math::Vec3::ZERO,
         };
-        let sounds = sounds_for_trigger_event(&tele, Vec3::ONE, Vec3::splat(2.0));
-        assert_eq!(sounds[0], teleport_sound(Vec3::ONE, false));
-        assert_eq!(sounds[1], teleport_sound(Vec3::splat(2.0), true));
+        let sounds = sounds_for_attributed_trigger(&tele);
+        assert_eq!(
+            sounds[0],
+            teleport_sound(Vec3::new(11.0, 12.0, 13.0), false)
+        );
+        assert_eq!(sounds[1], teleport_sound(Vec3::new(20.0, 21.0, 22.0), true));
+        assert_eq!(
+            sounds_for_trigger_event(&tele, Vec3::ONE, Vec3::splat(2.0)),
+            sounds
+        );
         let kill = TriggerEvent::Kill {
             entity: 0,
             victim: None,
         };
-        assert!(sounds_for_trigger_event(&kill, Vec3::ZERO, Vec3::ZERO).is_empty());
+        assert!(sounds_for_attributed_trigger(&kill).is_empty());
     }
 
     #[test]

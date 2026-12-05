@@ -1,12 +1,12 @@
 use std::{
     collections::HashSet,
     fs,
+    hint::spin_loop,
     io::{self, Write},
     net::{SocketAddr, UdpSocket},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -23,7 +23,11 @@ use qf_server::{
     bot::{PRACTICE_BOT_SCRIPT, RhaiBotHost},
     gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost},
     http_content::{ContentIndex, HttpContentServer},
-    net::{ActiveSessions, NetConfig, ServerCore, UdpServer},
+    net::{
+        ActiveSessions, NetConfig, PacingAction, ServerCore, UDP_DISCONNECT_DRAIN_GRACE,
+        UDP_OUTBOUND_DRAIN_BUDGET, UDP_OUTBOUND_RETRY_DELAY, UDP_RECEIVE_DRAIN_BUDGET, UdpServer,
+        server_pacing_action,
+    },
 };
 use tracing_subscriber::{EnvFilter, prelude::*};
 
@@ -401,9 +405,6 @@ fn run_trace_limited(
     socket
         .set_nonblocking(true)
         .map_err(|error| format!("UDP nonblocking setup failed: {error}"))?;
-    const RECEIVE_BUDGET: usize = 256;
-    const DISCONNECT_DRAIN_GRACE: Duration = Duration::from_millis(500);
-    const OUTBOUND_RETRY_DELAY: Duration = Duration::from_millis(1);
 
     let started = std::time::Instant::now();
     core.tick(MonoTime::ZERO)
@@ -412,58 +413,81 @@ fn run_trace_limited(
     let mut buffer = [0_u8; qf_protocol::types::MAX_DATAGRAM];
     let mut disconnect_drain_deadline = None;
     let mut exit_drain_deadline = None;
+    let mut retry_deadline = None;
     let mut pending_outbound = None;
     loop {
         let now = MonoTime(started.elapsed());
-        for _ in 0..RECEIVE_BUDGET {
+        for _ in 0..UDP_RECEIVE_DRAIN_BUDGET {
             match socket.recv_from(&mut buffer) {
                 Ok((length, addr)) => core
                     .handle_datagram(now, addr, &buffer[..length])
                     .map_err(|error| error.to_string())?,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(format!("UDP receive failed: {error}")),
             }
         }
+
         let now = MonoTime(started.elapsed());
         core.tick(now).map_err(|error| error.to_string())?;
-        let mut retry_outbound = false;
-        loop {
-            if pending_outbound.is_none() {
-                pending_outbound = core.poll_transmit(now).map_err(|error| error.to_string())?;
-            }
 
-            let send_result = pending_outbound
-                .as_ref()
-                .map(|outbound| socket.send_to(outbound.datagram.as_slice(), outbound.addr));
-
-            match send_result {
-                None => break,
-                Some(Ok(_)) => pending_outbound = None,
-                Some(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {
-                    pending_outbound = None;
+        let retry_due = retry_deadline.is_none_or(|deadline: MonoTime| now.0 >= deadline.0);
+        let mut outbound_budget_exhausted = false;
+        if retry_due {
+            retry_deadline = None;
+            let mut sent = 0;
+            for _ in 0..UDP_OUTBOUND_DRAIN_BUDGET {
+                let transmit_now = MonoTime(started.elapsed());
+                if pending_outbound.is_none() {
+                    pending_outbound = core
+                        .poll_transmit(transmit_now)
+                        .map_err(|error| error.to_string())?;
                 }
-                Some(Err(error))
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    retry_outbound = true;
+                let Some(outbound) = pending_outbound.as_ref() else {
                     break;
-                }
-                Some(Err(error)) => {
-                    return Err(format!("UDP send failed: {error}"));
+                };
+
+                match socket.send_to(outbound.datagram.as_slice(), outbound.addr) {
+                    Ok(_) => {
+                        pending_outbound = None;
+                        sent += 1;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                        pending_outbound = None;
+                        sent += 1;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        let retry_now = MonoTime(started.elapsed());
+                        retry_deadline = Some(MonoTime(
+                            retry_now.0.saturating_add(UDP_OUTBOUND_RETRY_DELAY),
+                        ));
+                        break;
+                    }
+                    Err(error) => return Err(format!("UDP send failed: {error}")),
                 }
             }
+            outbound_budget_exhausted = sent == UDP_OUTBOUND_DRAIN_BUDGET;
         }
 
+        let now = MonoTime(started.elapsed());
         if exit_on_disconnect && core.ever_had_human() {
             if core.human_count() == 0 {
-                let deadline = *disconnect_drain_deadline
-                    .get_or_insert_with(|| std::time::Instant::now() + DISCONNECT_DRAIN_GRACE);
-                if std::time::Instant::now() >= deadline {
+                let deadline = *disconnect_drain_deadline.get_or_insert_with(|| {
+                    MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE))
+                });
+                if now.0 >= deadline.0 {
                     return Ok(());
                 }
             } else {
@@ -471,12 +495,13 @@ fn run_trace_limited(
             }
         }
 
-        let idle_exit =
-            exit_on_disconnect && !core.ever_had_human() && started.elapsed() >= idle_timeout;
+        let idle_exit = exit_on_disconnect && !core.ever_had_human() && now.0 >= idle_timeout;
         let trace_exit =
             u64::from(core.game().published_tick().wrapping_sub(initial_tick)) >= trace_ticks;
         if idle_exit || trace_exit {
-            if pending_outbound.is_none() && !retry_outbound {
+            let outbound_work_remains =
+                pending_outbound.is_some() || retry_deadline.is_some() || outbound_budget_exhausted;
+            if !outbound_work_remains {
                 if trace_exit {
                     tracing::info!(trace_ticks, "trace tick limit reached");
                 }
@@ -484,8 +509,8 @@ fn run_trace_limited(
             }
 
             let deadline = *exit_drain_deadline
-                .get_or_insert_with(|| std::time::Instant::now() + DISCONNECT_DRAIN_GRACE);
-            if std::time::Instant::now() >= deadline {
+                .get_or_insert_with(|| MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE)));
+            if now.0 >= deadline.0 {
                 if trace_exit {
                     tracing::info!(trace_ticks, "trace tick limit reached");
                 }
@@ -493,18 +518,30 @@ fn run_trace_limited(
             }
         }
 
-        let max_sleep = Duration::from_millis(5);
-        let sleep = if retry_outbound {
-            OUTBOUND_RETRY_DELAY
-        } else {
-            core.poll_timeout()
-                .map(|deadline| deadline.saturating_sub(now))
-                .unwrap_or(max_sleep)
-                .min(max_sleep)
-        };
-        thread::sleep(sleep.max(Duration::from_millis(1)));
+        let pacing_now = MonoTime(started.elapsed());
+        let idle_deadline =
+            (exit_on_disconnect && !core.ever_had_human()).then_some(MonoTime(idle_timeout));
+        let pending_work_deadline = outbound_budget_exhausted.then_some(pacing_now);
+        match server_pacing_action(
+            pacing_now,
+            [
+                core.poll_timeout(),
+                disconnect_drain_deadline,
+                exit_drain_deadline,
+                retry_deadline,
+                idle_deadline,
+                pending_work_deadline,
+            ]
+            .into_iter()
+            .flatten(),
+        ) {
+            PacingAction::Sleep(duration) => std::thread::sleep(duration),
+            PacingAction::Yield => std::thread::yield_now(),
+            PacingAction::Spin => spin_loop(),
+        }
     }
 }
+
 fn normalize_map_entry(entry: &str) -> String {
     entry
         .replace('\\', "/")

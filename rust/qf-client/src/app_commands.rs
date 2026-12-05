@@ -65,12 +65,13 @@ impl App {
                 .set_cursor_grab(CursorGrabMode::Confined)
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
                 .is_ok();
-        if !grab {
+        if !grabbed {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             self.input.clear_gameplay_inputs();
         }
         window.set_cursor_visible(!grabbed);
         self.input.set_grab_state(grabbed);
+        self.input.on_ui_transition(self.ui.is_active());
     }
 
     /// Compute physical pixel size and Winit DPI scale for HUD/UI layout.
@@ -118,8 +119,9 @@ impl App {
     pub(crate) fn recording_status(&mut self, event: RecorderEvent) {
         let path = self
             .session
-            .recorder_mut()
-            .path()
+            .latest()
+            .recording_path
+            .as_ref()
             .map(|path| path.display().to_string());
         match event {
             RecorderEvent::Started => {
@@ -155,30 +157,16 @@ impl App {
 
     /// Start recording from the current verified map and exact predicted walking state.
     pub(crate) fn start_recording(&mut self, path: Option<std::path::PathBuf>) -> RecorderEvent {
-        let initial = self
-            .session
-            .active()
-            .and_then(|active| active.local_walk_pmove_state());
-        let active = self
-            .session
-            .active()
-            .map(|active| (active.loaded_map().identity.clone(), active.spawn_count()));
-        let event = match active {
-            Some((identity, spawn_count)) => self.session.recorder_mut().start_for_generation(
-                identity,
-                initial,
-                path,
-                spawn_count,
-            ),
-            None => RecorderEvent::NeedWalkMode,
-        };
-        if event == RecorderEvent::Started
-            && let Some(active) = self.session.active_mut()
-        {
-            active.clear_pending_recording_discontinuity();
+        match self.session.start_recording(path) {
+            Ok(event) => {
+                self.recording_status(event);
+                event
+            }
+            Err(error) => {
+                self.set_command_notice(format!("RECORDING FAILED: {error}"));
+                RecorderEvent::NeedWalkMode
+            }
         }
-        self.recording_status(event);
-        event
     }
 
     /// Start the CLI-requested recording once, retaining its path until walking is available.
@@ -186,7 +174,7 @@ impl App {
         let Some(path) = self.auto_record_path.clone() else {
             return;
         };
-        if self.session.recorder_mut().is_recording()
+        if self.session.latest().recording
             || !self
                 .session
                 .active()
@@ -201,22 +189,19 @@ impl App {
 
     /// Stop and flush the active recording.
     pub(crate) fn stop_recording(&mut self) {
-        if self.session.recorder_mut().is_recording() {
-            let event = self.session.recorder_mut().stop_recording();
-            self.recording_status(event);
+        if self.session.latest().recording {
+            match self.session.stop_recording() {
+                Ok(event) => self.recording_status(event),
+                Err(error) => self.set_command_notice(format!("RECORDING STOP FAILED: {error}")),
+            }
         }
     }
 
     /// Refresh the HUD recording tick counter after network stepping.
     pub(crate) fn collect_recorded_ticks(&mut self) {
-        let event = {
-            let recorder = self.session.recorder_mut();
-            recorder
-                .is_recording()
-                .then(|| RecorderEvent::TickCount(recorder.tick_count()))
-        };
-        if let Some(event) = event {
-            self.recording_status(event);
+        let view = self.session.latest();
+        if view.recording {
+            self.recording_status(RecorderEvent::TickCount(view.recording_ticks));
         }
     }
 
@@ -231,7 +216,7 @@ impl App {
             is_spectating: snapshot.is_spectating,
             can_ready: snapshot.can_ready,
             is_ready: snapshot.is_ready,
-            has_options: !active.options_schema().is_empty(),
+            has_options: !active.options_schema.is_empty(),
         })
     }
 
@@ -239,6 +224,10 @@ impl App {
     pub(crate) fn open_in_game_menu(&mut self) {
         if let Some(ctx) = self.lobby_menu_context() {
             self.ui.open_in_game(&ctx);
+            self.lobby_menu_open = true;
+            self.team_menu_open = false;
+            self.last_lobby_context = Some(ctx);
+            self.input.on_ui_transition(true);
             self.set_mouse_grab(false);
         }
     }
@@ -285,11 +274,15 @@ impl App {
         let Some(active) = self.session.active() else {
             return;
         };
-        if active.options_schema().is_empty() {
+        if active.options_schema.is_empty() {
             return;
         }
         self.ui
-            .open_loadout(active.options_schema(), active.options_values(), id);
+            .open_loadout(&active.options_schema, &active.options_values, id);
+        self.lobby_menu_open = false;
+        self.team_menu_open = false;
+        self.last_lobby_context = None;
+        self.input.on_ui_transition(true);
         self.set_mouse_grab(false);
     }
 
@@ -300,11 +293,11 @@ impl App {
         let Some(active) = self.session.active() else {
             return;
         };
-        if active.options_schema().is_empty() {
+        if active.options_schema.is_empty() {
             return;
         }
         self.ui
-            .refresh_loadout(active.options_schema(), active.options_values());
+            .refresh_loadout(&active.options_schema, &active.options_values);
     }
 
     fn option_request_is_authoritative(&self, command: &str, args: &str) -> bool {
@@ -312,16 +305,16 @@ impl App {
             return false;
         };
         let Some(option) = active
-            .options_schema()
+            .options_schema
             .iter()
             .find(|option| option.command == command)
         else {
             return false;
         };
         let Some(value) = active
-            .options_values()
+            .options_values
             .get(&option.id)
-            .or_else(|| active.options_values().get(&option.command))
+            .or_else(|| active.options_values.get(&option.command))
         else {
             return false;
         };
@@ -348,30 +341,43 @@ impl App {
             match command {
                 ClientCommand::ResumeGame => {
                     self.ui.close_menu();
+                    self.lobby_menu_open = false;
+                    self.team_menu_open = false;
+                    self.last_lobby_context = None;
+                    self.input.on_ui_transition(false);
                     self.set_mouse_grab(true);
                 }
-                ClientCommand::Quit => {
-                    self.shutdown_session();
-                    event_loop.exit();
-                }
+                ClientCommand::Quit => self.request_exit(event_loop),
                 ClientCommand::OpenPauseMenu | ClientCommand::BackToPause => {
                     self.open_in_game_menu();
                 }
                 ClientCommand::OpenHudSettings => {
                     if let Some(hud) = &self.hud {
                         self.ui.open_hud_settings(&hud.layout, &hud.available_huds);
+                        self.lobby_menu_open = false;
+                        self.team_menu_open = false;
+                        self.last_lobby_context = None;
+                        self.input.on_ui_transition(true);
                         self.set_mouse_grab(false);
                     }
                 }
                 ClientCommand::OpenHudEditor => {
                     if let Some(hud) = &self.hud {
                         self.ui.start_hud_editor(&hud.layout);
+                        self.lobby_menu_open = false;
+                        self.team_menu_open = false;
+                        self.last_lobby_context = None;
+                        self.input.on_ui_transition(true);
                         self.set_mouse_grab(false);
                     }
                 }
                 ClientCommand::OpenTeamMenu => {
                     if let Some(snapshot) = self.current_snapshot() {
                         self.ui.open_team(snapshot.team_choice);
+                        self.lobby_menu_open = false;
+                        self.team_menu_open = true;
+                        self.last_lobby_context = self.lobby_menu_context();
+                        self.input.on_ui_transition(true);
                         self.set_mouse_grab(false);
                     }
                 }
@@ -431,26 +437,20 @@ impl App {
                 }
                 ClientCommand::PlayTestSound => self.play_sound(),
                 ClientCommand::ToggleRecording => {
-                    if self.session.recorder_mut().is_recording() {
+                    if self.session.latest().recording {
                         self.stop_recording();
                     } else {
                         self.start_recording(None);
                     }
                 }
                 ClientCommand::SpectateCycleTarget => {
-                    if let Some(active) = self.session.active_mut() {
-                        active.cycle_spectate_target();
-                    }
-                    if let Some(snapshot) = self.current_snapshot() {
-                        self.input.view_angles = snapshot.sim_view_angles;
+                    if let Err(error) = self.session.cycle_spectate_target() {
+                        self.set_command_notice(format!("SPECTATE REQUEST FAILED: {error}"));
                     }
                 }
                 ClientCommand::SpectateToggleMode => {
-                    if let Some(active) = self.session.active_mut() {
-                        active.toggle_spectate_mode();
-                    }
-                    if let Some(snapshot) = self.current_snapshot() {
-                        self.input.view_angles = snapshot.sim_view_angles;
+                    if let Err(error) = self.session.toggle_spectate_mode() {
+                        self.set_command_notice(format!("SPECTATE REQUEST FAILED: {error}"));
                     }
                 }
                 ClientCommand::SetTeam(choice) => {
@@ -460,44 +460,57 @@ impl App {
                         TeamChoice::AnyTeam => qf_protocol::messages::TeamChoiceWire::AnyTeam,
                         TeamChoice::Spectator => qf_protocol::messages::TeamChoiceWire::Spectator,
                     };
-                    if let Some(active) = self.session.active_mut()
-                        && let Err(error) = active.join_team(wire)
-                    {
-                        tracing::error!(%error, "failed to request team change");
-                    }
-                    self.ui.close_menu();
-                    if choice != TeamChoice::Spectator {
-                        self.set_mouse_grab(true);
+                    match self.session.join_team(wire) {
+                        Ok(()) => {
+                            self.pending_team = Some((choice, std::time::Instant::now()));
+                            self.set_command_notice(
+                                "TEAM CHANGE SENT; WAITING FOR SERVER CONFIRMATION",
+                            );
+                        }
+                        Err(error) => {
+                            self.set_command_notice(format!("TEAM CHANGE FAILED: {error}"))
+                        }
                     }
                 }
                 ClientCommand::ToggleReady => {
-                    if let Some(active) = self.session.active_mut()
-                        && let Err(error) = active.toggle_ready()
+                    let desired = self.current_snapshot().map(|snapshot| !snapshot.is_ready);
+                    if let Some(snapshot) = self
+                        .current_snapshot()
+                        .filter(|snapshot| snapshot.can_ready)
                     {
-                        tracing::error!(%error, "failed to toggle ready");
-                    }
-                    self.ui.close_menu();
-                    self.set_mouse_grab(true);
-                }
-                ClientCommand::SetOption { command, args } => {
-                    let sent = if let Some(active) = self.session.active_mut() {
-                        match active.set_option(command.clone(), args.clone()) {
-                            Ok(()) => true,
+                        match self.session.toggle_ready() {
+                            Ok(()) => {
+                                self.pending_ready = Some((
+                                    desired.unwrap_or(snapshot.is_ready),
+                                    std::time::Instant::now(),
+                                ));
+                                self.set_command_notice(
+                                    "READY CHANGE SENT; WAITING FOR SERVER CONFIRMATION",
+                                );
+                            }
                             Err(error) => {
-                                tracing::error!(%error, "failed to set gametype option");
-                                false
+                                self.set_command_notice(format!("READY CHANGE FAILED: {error}"))
                             }
                         }
                     } else {
-                        false
-                    };
-                    if sent {
-                        self.refresh_option_menu();
-                        self.commands.push(ClientCommand::RefreshOptionsMenu {
-                            command,
-                            args,
-                            remaining: 120,
-                        });
+                        self.set_command_notice(
+                            "READY CHANGE IS NOT AVAILABLE IN THE CURRENT ROUND",
+                        );
+                    }
+                }
+                ClientCommand::SetOption { command, args } => {
+                    match self.session.set_option(command.clone(), args.clone()) {
+                        Ok(()) => {
+                            self.refresh_option_menu();
+                            self.commands.push(ClientCommand::RefreshOptionsMenu {
+                                command,
+                                args,
+                                remaining: 120,
+                            });
+                        }
+                        Err(error) => {
+                            self.set_command_notice(format!("OPTION REQUEST FAILED: {error}"))
+                        }
                     }
                 }
                 ClientCommand::RefreshOptionsMenu {
@@ -518,10 +531,8 @@ impl App {
                     }
                 }
                 ClientCommand::GameCommand { name, args } => {
-                    if let Some(active) = self.session.active_mut()
-                        && let Err(error) = active.send_game_command(name, args)
-                    {
-                        tracing::error!(%error, "game command failed");
+                    if let Err(error) = self.session.send_game_command(name, args) {
+                        self.set_command_notice(format!("GAME COMMAND FAILED: {error}"));
                     }
                 }
             }

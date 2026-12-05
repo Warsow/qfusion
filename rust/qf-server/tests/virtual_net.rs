@@ -12,16 +12,16 @@ use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_protocol::driver::UnreliableBody;
 use qf_protocol::{
-    C2SReliable, ClientHandshake, GametypeHudWire, GametypeWire, HandshakeMsg, MonoTime,
-    PacketHeader, PacketKind, PrintKind, S2CReliable, ServerFlags, SessionEndpoint, SessionToken,
-    SlotId, SpawnCount, TeamChoiceWire, UserCmd, UserCmdBatch, decode_handshake_datagram,
-    encode_handshake_datagram,
+    C2SReliable, ClientHandshake, GametypeHudWire, GametypeWire, HandshakeMsg, InventoryWire,
+    MonoTime, PacketHeader, PacketKind, PrintKind, S2CReliable, ServerFlags, SessionEndpoint,
+    SessionToken, SlotId, SpawnCount, TeamChoiceWire, UserCmd, UserCmdBatch,
+    decode_handshake_datagram, encode_handshake_datagram,
 };
 use qf_server::bot::RhaiBotHost;
 use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT};
 use qf_server::net::{ActiveSessions, NetConfig, ServerCore};
 use qf_server::{ServerMatch, SlotKind};
-use qf_sim::combat::{PlayerInput, Team, WeaponId};
+use qf_sim::combat::{Inventory, PlayerInput, Team, WeaponId, WeaponState};
 use qf_sim::movement::walk::WalkCommand;
 
 // 100ms each way; 8ms frame stepping bounds delivery quantization below one sim step.
@@ -353,6 +353,77 @@ impl VirtualNet {
 
     fn set_drive(&mut self, index: usize, walk: WalkCommand, weapon: PlayerInput) {
         self.clients[index].drive = Some((walk, weapon));
+    }
+
+    fn queue_commands(&mut self, index: usize, commands: impl IntoIterator<Item = UserCmd>) {
+        self.clients[index].pending_commands.extend(commands);
+    }
+
+    fn latest_ack(&self, index: usize) -> Option<u32> {
+        self.clients[index]
+            .snapshots
+            .last()
+            .map(|snapshot| snapshot.acked_cmd_seq)
+    }
+
+    fn local_inventory(&self, index: usize) -> Option<Inventory> {
+        let slot = self.clients.get(index)?.slot?;
+        self.core
+            .game()
+            .frame(None)
+            .ok()?
+            .locals
+            .into_iter()
+            .find_map(|(owner, player)| {
+                if owner != slot {
+                    return None;
+                }
+                match player.inventory {
+                    InventoryWire::Present(inventory) => Some(inventory),
+                    InventoryWire::Absent | InventoryWire::Unchanged => None,
+                }
+            })
+    }
+
+    fn wait_inventory_ready(&mut self, index: usize) {
+        self.wait_until(500, |net| {
+            net.local_inventory(index)
+                .is_some_and(|inventory| inventory.state() == WeaponState::Ready)
+        });
+    }
+
+    fn send_client_session(&mut self, index: usize, body: Option<UnreliableBody>) {
+        let now = self.now();
+        let tick = self.core.game().published_tick();
+        let address = self.clients[index].address;
+        let mut scratch = [0; qf_protocol::types::MAX_DATAGRAM];
+        let length = self.clients[index]
+            .endpoint
+            .as_mut()
+            .expect("session established")
+            .poll_transmit(now, tick, body.as_ref(), &mut scratch)
+            .expect("client endpoint transmit succeeds")
+            .expect("test datagram has queued content");
+        self.core
+            .handle_datagram(now, address, &scratch[..length])
+            .expect("server accepts the test datagram");
+    }
+
+    fn drain_core_outbound(&mut self) {
+        let now = self.now();
+        for _ in 0..512 {
+            let Some(outbound) = self.core.poll_transmit(now).unwrap() else {
+                break;
+            };
+            let Some(index) = self
+                .clients
+                .iter()
+                .rposition(|client| client.address == outbound.addr)
+            else {
+                continue;
+            };
+            self.deliver_to_client(index, now, outbound.datagram.as_slice());
+        }
     }
 
     fn disconnect(&mut self, index: usize) {
@@ -1320,6 +1391,10 @@ fn seeded_loss_freeplay_keeps_real_bot_and_human_gameplay_paths_live() {
         })
     });
 
+    net.clients[0].drive = None;
+    let final_cmd_seq = net.clients[0].next_command.wrapping_sub(1);
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(final_cmd_seq));
+    assert_eq!(net.latest_ack(0), Some(final_cmd_seq));
     assert!(net.router.stats.dropped > 0, "seeded 3% loss occurred");
     assert!(
         net.router.stats.duplicated > 0,
@@ -1709,5 +1784,573 @@ fn reliable_weapon_events_use_spawn_impact_and_muzzle_visibility() {
     assert!(
         !has_cover_impact(&net, 4),
         "team membership alone does not reveal a hidden impact origin"
+    );
+}
+
+#[test]
+fn begin_and_first_user_command_in_one_datagram_join_before_ack() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let game = test_match(
+        FREEPLAY_SCRIPT,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB101,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB102,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "begin-with-command");
+    net.wait_until(500, |net| net.clients[0].endpoint.is_some());
+    assert!(!net.joined(0), "Begin is queued but not yet processed");
+
+    net.queue_commands(
+        0,
+        [UserCmd {
+            cmd_seq: 501,
+            client_tick: 1,
+            walk: walk(0.0, 0.5),
+            weapon: PlayerInput::default(),
+        }],
+    );
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(501));
+    assert!(net.joined(0));
+    assert_eq!(net.latest_ack(0), Some(501));
+}
+
+#[test]
+fn burst_coalescing_preserves_latest_select_fire_edge_and_movement() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let game = test_match(
+        FREEPLAY_SCRIPT,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB201,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB202,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "command-burst");
+    net.wait_for_clients(1);
+    net.wait_inventory_ready(0);
+    let slot = net.clients[0].slot.unwrap();
+    let initial_origin = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(owner, player)| (owner == slot).then_some(player.pmove.origin))
+        .unwrap();
+
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: 100,
+                client_tick: 100,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    select: Some(WeaponId::Machinegun),
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 101,
+                client_tick: 101,
+                walk: walk(90.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 102,
+                client_tick: 102,
+                walk: walk(180.0, 0.0),
+                weapon: PlayerInput {
+                    select: Some(WeaponId::Plasmagun),
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 103,
+                client_tick: 103,
+                walk: walk(0.0, 1.0),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(103));
+    net.wait_inventory_ready(0);
+    assert_eq!(
+        net.local_inventory(0).unwrap().selected(),
+        Some(WeaponId::Plasmagun)
+    );
+    let moved_origin = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(owner, player)| (owner == slot).then_some(player.pmove.origin))
+        .unwrap();
+    let dx = moved_origin[0] - initial_origin[0];
+    let dy = moved_origin[1] - initial_origin[1];
+    assert!(dx * dx + dy * dy > 0.01, "the newest walk input is applied");
+
+    // The released fire edge is OR-folded into the first of at most two executable commands.
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: 104,
+                client_tick: 104,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    fire: true,
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 105,
+                client_tick: 105,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 106,
+                client_tick: 106,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 107,
+                client_tick: 107,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    net.wait_until(1_000, |net| {
+        net.latest_ack(0) == Some(107)
+            && net.reliable_events(0).any(|(_, event)| {
+                matches!(event,
+                    qf_protocol::NetGameEvent::Weapon(qf_sim::combat::WeaponEvent::Fired { player, .. })
+                        if *player == usize::from(slot.as_u8()))
+            })
+    });
+}
+
+#[test]
+fn command_wrap_redundancy_and_gaps_advance_only_fresh_ack() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let game = test_match(
+        FREEPLAY_SCRIPT,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB301,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB302,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "command-wrap");
+    net.wait_for_clients(1);
+
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: u32::MAX - 1,
+                client_tick: 1,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: u32::MAX,
+                client_tick: 2,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 0,
+                client_tick: 3,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 1,
+                client_tick: 4,
+                walk: walk(0.0, 0.5),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(1));
+
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: 0,
+                client_tick: 5,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 1,
+                client_tick: 6,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 10,
+                client_tick: 10,
+                walk: walk(0.0, 0.5),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 9,
+                client_tick: 9,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(10));
+
+    // A duplicated, already acknowledged sequence is not applied or acknowledged as new work.
+    net.queue_commands(
+        0,
+        [UserCmd {
+            cmd_seq: 10,
+            client_tick: 10,
+            walk: walk(0.0, 1.0),
+            weapon: PlayerInput::default(),
+        }],
+    );
+    for _ in 0..24 {
+        net.step();
+    }
+    assert_eq!(net.latest_ack(0), Some(10));
+}
+
+#[test]
+fn burst_and_matched_rate_ack_equally_but_sign_only_cycle_can_diverge() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let game = test_match(
+        FREEPLAY_SCRIPT,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB401,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB402,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "burst-cycle");
+    net.add_client(1, Team::Alpha, "matched-cycle");
+    net.wait_for_clients(2);
+    net.wait_inventory_ready(0);
+    net.wait_inventory_ready(1);
+    let initial = net.local_inventory(0).unwrap();
+    assert_eq!(
+        initial.selected(),
+        net.local_inventory(1).unwrap().selected()
+    );
+    let expected_single_cycle = initial.cycle(1).unwrap();
+
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: 1,
+                client_tick: 1,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    cycle: 1,
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 2,
+                client_tick: 2,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    cycle: 1,
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 3,
+                client_tick: 3,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 4,
+                client_tick: 4,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    for seq in 1..=4 {
+        net.queue_commands(
+            1,
+            [UserCmd {
+                cmd_seq: seq,
+                client_tick: seq,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    cycle: if seq <= 2 { 1 } else { 0 },
+                    ..PlayerInput::default()
+                },
+            }],
+        );
+        net.step();
+    }
+    net.wait_until(1_000, |net| {
+        net.latest_ack(0) == Some(4) && net.latest_ack(1) == Some(4)
+    });
+    net.wait_inventory_ready(0);
+    net.wait_inventory_ready(1);
+    assert_eq!(
+        net.local_inventory(0).unwrap().selected(),
+        Some(expected_single_cycle)
+    );
+    assert_ne!(
+        net.local_inventory(0).unwrap().selected(),
+        net.local_inventory(1).unwrap().selected(),
+        "two matched +1 cycle inputs can differ from one folded +2 input because cycle uses sign only"
+    );
+
+    let before_cancel = net.local_inventory(0).unwrap().selected();
+    net.queue_commands(
+        0,
+        [
+            UserCmd {
+                cmd_seq: 5,
+                client_tick: 5,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    cycle: 1,
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 6,
+                client_tick: 6,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput {
+                    cycle: -1,
+                    ..PlayerInput::default()
+                },
+            },
+            UserCmd {
+                cmd_seq: 7,
+                client_tick: 7,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+            UserCmd {
+                cmd_seq: 8,
+                client_tick: 8,
+                walk: walk(0.0, 0.0),
+                weapon: PlayerInput::default(),
+            },
+        ],
+    );
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(8));
+    net.wait_inventory_ready(0);
+    assert_eq!(net.local_inventory(0).unwrap().selected(), before_cancel);
+}
+
+#[test]
+fn spectator_commands_keep_ack_progressing_past_prediction_history_size() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let game = test_match(
+        FREEPLAY_SCRIPT,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB501,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB502,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Spectator, "spectator-command-ack");
+    net.wait_for_clients(1);
+    net.set_drive(
+        0,
+        walk(0.0, 1.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    );
+    for _ in 0..160 {
+        net.step();
+    }
+    net.clients[0].drive = None;
+    let latest_sent = net.clients[0].next_command.wrapping_sub(1);
+    assert!(latest_sent > 128);
+    net.wait_until(1_000, |net| net.latest_ack(0) == Some(latest_sent));
+    assert!(net.joined(0));
+    assert_eq!(net.latest_ack(0), Some(latest_sent));
+}
+
+#[test]
+fn temporary_reliable_pressure_defers_critical_events_and_control_progress() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let pressure_script = FREEPLAY_SCRIPT.replace(
+        "fn tick(g) {",
+        "fn tick(g) { g.emit(\"announcement\", #{ text: \"pressure-event\" });",
+    );
+    let game = test_match(
+        &pressure_script,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB601,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB602,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "reliable-pressure");
+    net.wait_for_clients(1);
+    net.router.profile.loss_percent = 100;
+    for _ in 0..400 {
+        net.step();
+    }
+    assert_eq!(
+        net.core.human_count(),
+        1,
+        "transient BufferFull is not a protocol violation"
+    );
+
+    net.router.profile = LossProfile::CLEAN;
+    net.queue_reliable(
+        0,
+        C2SReliable::GameCommand {
+            name: "not-a-gametype-command".into(),
+            args: String::new(),
+        },
+    );
+    net.wait_until(3_000, |net| {
+        net.clients[0].reliable.iter().any(|message| {
+            matches!(message,
+                S2CReliable::ServerPrint { kind: PrintKind::CommandError, text }
+                    if text == "game command was rejected")
+        })
+    });
+    assert_eq!(net.core.human_count(), 1);
+    let event_ticks = net
+        .reliable_events(0)
+        .filter_map(|(tick, event)| {
+            matches!(event, qf_protocol::NetGameEvent::Announcement { text } if text == "pressure-event")
+                .then_some(tick)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        event_ticks.len() >= 300,
+        "deferred critical events made progress"
+    );
+    assert!(event_ticks.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+#[test]
+fn failed_game_tick_does_not_ack_pending_command() {
+    let entities = simple_map();
+    let models = world_models(false);
+    let failing_script = FREEPLAY_SCRIPT
+        .replace(
+            "fn init(g) {",
+            "fn init(g) { this.fail_next_tick = false;",
+        )
+        .replace(
+            "fn tick(g) {",
+            "fn tick(g) { if this.fail_next_tick { throw \"forced tick failure\"; }",
+        )
+        .replace(
+            "fn on_command(g, id, name, args) {",
+            "fn on_command(g, id, name, args) { if name == \"arm_tick_failure\" { this.fail_next_tick = true; return true; }",
+        );
+    let game = test_match(
+        &failing_script,
+        &entities,
+        &models,
+        SyntheticWorld::default(),
+        0xB701,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xB702,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "tick-failure");
+    net.wait_for_clients(1);
+    net.queue_reliable(
+        0,
+        C2SReliable::GameCommand {
+            name: "arm_tick_failure".into(),
+            args: String::new(),
+        },
+    );
+    net.send_client_session(0, None);
+    let pending_seq = 700;
+    net.send_client_session(
+        0,
+        Some(UnreliableBody::UserCmdBatch(UserCmdBatch {
+            cmds: vec![UserCmd {
+                cmd_seq: pending_seq,
+                client_tick: pending_seq,
+                walk: walk(0.0, 1.0),
+                weapon: PlayerInput::default(),
+            }],
+        })),
+    );
+    net.now_ms += STEP_MS;
+    let failure = net.core.tick(net.now()).unwrap_err();
+    assert!(failure.to_string().contains("forced tick failure"));
+    net.drain_core_outbound();
+    assert!(
+        net.clients[0]
+            .snapshots
+            .iter()
+            .all(|snapshot| snapshot.acked_cmd_seq != pending_seq)
     );
 }

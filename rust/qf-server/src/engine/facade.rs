@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -42,7 +43,27 @@ use crate::{
 const METADATA_HISTORY: usize = 257;
 const PLAYER_LOS_CELLS: usize =
     qf_protocol::types::MAX_SLOTS as usize * qf_protocol::types::MAX_SLOTS as usize;
+const ROSTER_VISIBLE_HOLD_TICKS: u32 = 32;
+const WIRE_LOOKAHEAD_SECONDS: f32 = 0.08;
+const WIRE_LOOKAHEAD_MAX_DISTANCE: f32 = 64.0;
 const BOT_RNG_PURPOSE: u32 = 0xB07;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VisibilityIdentity {
+    revision: u64,
+    team: Team,
+    kind: SlotKind,
+    alive: bool,
+    noclip: bool,
+    teleport_seq: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VisibilityRecord {
+    last_visible_tick: u32,
+    viewer: VisibilityIdentity,
+    target: VisibilityIdentity,
+}
 
 struct SlotRecord {
     name: String,
@@ -98,6 +119,17 @@ struct BotSnapshotProjection<'a> {
     movers: &'a [qf_sim::entities::MoverPose],
 }
 
+struct RosterProjectionContext<'a> {
+    slots: &'a [u8],
+    roster: &'a [PlayerRosterEntry],
+    players: &'a BTreeMap<u8, PlayerProjection>,
+    strict_player_los: &'a [bool; PLAYER_LOS_CELLS],
+    wire_visibility: &'a [bool; PLAYER_LOS_CELLS],
+    wire_lookahead: &'a [bool; PLAYER_LOS_CELLS],
+    holds: &'a mut [Option<VisibilityRecord>],
+    tick: u32,
+}
+
 #[derive(Clone)]
 struct MetadataFrame {
     tick: u32,
@@ -110,6 +142,21 @@ struct MetadataFrame {
     projectile_views: Arc<Vec<(SlotId, Vec<qf_sim::combat::Projectile>)>>,
 }
 
+fn bomb_round_identity(frame: &MetadataFrame) -> Option<(i32, &str)> {
+    frame.hud.iter().find_map(|(_, hud)| match hud {
+        GametypeHudWire::Bomb(bomb) => Some((bomb.round, bomb.round_state.as_str())),
+        GametypeHudWire::Freeplay { .. } => None,
+    })
+}
+
+fn bomb_round_reset(previous: &MetadataFrame, current: &MetadataFrame) -> bool {
+    match (bomb_round_identity(previous), bomb_round_identity(current)) {
+        (Some((previous_round, previous_state)), Some((round, state))) => {
+            previous_round != round || (previous_state != "pre" && state == "pre")
+        }
+        _ => false,
+    }
+}
 pub(crate) struct Impl {
     sim: Sim,
     movement_locked: bool,
@@ -135,6 +182,13 @@ pub(crate) struct Impl {
     frozen_options_schema: Vec<GametypeOptionDef>,
     in_init: bool,
     objective_sites: Vec<(String, Vec3)>,
+    // Presentation identity epochs; neither this nor the roster cache is authoritative state.
+    slot_revisions: [u64; qf_protocol::types::MAX_SLOTS as usize],
+    // Committed-frame-only geometric visibility, deliberately excluded from state_hash.
+    visibility_holds: Vec<Option<VisibilityRecord>>,
+    // Audio projection state is presentation-only and excluded from state_hash.
+    active_world_loops: RefCell<BTreeMap<u32, qf_sim::sound::SoundEvent>>,
+    authorized_active_loops: RefCell<BTreeMap<u8, BTreeMap<u32, qf_sim::sound::SoundEvent>>>,
 }
 
 impl Impl {
@@ -177,6 +231,18 @@ impl Impl {
             return Err(ServerError::new("max_players_in_team cannot be negative"));
         }
         let sim = Sim::new_with_filter(entities, models.as_ref(), &filter, config.seed);
+        let active_world_loops = sim
+            .initial_speaker_events()
+            .into_iter()
+            .filter_map(|event| match &event {
+                qf_sim::sound::SoundEvent::LoopStart {
+                    key,
+                    position: qf_sim::sound::SoundPosition::World { .. },
+                    ..
+                } => Some((*key, event)),
+                _ => None,
+            })
+            .collect();
 
         let mut this = Self {
             sim,
@@ -202,6 +268,10 @@ impl Impl {
             frozen_options_schema: Vec::new(),
             in_init: false,
             objective_sites: Vec::new(),
+            slot_revisions: [0; qf_protocol::types::MAX_SLOTS as usize],
+            visibility_holds: vec![None; PLAYER_LOS_CELLS],
+            active_world_loops: RefCell::new(active_world_loops),
+            authorized_active_loops: RefCell::new(BTreeMap::new()),
             config,
         };
         this.in_init = true;
@@ -378,8 +448,19 @@ impl Impl {
             Err(error) => return Err(self.poison(error)),
         };
 
+        if self
+            .history
+            .back()
+            .is_some_and(|previous| bomb_round_reset(previous, &publication))
+        {
+            let reset_stops = self.clear_active_world_loops();
+            self.events.splice(first_event..first_event, reset_stops);
+        }
         let produced = self.sim.drain_events();
         self.publish_sim_events(&produced);
+        for event in &self.events[first_event..] {
+            self.update_active_world_loop(event);
+        }
         self.pending_sim_events = produced;
         self.pending_timers.extend(self.sim.drain_due_timers());
         self.pending_timers
@@ -453,7 +534,21 @@ impl Impl {
             self.events.clear();
             return Vec::new();
         }
-        std::mem::take(&mut self.events)
+        let mut events = std::mem::take(&mut self.events);
+        // Reconcile active loops when the core would otherwise discard damage-only events.
+        if events
+            .iter()
+            .all(|event| matches!(event, NetGameEvent::Weapon(WeaponEvent::Damage { .. })))
+        {
+            events.extend(
+                self.active_world_loops
+                    .borrow()
+                    .values()
+                    .cloned()
+                    .map(NetGameEvent::Sound),
+            );
+        }
+        events
     }
 
     pub(crate) fn state_hash(&self) -> u64 {
@@ -566,6 +661,11 @@ impl Impl {
         ServerError::new(message)
     }
 
+    fn bump_slot_revision(&mut self, slot: u8) {
+        let revision = &mut self.slot_revisions[usize::from(slot)];
+        *revision = revision.wrapping_add(1);
+    }
+
     fn validate_slot(&self, slot: SlotId) -> ServerResult<u8> {
         let id = slot.as_u8();
         if id >= self.config.max_clients {
@@ -614,43 +714,400 @@ impl Impl {
     ) -> Vec<NetGameEvent> {
         let recipient_slot = slot.as_u8();
         let Some(recipient) = self.sim.map().get_player(usize::from(recipient_slot)) else {
+            self.authorized_active_loops
+                .borrow_mut()
+                .remove(&recipient_slot);
             return Vec::new();
         };
         let Some(recipient_walk) = self.sim.map().player(recipient_slot) else {
+            self.authorized_active_loops
+                .borrow_mut()
+                .remove(&recipient_slot);
             return Vec::new();
         };
-        let movers = self.sim.map().mover_poses();
-        events
-            .iter()
-            .filter(|event| match event {
+        let movers = self.sim.map().mover_poses().to_vec();
+        for event in events {
+            self.update_active_world_loop(event);
+        }
+
+        let mut explicit_stops = BTreeSet::new();
+        let mut local_loop_starts = BTreeSet::new();
+        let mut projected = Vec::new();
+
+        for (event_index, event) in events.iter().enumerate() {
+            match event {
+                NetGameEvent::Sound(
+                    sound_event @ qf_sim::sound::SoundEvent::LoopStart {
+                        key,
+                        position: qf_sim::sound::SoundPosition::World { .. },
+                        ..
+                    },
+                ) => {
+                    let mut stopped_before_restart = false;
+                    for following in events.iter().skip(event_index + 1) {
+                        match following {
+                            NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                                key: next_key,
+                                ..
+                            }) if next_key == key => break,
+                            NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
+                                key: stopped_key,
+                            }) if stopped_key == key => {
+                                stopped_before_restart = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if stopped_before_restart
+                        && self.sound_event_visible(
+                            &recipient,
+                            recipient_walk,
+                            sound_event,
+                            &movers,
+                        )
+                    {
+                        projected.push(event.clone());
+                    }
+                    continue;
+                }
+                NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                    key,
+                    position: qf_sim::sound::SoundPosition::Local,
+                    ..
+                }) => {
+                    local_loop_starts.insert(*key);
+                }
+                NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key }) => {
+                    explicit_stops.insert(*key);
+                    projected.push(event.clone());
+                    continue;
+                }
+                _ => {}
+            }
+            let visible = match event {
+                NetGameEvent::Pmove { actor, origin, .. } => self.actor_spatial_origin_visible(
+                    recipient_slot,
+                    &recipient,
+                    recipient_walk,
+                    actor.as_u8(),
+                    *origin,
+                    &movers,
+                ),
+                NetGameEvent::Trigger(event) => self.trigger_event_visible(
+                    recipient_slot,
+                    &recipient,
+                    recipient_walk,
+                    event,
+                    &movers,
+                ),
+                NetGameEvent::VictimDamage { victim, .. } => recipient_slot == victim.as_u8(),
+                NetGameEvent::HitConfirm { attacker, .. } => recipient_slot == attacker.as_u8(),
+                NetGameEvent::Weapon(WeaponEvent::Damage { .. }) => false,
                 NetGameEvent::Weapon(WeaponEvent::Fired { player, origin, .. }) => self
                     .weapon_event_visible(
                         recipient_slot,
                         &recipient,
                         recipient_walk,
-                        movers,
+                        &movers,
                         *player,
                         *origin,
                     ),
                 NetGameEvent::Weapon(
                     WeaponEvent::Projectile { origin, .. } | WeaponEvent::Impact { origin, .. },
-                ) => {
-                    recipient.team.is_spectator()
-                        || self.trace_los(recipient_walk.eye_position(), *origin, movers)
-                }
+                ) => self.world_origin_visible(&recipient, recipient_walk, *origin, &movers),
                 NetGameEvent::Weapon(WeaponEvent::Tracer { player, from, .. }) => self
                     .weapon_event_visible(
                         recipient_slot,
                         &recipient,
                         recipient_walk,
-                        movers,
+                        &movers,
                         *player,
                         *from,
                     ),
-                _ => true,
+                NetGameEvent::Explosion { origin } => {
+                    self.world_origin_visible(&recipient, recipient_walk, *origin, &movers)
+                }
+                NetGameEvent::Sound(event) => {
+                    self.sound_event_visible(&recipient, recipient_walk, event, &movers)
+                }
+                NetGameEvent::Pickup { event, origin } => self.pickup_event_visible(
+                    recipient_slot,
+                    &recipient,
+                    recipient_walk,
+                    event,
+                    *origin,
+                    &movers,
+                ),
+                NetGameEvent::KillFeed { .. } | NetGameEvent::Announcement { .. } => true,
+            };
+            if visible {
+                projected.push(event.clone());
+            }
+        }
+
+        projected.extend(self.project_active_world_loops(
+            recipient_slot,
+            &recipient,
+            recipient_walk,
+            &movers,
+            &explicit_stops,
+            &local_loop_starts,
+        ));
+        projected
+    }
+
+    fn update_active_world_loop(&self, event: &NetGameEvent) {
+        let NetGameEvent::Sound(sound) = event else {
+            return;
+        };
+        let mut active = self.active_world_loops.borrow_mut();
+        match sound {
+            qf_sim::sound::SoundEvent::LoopStart {
+                key,
+                position: qf_sim::sound::SoundPosition::World { .. },
+                ..
+            } => {
+                active.insert(*key, sound.clone());
+            }
+            qf_sim::sound::SoundEvent::LoopStart { key, .. }
+            | qf_sim::sound::SoundEvent::LoopStop { key } => {
+                active.remove(key);
+            }
+            qf_sim::sound::SoundEvent::Play { .. } => {}
+        }
+    }
+
+    fn project_active_world_loops(
+        &self,
+        recipient_slot: u8,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        movers: &[qf_sim::entities::MoverPose],
+        explicit_stops: &BTreeSet<u32>,
+        local_loop_starts: &BTreeSet<u32>,
+    ) -> Vec<NetGameEvent> {
+        let active = self.active_world_loops.borrow().clone();
+        let visibility = active
+            .iter()
+            .filter_map(|(&key, event)| {
+                let qf_sim::sound::SoundEvent::LoopStart {
+                    position: qf_sim::sound::SoundPosition::World { origin, .. },
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                Some((
+                    key,
+                    event.clone(),
+                    self.world_origin_visible(recipient, recipient_walk, *origin, movers),
+                ))
             })
-            .cloned()
+            .collect::<Vec<_>>();
+
+        let replaced_keys = explicit_stops
+            .union(local_loop_starts)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut authorized_by_recipient = self.authorized_active_loops.borrow_mut();
+        let previous = authorized_by_recipient
+            .remove(&recipient_slot)
+            .unwrap_or_default();
+        let mut current = BTreeMap::new();
+        let mut transitions = Vec::new();
+        for (key, event, visible) in visibility {
+            if visible {
+                if previous.get(&key) != Some(&event) || replaced_keys.contains(&key) {
+                    transitions.push(NetGameEvent::Sound(event.clone()));
+                }
+                current.insert(key, event);
+            } else if previous.contains_key(&key) && !replaced_keys.contains(&key) {
+                transitions.push(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
+                    key,
+                }));
+            }
+        }
+        for key in previous.keys() {
+            if !active.contains_key(key) && !replaced_keys.contains(key) {
+                transitions.push(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
+                    key: *key,
+                }));
+            }
+        }
+        if !current.is_empty() {
+            authorized_by_recipient.insert(recipient_slot, current);
+        }
+        transitions
+    }
+
+    fn clear_active_world_loops(&self) -> Vec<NetGameEvent> {
+        let mut keys = self
+            .active_world_loops
+            .borrow()
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        {
+            let authorized = self.authorized_active_loops.borrow();
+            keys.extend(authorized.values().flat_map(|loops| loops.keys().copied()));
+        }
+        self.active_world_loops.borrow_mut().clear();
+        self.authorized_active_loops.borrow_mut().clear();
+        keys.into_iter()
+            .map(|key| NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key }))
             .collect()
+    }
+
+    fn actor_spatial_origin_visible(
+        &self,
+        recipient_slot: u8,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        actor_slot: u8,
+        origin: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        recipient_slot == actor_slot
+            || recipient.team.is_spectator()
+            || self.trace_los(recipient_walk.eye_position(), origin, movers)
+    }
+
+    fn world_origin_visible(
+        &self,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        origin: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        recipient.team.is_spectator()
+            || self.trace_los(recipient_walk.eye_position(), origin, movers)
+    }
+
+    fn sound_event_visible(
+        &self,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        event: &qf_sim::sound::SoundEvent,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        match event {
+            qf_sim::sound::SoundEvent::LoopStop { .. } => true,
+            qf_sim::sound::SoundEvent::Play { position, .. }
+            | qf_sim::sound::SoundEvent::LoopStart { position, .. } => match position {
+                qf_sim::sound::SoundPosition::Local => true,
+                qf_sim::sound::SoundPosition::World { origin, .. } => {
+                    self.world_origin_visible(recipient, recipient_walk, *origin, movers)
+                }
+            },
+        }
+    }
+
+    /// Snapshot lump visibility still carries pickup state; this gates event presentation only.
+    fn pickup_event_visible(
+        &self,
+        recipient_slot: u8,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        event: &qf_sim::combat::pickups::PickupEvent,
+        origin: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        match event {
+            qf_sim::combat::pickups::PickupEvent::PickedUp { player, .. } => {
+                let Ok(actor_slot) = u8::try_from(*player) else {
+                    return false;
+                };
+                if actor_slot >= qf_protocol::types::MAX_SLOTS {
+                    return false;
+                }
+                let Some(actor) = self.sim.map().get_player(usize::from(actor_slot)) else {
+                    return false;
+                };
+                recipient_slot == actor_slot
+                    || recipient.team.is_spectator()
+                    || (self.trace_los(recipient_walk.eye_position(), actor.origin, movers)
+                        && self.trace_los(recipient_walk.eye_position(), origin, movers))
+            }
+            qf_sim::combat::pickups::PickupEvent::Respawned { .. } => {
+                self.world_origin_visible(recipient, recipient_walk, origin, movers)
+            }
+        }
+    }
+
+    fn trigger_event_visible(
+        &self,
+        recipient_slot: u8,
+        recipient: &qf_sim::combat::player::Player,
+        recipient_walk: &WalkPlayer,
+        event: &qf_sim::entities::TriggerEvent,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        let (actor, origin) = match event {
+            qf_sim::entities::TriggerEvent::JumpPad { actor, origin, .. }
+            | qf_sim::entities::TriggerEvent::Teleport { actor, origin, .. } => {
+                let Some(actor) = *actor else {
+                    return false;
+                };
+                (actor, *origin)
+            }
+            qf_sim::entities::TriggerEvent::Hurt {
+                victim: Some(actor),
+                ..
+            }
+            | qf_sim::entities::TriggerEvent::Kill {
+                victim: Some(actor),
+                ..
+            }
+            | qf_sim::entities::TriggerEvent::Crush {
+                victim: Some(actor),
+                ..
+            } => {
+                let Some(player) = self.sim.map().get_player(usize::from(*actor)) else {
+                    return false;
+                };
+                (*actor, player.origin)
+            }
+            qf_sim::entities::TriggerEvent::Telefrag {
+                victim: qf_sim::entities::Victim::Slot(actor),
+                ..
+            } => {
+                let actor = *actor;
+                let Some(player) = self.sim.map().get_player(usize::from(actor)) else {
+                    return false;
+                };
+                (actor, player.origin)
+            }
+            _ => return true,
+        };
+        let actor_visible = self.actor_spatial_origin_visible(
+            recipient_slot,
+            recipient,
+            recipient_walk,
+            actor,
+            origin,
+            movers,
+        );
+        if !actor_visible {
+            return false;
+        }
+        let Some(NetGameEvent::Trigger(_)) =
+            NetGameEvent::trigger_for_recipient(event.clone(), actor_visible)
+        else {
+            return false;
+        };
+        match event {
+            qf_sim::entities::TriggerEvent::Teleport { destination, .. } => self
+                .actor_spatial_origin_visible(
+                    recipient_slot,
+                    recipient,
+                    recipient_walk,
+                    actor,
+                    destination.origin,
+                    movers,
+                ),
+            _ => true,
+        }
     }
 
     fn weapon_event_visible(
@@ -700,6 +1157,7 @@ impl Impl {
                 cvars,
                 pending_timers,
                 events,
+                slot_revisions,
                 kill_candidates,
                 movement_locked,
                 gametype,
@@ -717,6 +1175,7 @@ impl Impl {
                 cvars,
                 pending_timers,
                 events,
+                slot_revisions,
                 kill_candidates,
                 attribution,
                 movement_locked,
@@ -770,7 +1229,9 @@ impl Impl {
                 QueuedOperation::ToggleNoclip { slot, result_id } => {
                     let accepted = self.slots.contains_key(&slot);
                     if accepted {
-                        self.sim.set_noclip(slot, !self.sim.noclip(slot));
+                        let noclip = !self.sim.noclip(slot);
+                        self.sim.set_noclip(slot, noclip);
+                        self.bump_slot_revision(slot);
                     }
                     self.command_results.push_back((result_id, accepted));
                 }
@@ -794,6 +1255,8 @@ impl Impl {
         if self.slots.contains_key(&slot) {
             return Err(ServerError::new("slot is already occupied"));
         }
+        self.bump_slot_revision(slot);
+        let _ = self.authorized_active_loops.get_mut().remove(&slot);
         let player = WalkPlayer::from_noclip(&qf_sim::movement::player::NoclipPlayer {
             position: Vec3::ZERO,
             view_angles: ViewAngles::ZERO,
@@ -868,6 +1331,8 @@ impl Impl {
         self.with_gametype_access(None, false, |program, context| {
             program.on_player_left(context, slot)
         })?;
+        self.bump_slot_revision(slot);
+        let _ = self.authorized_active_loops.get_mut().remove(&slot);
         self.sim.remove_player(slot);
         self.unlocked_stats.remove(&slot);
         self.slots.remove(&slot);
@@ -1116,7 +1581,7 @@ impl Impl {
             );
         }
         let verified_carrier_slot = find_verified_carrier_slot(huds, &projections);
-        let player_los = self.player_los_matrix(&projections, &movers);
+        let strict_player_los = self.strict_player_los_matrix(&projections, &movers);
         for (&slot, snapshot) in &mut observations {
             let Some(recipient) = projections.get(&slot) else {
                 continue;
@@ -1137,7 +1602,7 @@ impl Impl {
                 &movers,
                 &dynamic_models,
                 verified_carrier_slot,
-                &player_los,
+                &strict_player_los,
                 &mut values,
                 &mut objectives,
             );
@@ -1170,8 +1635,15 @@ impl Impl {
             .filter(|(_, record)| record.kind == SlotKind::Bot)
             .map(|(&slot, _)| slot)
             .collect::<Vec<_>>();
-        for event in queued_events {
-            for &slot in &bot_slots {
+        for &slot in &bot_slots {
+            let Ok(recipient) = SlotId::new(slot) else {
+                continue;
+            };
+            if !observations.contains_key(&slot) {
+                continue;
+            }
+            let visible = self.filter_events_for_recipient(recipient, &queued_events);
+            for event in &visible {
                 let Some(snapshot) = observations.get(&slot) else {
                     continue;
                 };
@@ -1189,7 +1661,7 @@ impl Impl {
                     .bot
                     .as_mut()
                     .expect("bot program")
-                    .on_bot_event(&mut context, &event)?;
+                    .on_bot_event(&mut context, event)?;
                 context.access.discard_decision();
             }
         }
@@ -1344,6 +1816,19 @@ impl Impl {
             match event {
                 SimEvent::Weapon(event) => self.events.push(NetGameEvent::Weapon(event.clone())),
                 SimEvent::Trigger(event) => self.events.push(NetGameEvent::Trigger(event.clone())),
+                SimEvent::Pmove { slot, event } => {
+                    let Some(walk) = self.sim.map().player(*slot) else {
+                        continue;
+                    };
+                    let Ok(actor) = SlotId::new(*slot) else {
+                        continue;
+                    };
+                    self.events.push(NetGameEvent::attributed_pmove(
+                        actor,
+                        *event,
+                        walk.state.origin,
+                    ));
+                }
                 SimEvent::Pickup { event, origin } => self.events.push(NetGameEvent::Pickup {
                     event: *event,
                     origin: *origin,
@@ -1375,7 +1860,7 @@ impl Impl {
                         weapon,
                     });
                 }
-                SimEvent::Pmove { .. } | SimEvent::Damage(_) => {}
+                SimEvent::Damage(_) => {}
             }
         }
     }
@@ -1441,7 +1926,9 @@ impl Impl {
         }
         let replication = self.sim.collect_replication_baseline();
         let movers = self.sim.map().mover_poses().to_vec();
-        let player_los = self.player_los_matrix(&projections, &movers);
+        let strict_player_los = self.strict_player_los_matrix(&projections, &movers);
+        let (wire_visibility, wire_lookahead) = self.wire_visibility_matrix(&projections, &movers);
+        let mut next_visibility_holds = self.visibility_holds.clone();
         let verified_carrier_slot = if prestep_huds.is_some() {
             verified_carrier_slot
         } else {
@@ -1487,7 +1974,7 @@ impl Impl {
                 &movers,
                 &replication.dynamic_models,
                 verified_carrier_slot,
-                &player_los,
+                &strict_player_los,
                 &mut hud_values,
                 &mut objectives,
             );
@@ -1563,15 +2050,23 @@ impl Impl {
                 bot_snapshots.insert(slot, snapshot);
             }
         }
-        let roster_views =
-            Arc::new(self.project_roster_views(&slot_ids, &roster, &projections, &player_los));
+        let roster_views = Arc::new(self.project_roster_views(RosterProjectionContext {
+            slots: &slot_ids,
+            roster: &roster,
+            players: &projections,
+            strict_player_los: &strict_player_los,
+            wire_visibility: &wire_visibility,
+            wire_lookahead: &wire_lookahead,
+            holds: &mut next_visibility_holds,
+            tick: replication.server_tick,
+        }));
         let projectile_views = Arc::new(self.project_projectile_views(
             &slot_ids,
             &projections,
             &sim_view.projectiles,
             &movers,
         ));
-        Ok(MetadataFrame {
+        let frame = MetadataFrame {
             tick: replication.server_tick,
             replication: Arc::new(replication),
             locals,
@@ -1580,23 +2075,46 @@ impl Impl {
             hud,
             bots: bot_snapshots,
             projectile_views,
+        };
+        self.visibility_holds = next_visibility_holds;
+        Ok(frame)
+    }
+
+    fn visibility_identity(
+        &self,
+        slot: u8,
+        projection: &PlayerProjection,
+    ) -> Option<VisibilityIdentity> {
+        Some(VisibilityIdentity {
+            revision: self.slot_revisions[usize::from(slot)],
+            team: projection.player.team,
+            kind: self.slots.get(&slot)?.kind,
+            alive: projection.player.alive,
+            noclip: projection.noclip,
+            teleport_seq: self.sim.player_teleport_seq(slot).unwrap_or(0),
         })
     }
 
     fn project_roster_views(
         &self,
-        slots: &[u8],
-        roster: &[PlayerRosterEntry],
-        players: &BTreeMap<u8, PlayerProjection>,
-        player_los: &[bool; PLAYER_LOS_CELLS],
+        mut context: RosterProjectionContext<'_>,
     ) -> Vec<(SlotId, Vec<PlayerRosterEntry>)> {
+        let slots = context.slots;
+        let identities = context
+            .players
+            .iter()
+            .filter_map(|(&slot, projection)| {
+                self.visibility_identity(slot, projection)
+                    .map(|identity| (slot, identity))
+            })
+            .collect::<BTreeMap<_, _>>();
         slots
             .iter()
             .filter_map(|&recipient_slot| {
                 let slot = SlotId::new(recipient_slot).ok()?;
                 Some((
                     slot,
-                    self.project_roster_for_recipient(recipient_slot, roster, players, player_los)?,
+                    self.project_roster_for_recipient(recipient_slot, &mut context, &identities)?,
                 ))
             })
             .collect()
@@ -1605,11 +2123,18 @@ impl Impl {
     fn project_roster_for_recipient(
         &self,
         recipient_slot: u8,
-        roster: &[PlayerRosterEntry],
-        players: &BTreeMap<u8, PlayerProjection>,
-        player_los: &[bool; PLAYER_LOS_CELLS],
+        context: &mut RosterProjectionContext<'_>,
+        identities: &BTreeMap<u8, VisibilityIdentity>,
     ) -> Option<Vec<PlayerRosterEntry>> {
+        let roster = context.roster;
+        let players = context.players;
+        let strict_player_los = context.strict_player_los;
+        let wire_visibility = context.wire_visibility;
+        let wire_lookahead = context.wire_lookahead;
+        let holds = &mut *context.holds;
+        let tick = context.tick;
         let recipient = players.get(&recipient_slot)?;
+        let recipient_identity = identities.get(&recipient_slot).copied();
         Some(
             roster
                 .iter()
@@ -1621,18 +2146,47 @@ impl Impl {
                     let same_team = target.is_some_and(|target| {
                         self.are_teammates(recipient.player.team, target.player.team)
                     });
-                    let authorized = !same_slot
-                        && entry.alive
-                        && (recipient.player.team.is_spectator() || same_team);
                     let key = usize::from(recipient_slot) * qf_protocol::types::MAX_SLOTS as usize
                         + usize::from(target_slot);
-                    let visible_enemy = !authorized
-                        && !same_slot
+                    let enemy_pair = !same_slot
                         && entry.alive
                         && recipient.player.alive
                         && !recipient.player.team.is_spectator()
-                        && !same_team
-                        && player_los[key];
+                        && !same_team;
+                    let visible_enemy = if enemy_pair {
+                        match (recipient_identity, identities.get(&target_slot).copied()) {
+                            (Some(viewer), Some(target_identity)) if wire_visibility[key] => {
+                                holds[key] = Some(VisibilityRecord {
+                                    last_visible_tick: tick,
+                                    viewer,
+                                    target: target_identity,
+                                });
+                                true
+                            }
+                            (Some(viewer), Some(target_identity)) => {
+                                let held = holds[key].is_some_and(|record| {
+                                    record.viewer == viewer
+                                        && record.target == target_identity
+                                        && visibility_hold_is_recent(tick, record.last_visible_tick)
+                                });
+                                if !held {
+                                    holds[key] = None;
+                                }
+                                held || wire_lookahead[key]
+                            }
+                            _ => {
+                                holds[key] = None;
+                                false
+                            }
+                        }
+                    } else {
+                        holds[key] = None;
+                        false
+                    };
+                    let authorized = !same_slot
+                        && entry.alive
+                        && (recipient.player.team.is_spectator() || same_team);
+                    let strict_visible_enemy = enemy_pair && strict_player_los[key];
                     if authorized || visible_enemy {
                         if !recipient.player.team.is_spectator()
                             && !same_team
@@ -1642,9 +2196,14 @@ impl Impl {
                         }
                     } else {
                         projected.pose = None;
-                        if !same_slot && !same_team && !recipient.player.team.is_spectator() {
-                            projected.is_carrier = false;
-                        }
+                    }
+                    if !authorized
+                        && !strict_visible_enemy
+                        && !same_slot
+                        && !same_team
+                        && !recipient.player.team.is_spectator()
+                    {
+                        projected.is_carrier = false;
                     }
                     projected
                 })
@@ -1652,7 +2211,7 @@ impl Impl {
         )
     }
 
-    fn player_los_matrix(
+    fn strict_player_los_matrix(
         &self,
         players: &BTreeMap<u8, PlayerProjection>,
         movers: &[qf_sim::entities::MoverPose],
@@ -1675,6 +2234,187 @@ impl Impl {
         }
         result
     }
+
+    fn wire_visibility_matrix(
+        &self,
+        players: &BTreeMap<u8, PlayerProjection>,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> ([bool; PLAYER_LOS_CELLS], [bool; PLAYER_LOS_CELLS]) {
+        let mut current = [false; PLAYER_LOS_CELLS];
+        let mut lookahead = [false; PLAYER_LOS_CELLS];
+        let width = qf_protocol::types::MAX_SLOTS as usize;
+        for (&viewer_slot, viewer) in players {
+            if !viewer.player.alive || viewer.player.team.is_spectator() {
+                continue;
+            }
+            for (&target_slot, target) in players {
+                if viewer_slot == target_slot
+                    || !target.player.alive
+                    || self.are_teammates(viewer.player.team, target.player.team)
+                {
+                    continue;
+                }
+                let key = usize::from(viewer_slot) * width + usize::from(target_slot);
+                (current[key], lookahead[key]) = self.wire_pair_visibility(viewer, target, movers);
+            }
+        }
+        (current, lookahead)
+    }
+
+    fn wire_pair_visibility(
+        &self,
+        viewer: &PlayerProjection,
+        target: &PlayerProjection,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> (bool, bool) {
+        let viewer_eye = viewer.walk.eye_position();
+        let target_eye = target.walk.eye_position();
+        if self.trace_los(viewer_eye, target_eye, movers) {
+            return (true, false);
+        }
+        if !self.valid_trace_origin(viewer_eye, movers)
+            || !self.valid_trace_origin(target_eye, movers)
+        {
+            return (false, false);
+        }
+
+        // The slow path is capped at seven hull traces and five lookahead rays.
+        let target_samples = Self::wire_hull_sample_points(&target.walk);
+        for point in target_samples {
+            if self.trace_los(viewer_eye, point, movers) {
+                return (true, false);
+            }
+        }
+
+        let viewer_future = self.clamped_lookahead(viewer_eye, viewer.walk.state.velocity, movers);
+        let target_future = self.clamped_lookahead(target_eye, target.walk.state.velocity, movers);
+        let viewer_offset = viewer_future - viewer_eye;
+        let target_offset = target_future - target_eye;
+        if viewer_offset.length_squared() <= f32::EPSILON
+            && target_offset.length_squared() <= f32::EPSILON
+        {
+            return (false, false);
+        }
+        if self.trace_los(viewer_future, target_future, movers) {
+            return (false, true);
+        }
+        let lookahead_visible = target_samples[3..]
+            .iter()
+            .any(|point| self.trace_los(viewer_future, *point + target_offset, movers));
+        (false, lookahead_visible)
+    }
+
+    fn wire_hull_sample_points(walk: &WalkPlayer) -> [Vec3; 7] {
+        let origin = walk.state.origin;
+        let mins = walk.state.mins;
+        let maxs = walk.state.maxs;
+        let mid_z = (mins[2] + maxs[2]) * 0.5;
+        [
+            origin + Vec3::new(0.0, 0.0, mins[2] + 2.0),
+            origin + Vec3::new(0.0, 0.0, mid_z),
+            origin + Vec3::new(0.0, 0.0, maxs[2] - 2.0),
+            origin + Vec3::new(mins[0] + 2.0, 0.0, mid_z),
+            origin + Vec3::new(maxs[0] - 2.0, 0.0, mid_z),
+            origin + Vec3::new(0.0, mins[1] + 2.0, mid_z),
+            origin + Vec3::new(0.0, maxs[1] - 2.0, mid_z),
+        ]
+    }
+
+    fn valid_trace_origin(&self, point: Vec3, movers: &[qf_sim::entities::MoverPose]) -> bool {
+        point
+            .to_array()
+            .iter()
+            .all(|coordinate| coordinate.is_finite())
+            && self.trace_fraction(point, point, movers) >= 1.0
+    }
+
+    fn clamped_lookahead(
+        &self,
+        origin: Vec3,
+        velocity: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> Vec3 {
+        if !velocity
+            .to_array()
+            .iter()
+            .all(|coordinate| coordinate.is_finite())
+        {
+            return origin;
+        }
+        let mut offset = velocity * WIRE_LOOKAHEAD_SECONDS;
+        let distance = offset.length();
+        if !distance.is_finite() {
+            return origin;
+        }
+        if distance > WIRE_LOOKAHEAD_MAX_DISTANCE {
+            offset *= WIRE_LOOKAHEAD_MAX_DISTANCE / distance;
+        }
+        let distance = offset.length();
+        if distance <= f32::EPSILON {
+            return origin;
+        }
+        let fraction = self.trace_fraction(origin, origin + offset, movers);
+        let safe_fraction = if fraction >= 1.0 {
+            1.0
+        } else {
+            (fraction - 0.25 / distance).max(0.0)
+        };
+        origin + offset * safe_fraction
+    }
+
+    fn trace_fraction(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> f32 {
+        if !start
+            .to_array()
+            .iter()
+            .all(|coordinate| coordinate.is_finite())
+            || !end
+                .to_array()
+                .iter()
+                .all(|coordinate| coordinate.is_finite())
+        {
+            return 0.0;
+        }
+        let world_trace = self
+            .world
+            .trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_SOLID);
+        if world_trace.start_solid || !world_trace.fraction.is_finite() {
+            return 0.0;
+        }
+        let mut fraction = world_trace.fraction.clamp(0.0, 1.0);
+        for mover in movers {
+            let angles = Angles::from_array(mover.angles.to_array());
+            let pose = ModelPose {
+                origin: mover.origin,
+                axis: (!angles.is_zero()).then(|| angles.to_axis()),
+            };
+            if let Some((mins, maxs)) = self.models.model_bounds(mover.model) {
+                let local_center = (mins + maxs) * 0.5;
+                let center = pose.local_to_world_point(local_center);
+                let radius = (maxs - local_center).length();
+                if segment_distance_squared(start, end, center) > radius * radius {
+                    continue;
+                }
+            }
+            if let Some(trace) = self.models.trace_model(
+                mover.model,
+                &pose,
+                (start, end, Vec3::ZERO, Vec3::ZERO),
+                CONTENTS_SOLID,
+            ) {
+                if trace.start_solid || !trace.fraction.is_finite() {
+                    return 0.0;
+                }
+                fraction = fraction.min(trace.fraction.clamp(0.0, 1.0));
+            }
+        }
+        fraction
+    }
+
     fn project_projectile_views(
         &self,
         slots: &[u8],
@@ -1693,14 +2433,6 @@ impl Impl {
                         if recipient.player.team.is_spectator()
                             || projectile.owner == usize::from(recipient_slot)
                         {
-                            return true;
-                        }
-                        let owner = u8::try_from(projectile.owner)
-                            .ok()
-                            .and_then(|owner_slot| players.get(&owner_slot));
-                        if owner.is_some_and(|owner| {
-                            self.are_teammates(recipient.player.team, owner.player.team)
-                        }) {
                             return true;
                         }
                         self.trace_los(recipient.walk.eye_position(), projectile.origin, movers)
@@ -1926,13 +2658,7 @@ impl Impl {
         let visible_projectiles = projectiles
             .iter()
             .filter_map(|projectile| {
-                let projectile_owner = u8::try_from(projectile.owner)
-                    .ok()
-                    .and_then(|owner_slot| players.get(&owner_slot));
                 let authorized = projectile.owner == usize::from(slot)
-                    || projectile_owner.is_some_and(|projectile_owner| {
-                        self.are_teammates(team, projectile_owner.player.team)
-                    })
                     || self.trace_los(owner.walk.eye_position(), projectile.origin, movers);
                 if !authorized {
                     return None;
@@ -2022,7 +2748,7 @@ impl Impl {
         movers: &[qf_sim::entities::MoverPose],
         dynamic_models: &[qf_sim::entities::DynamicModelView],
         verified_carrier_slot: Option<u8>,
-        player_los: &[bool; PLAYER_LOS_CELLS],
+        strict_player_los: &[bool; PLAYER_LOS_CELLS],
         hud: &mut HudValues,
         objectives: &mut Vec<ObjectiveMarker>,
     ) {
@@ -2091,7 +2817,7 @@ impl Impl {
                     || self.are_teammates(recipient.player.team, carrier.player.team)
                     || (recipient.player.alive
                         && carrier.player.alive
-                        && player_los[usize::from(recipient_slot)
+                        && strict_player_los[usize::from(recipient_slot)
                             * qf_protocol::types::MAX_SLOTS as usize
                             + usize::from(carrier_slot)]);
                 authorized.then_some(carrier.player.origin)
@@ -2187,43 +2913,12 @@ impl Impl {
         hud.remove("bomb_carrier");
     }
     fn trace_los(&self, start: Vec3, end: Vec3, movers: &[qf_sim::entities::MoverPose]) -> bool {
-        if self
-            .world
-            .trace(start, Vec3::ZERO, Vec3::ZERO, end, CONTENTS_SOLID)
-            .fraction
-            < 1.0
-        {
-            return false;
-        }
-        for mover in movers {
-            let angles = Angles::from_array(mover.angles.to_array());
-            let pose = ModelPose {
-                origin: mover.origin,
-                axis: (!angles.is_zero()).then(|| angles.to_axis()),
-            };
-            if let Some((mins, maxs)) = self.models.model_bounds(mover.model) {
-                let local_center = (mins + maxs) * 0.5;
-                let center = pose.local_to_world_point(local_center);
-                let radius = (maxs - local_center).length();
-                if segment_distance_squared(start, end, center) > radius * radius {
-                    continue;
-                }
-            }
-            if self
-                .models
-                .trace_model(
-                    mover.model,
-                    &pose,
-                    (start, end, Vec3::ZERO, Vec3::ZERO),
-                    CONTENTS_SOLID,
-                )
-                .is_some_and(|trace| trace.start_solid || trace.fraction < 1.0)
-            {
-                return false;
-            }
-        }
-        true
+        self.trace_fraction(start, end, movers) >= 1.0
     }
+}
+
+fn visibility_hold_is_recent(tick: u32, last_visible_tick: u32) -> bool {
+    tick.wrapping_sub(last_visible_tick) <= ROSTER_VISIBLE_HOLD_TICKS
 }
 
 fn find_verified_carrier_slot(
@@ -2657,18 +3352,93 @@ impl StateHasher {
 
 #[cfg(test)]
 mod tests {
-    use super::{missing_walk_command, sanitize_decision, sanitize_walk};
-    use crate::bot::{BotDecision, RhaiBotHost};
-    use crate::gametype::RhaiGametypeHost;
-    use crate::{ServerConfig, ServerMatch};
+    use super::{
+        BotSnapshotProjection, PlayerProjection, SimEvent, missing_walk_command, sanitize_decision,
+        sanitize_walk,
+    };
+    use crate::bot::{BotContext, BotDecision, BotProgram, RhaiBotHost};
+    use crate::gametype::{HudValues, RhaiGametypeHost, ScriptValue};
+    use crate::{ServerConfig, ServerMatch, ServerResult};
+    use qf_content::bsp::entities::Entity;
     use qf_math::{Angles, Vec3, ViewAngles};
-    use qf_protocol::{ServerFlags, SlotId};
-    use qf_sim::combat::Team;
+    use qf_protocol::{NetGameEvent, ServerFlags, SlotId};
+    use qf_sim::combat::{Projectile, Team, WeaponId};
     use qf_sim::entities::BrushModels;
     use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
     use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
+    #[derive(Default)]
+    struct VisibilityWorld {
+        blocked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PmoveWorld for VisibilityWorld {
+        fn trace(
+            &self,
+            start: Vec3,
+            mins: Vec3,
+            maxs: Vec3,
+            end: Vec3,
+            _contents_mask: u32,
+        ) -> PmTrace {
+            if !self.blocked.load(std::sync::atomic::Ordering::Relaxed)
+                || mins != Vec3::ZERO
+                || maxs != Vec3::ZERO
+            {
+                return PmTrace::miss(end);
+            }
+            let in_wall = |point: Vec3| {
+                (400.0..=450.0).contains(&point[0])
+                    && (-128.0..=128.0).contains(&point[1])
+                    && (0.0..=180.0).contains(&point[2])
+            };
+            if in_wall(start) {
+                let mut trace = PmTrace::miss(start);
+                trace.fraction = 0.0;
+                trace.start_solid = true;
+                trace.contents = qf_sim::movement::pmove::CONTENTS_SOLID;
+                return trace;
+            }
+            let dx = end[0] - start[0];
+            if dx == 0.0 {
+                return PmTrace::miss(end);
+            }
+            let fraction = (400.0 - start[0]) / dx;
+            if !(0.0..=1.0).contains(&fraction) {
+                return PmTrace::miss(end);
+            }
+            let point = start.lerp(end, fraction);
+            if !in_wall(point) {
+                return PmTrace::miss(end);
+            }
+            let mut trace = PmTrace::miss(point);
+            trace.fraction = fraction;
+            trace.contents = qf_sim::movement::pmove::CONTENTS_SOLID;
+            trace
+        }
+
+        fn point_contents(&self, _point: Vec3) -> u32 {
+            0
+        }
+    }
+
+    impl BrushModels for VisibilityWorld {
+        fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
+            (index == 9).then_some((Vec3::new(0.0, -24.0, 0.0), Vec3::new(50.0, 24.0, 128.0)))
+        }
+
+        fn box_touches_model(
+            &self,
+            _index: usize,
+            _origin: Vec3,
+            _mins: Vec3,
+            _maxs: Vec3,
+        ) -> bool {
+            false
+        }
+    }
     #[derive(Default)]
     struct EmptyWorld;
 
@@ -2701,6 +3471,1003 @@ mod tests {
         ) -> bool {
             false
         }
+    }
+
+    const SPATIAL_PRIVACY_SCRIPT: &str = r#"
+        fn spawn_filter() { #{ mode_tag: "spatial-privacy", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            if id == 1 { g.spawn_at(id, [800.0, 0.0, 24.0], 180.0); }
+            else { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+            g.set_health(id, 100.0);
+        }
+        fn hud(g, id) { #{ can_shoot: false } }
+    "#;
+
+    fn spatial_privacy_match(world: Arc<VisibilityWorld>) -> ServerMatch {
+        let game_type = RhaiGametypeHost::compile(SPATIAL_PRIVACY_SCRIPT).unwrap();
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 0xD_01,
+                max_clients: 4,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        game.add_bot(
+            SlotId::new(2).unwrap(),
+            "bot-viewer".into(),
+            Box::new(RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }").unwrap()),
+        )
+        .unwrap();
+        game.add_human(SlotId::new(0).unwrap(), "human-viewer".into(), Team::Alpha)
+            .unwrap();
+        game.add_human(SlotId::new(1).unwrap(), "source".into(), Team::Alpha)
+            .unwrap();
+        game.add_human(SlotId::new(3).unwrap(), "spectator".into(), Team::Spectator)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        game
+    }
+
+    fn spatial_test_players(game: &ServerMatch) -> BTreeMap<u8, PlayerProjection> {
+        (0_u8..4)
+            .map(|slot| {
+                (
+                    slot,
+                    PlayerProjection {
+                        player: game
+                            .inner
+                            .sim
+                            .map()
+                            .get_player(usize::from(slot))
+                            .expect("test player"),
+                        walk: game
+                            .inner
+                            .sim
+                            .map()
+                            .player(slot)
+                            .expect("test walk player")
+                            .clone(),
+                        noclip: game.inner.sim.noclip(slot),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn spatial_event(origin: Vec3) -> Vec<NetGameEvent> {
+        vec![
+            NetGameEvent::Explosion { origin },
+            NetGameEvent::Sound(qf_sim::sound::SoundEvent::Play {
+                sound: qf_sim::sound::SoundName::Path("sounds/world/test".into()),
+                position: qf_sim::sound::SoundPosition::World {
+                    origin,
+                    attenuation: 1.0,
+                },
+                volume: 1.0,
+                channel: qf_sim::sound::SoundChannel::Auto,
+            }),
+            NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                key: 77,
+                sound: qf_sim::sound::SoundName::Path("sounds/world/loop".into()),
+                position: qf_sim::sound::SoundPosition::World {
+                    origin,
+                    attenuation: 1.0,
+                },
+                volume: 1.0,
+            }),
+            NetGameEvent::Pickup {
+                event: qf_sim::combat::pickups::PickupEvent::PickedUp {
+                    pickup: 11,
+                    item: qf_sim::combat::items::ItemId(0),
+                    player: 1,
+                },
+                origin,
+            },
+            NetGameEvent::Pickup {
+                event: qf_sim::combat::pickups::PickupEvent::Respawned {
+                    pickup: 11,
+                    item: qf_sim::combat::items::ItemId(0),
+                },
+                origin,
+            },
+            NetGameEvent::Announcement {
+                text: "public state".into(),
+            },
+            NetGameEvent::Sound(qf_sim::sound::SoundEvent::Play {
+                sound: qf_sim::sound::SoundName::Path("sounds/world/local".into()),
+                position: qf_sim::sound::SoundPosition::Local,
+                volume: 1.0,
+                channel: qf_sim::sound::SoundChannel::Auto,
+            }),
+            NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                key: 88,
+                sound: qf_sim::sound::SoundName::Path("sounds/world/local-loop".into()),
+                position: qf_sim::sound::SoundPosition::Local,
+                volume: 1.0,
+            }),
+            NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key: 77 }),
+        ]
+    }
+
+    fn world_loop_start(origin: Vec3) -> NetGameEvent {
+        NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+            key: 77,
+            sound: qf_sim::sound::SoundName::Path("sounds/world/loop".into()),
+            position: qf_sim::sound::SoundPosition::World {
+                origin,
+                attenuation: 1.0,
+            },
+            volume: 1.0,
+        })
+    }
+
+    fn loop_start_count(events: &[NetGameEvent], key: u32) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                        key: found,
+                        position: qf_sim::sound::SoundPosition::World { .. },
+                        ..
+                    }) if *found == key
+                )
+            })
+            .count()
+    }
+
+    fn loop_stop_count(events: &[NetGameEvent], key: u32) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key: found })
+                        if *found == key
+                )
+            })
+            .count()
+    }
+
+    const LOOP_TEST_SCRIPT: &str = r#"
+        fn spawn_filter() { #{ mode_tag: "loop-test", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+        fn hud(g, id) { #{ can_shoot: false } }
+    "#;
+
+    fn loop_test_entity(properties: &[(&str, &str)]) -> Entity {
+        Entity {
+            properties: properties
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn loop_test_match(world: Arc<VisibilityWorld>, entities: &[Entity]) -> ServerMatch {
+        let game_type = RhaiGametypeHost::compile(LOOP_TEST_SCRIPT).unwrap();
+        ServerMatch::with_world(
+            ServerConfig {
+                seed: 0xD_77,
+                max_clients: 4,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            entities,
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct LoopEventRecorder(Arc<Mutex<Vec<NetGameEvent>>>);
+
+    impl BotProgram for LoopEventRecorder {
+        fn init_bot(&mut self, _bot: &mut BotContext<'_>) -> ServerResult<()> {
+            Ok(())
+        }
+
+        fn tick_bot(&mut self, _bot: &mut BotContext<'_>) -> ServerResult<BotDecision> {
+            Ok(BotDecision::neutral())
+        }
+
+        fn on_bot_event(
+            &mut self,
+            _bot: &mut BotContext<'_>,
+            event: &NetGameEvent,
+        ) -> ServerResult<()> {
+            if matches!(
+                event,
+                NetGameEvent::Sound(
+                    qf_sim::sound::SoundEvent::LoopStart { .. }
+                        | qf_sim::sound::SoundEvent::LoopStop { .. }
+                )
+            ) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+            Ok(())
+        }
+
+        fn state_hash(&self) -> u64 {
+            0
+        }
+    }
+    fn spatial_event_count(events: &[NetGameEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    NetGameEvent::Explosion { .. }
+                        | NetGameEvent::Pickup { .. }
+                        | NetGameEvent::Sound(
+                            qf_sim::sound::SoundEvent::Play {
+                                position: qf_sim::sound::SoundPosition::World { .. },
+                                ..
+                            } | qf_sim::sound::SoundEvent::LoopStart {
+                                position: qf_sim::sound::SoundPosition::World { .. },
+                                ..
+                            }
+                        )
+                )
+            })
+            .count()
+    }
+
+    fn bot_projectile_count(snapshot: &super::BotSnapshot) -> usize {
+        match snapshot.values.get("visible_projectiles") {
+            Some(ScriptValue::Array(projectiles)) => projectiles.len(),
+            _ => panic!("bot snapshot contains visible_projectiles"),
+        }
+    }
+
+    #[test]
+    fn spatial_events_require_recipient_visibility_but_keep_public_state_and_loop_stops() {
+        let world = Arc::new(VisibilityWorld::default());
+        let game = spatial_privacy_match(world.clone());
+        let hidden_origin = Vec3::new(800.0, 0.0, 24.0);
+        let events = spatial_event(hidden_origin);
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        for (slot, kind) in [(0, "human"), (2, "bot")] {
+            let recipient = SlotId::new(slot).unwrap();
+            let filtered = game.inner.filter_events_for_recipient(recipient, &events);
+            assert!(
+                spatial_event_count(&filtered) == 0,
+                "hidden world coordinates and pickup identity are withheld from {kind} recipients"
+            );
+            assert!(filtered.iter().any(|event| matches!(
+                event,
+                NetGameEvent::Announcement { text } if text == "public state"
+            )));
+            assert!(filtered.iter().any(|event| matches!(
+                event,
+                NetGameEvent::Sound(qf_sim::sound::SoundEvent::Play {
+                    position: qf_sim::sound::SoundPosition::Local,
+                    ..
+                })
+            )));
+            assert!(filtered.iter().any(|event| matches!(
+                event,
+                NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key: 77 })
+            )));
+            assert!(filtered.iter().any(|event| matches!(
+                event,
+                NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStart {
+                    key: 88,
+                    position: qf_sim::sound::SoundPosition::Local,
+                    ..
+                })
+            )));
+        }
+
+        let actor_events = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(1).unwrap(), &events);
+        assert!(
+            spatial_event_count(&actor_events) == 5,
+            "the source retains local events"
+        );
+        let spectator_events = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(3).unwrap(), &events);
+        assert!(
+            spatial_event_count(&spectator_events) == 5,
+            "spectators retain world events"
+        );
+
+        let identity_only = NetGameEvent::Pickup {
+            event: qf_sim::combat::pickups::PickupEvent::PickedUp {
+                pickup: 12,
+                item: qf_sim::combat::items::ItemId(0),
+                player: 1,
+            },
+            origin: Vec3::new(100.0, 0.0, 24.0),
+        };
+        for slot in [0, 2] {
+            assert!(
+                game.inner
+                    .filter_events_for_recipient(
+                        SlotId::new(slot).unwrap(),
+                        std::slice::from_ref(&identity_only)
+                    )
+                    .is_empty(),
+                "a visible pickup origin does not authorize a hidden picker identity"
+            );
+        }
+
+        world
+            .blocked
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for slot in [0, 2] {
+            let filtered = game
+                .inner
+                .filter_events_for_recipient(SlotId::new(slot).unwrap(), &events);
+            assert!(
+                spatial_event_count(&filtered) == 5,
+                "clear LOS exposes spatial events"
+            );
+        }
+    }
+
+    #[test]
+    fn active_world_loops_resynchronize_across_visibility_for_humans_and_bots() {
+        let world = Arc::new(VisibilityWorld::default());
+        let mut game = spatial_privacy_match(world.clone());
+        let _ = game.inner.drain_events();
+        let start = world_loop_start(Vec3::new(800.0, 0.0, 24.0));
+        let recipients = [SlotId::new(0).unwrap(), SlotId::new(2).unwrap()];
+        let initial_hash = game.inner.state_hash();
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        for recipient in recipients {
+            let hidden = game
+                .inner
+                .filter_events_for_recipient(recipient, std::slice::from_ref(&start));
+            assert_eq!(loop_start_count(&hidden, 77), 0);
+        }
+        assert_eq!(game.inner.state_hash(), initial_hash);
+
+        let authoritative_snapshot = game.inner.drain_events();
+        assert_eq!(loop_start_count(&authoritative_snapshot, 77), 1);
+        world
+            .blocked
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for recipient in recipients {
+            let visible = game
+                .inner
+                .filter_events_for_recipient(recipient, &authoritative_snapshot);
+            assert_eq!(loop_start_count(&visible, 77), 1);
+            let duplicate = game
+                .inner
+                .filter_events_for_recipient(recipient, &authoritative_snapshot);
+            assert_eq!(loop_start_count(&duplicate, 77), 0);
+            assert_eq!(loop_stop_count(&duplicate, 77), 0);
+        }
+        assert_eq!(game.inner.state_hash(), initial_hash);
+
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let still_active = game.inner.drain_events();
+        for recipient in recipients {
+            let hidden_again = game
+                .inner
+                .filter_events_for_recipient(recipient, &still_active);
+            assert_eq!(loop_start_count(&hidden_again, 77), 0);
+            assert_eq!(loop_stop_count(&hidden_again, 77), 1);
+        }
+
+        let stop = NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop { key: 77 });
+        for recipient in recipients {
+            let stopped = game
+                .inner
+                .filter_events_for_recipient(recipient, std::slice::from_ref(&stop));
+            assert_eq!(loop_stop_count(&stopped, 77), 1);
+        }
+        assert_eq!(game.inner.state_hash(), initial_hash);
+    }
+
+    #[test]
+    fn late_join_receives_an_already_active_visible_world_loop() {
+        let world = Arc::new(VisibilityWorld::default());
+        let mut game = spatial_privacy_match(world.clone());
+        let start = world_loop_start(Vec3::new(800.0, 0.0, 24.0));
+        let viewer = SlotId::new(0).unwrap();
+        let first = game
+            .inner
+            .filter_events_for_recipient(viewer, std::slice::from_ref(&start));
+        assert_eq!(loop_start_count(&first, 77), 1);
+
+        game.remove(viewer).unwrap();
+        game.tick(&[]).unwrap();
+        game.add_human(viewer, "late-viewer".into(), Team::Alpha)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        let joined = game.inner.filter_events_for_recipient(viewer, &[]);
+        assert_eq!(loop_start_count(&joined, 77), 1);
+    }
+
+    #[test]
+    fn active_world_loop_tracks_mover_door_open_and_close_for_human_and_bot() {
+        let world = Arc::new(VisibilityWorld::default());
+        let entities = [
+            loop_test_entity(&[("classname", "worldspawn")]),
+            loop_test_entity(&[
+                ("classname", "func_door"),
+                ("model", "*9"),
+                ("targetname", "loop-door"),
+                ("origin", "400 0 0"),
+                ("angle", "90"),
+                ("speed", "1000"),
+                ("wait", "0.08"),
+                ("lip", "-100"),
+            ]),
+        ];
+        let mut game = loop_test_match(world.clone(), &entities);
+        game.add_human(SlotId::new(0).unwrap(), "human-viewer".into(), Team::Alpha)
+            .unwrap();
+        game.add_bot(
+            SlotId::new(2).unwrap(),
+            "bot-viewer".into(),
+            Box::new(RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }").unwrap()),
+        )
+        .unwrap();
+        game.tick(&[]).unwrap();
+
+        let start = world_loop_start(Vec3::new(800.0, 0.0, 24.0));
+        let recipients = [SlotId::new(0).unwrap(), SlotId::new(2).unwrap()];
+        for recipient in recipients {
+            let hidden = game
+                .inner
+                .filter_events_for_recipient(recipient, std::slice::from_ref(&start));
+            assert_eq!(loop_start_count(&hidden, 77), 0);
+        }
+
+        let mut time_ms = i64::try_from(game.inner.sim.map().tick())
+            .expect("test tick fits i64")
+            .saturating_mul(8);
+        assert!(game.inner.sim.map_mut().activate(1, time_ms));
+        let mut starts = [0; 2];
+        let mut stops = [0; 2];
+        for _ in 1..=80 {
+            time_ms += 8;
+            game.inner
+                .sim
+                .map_mut()
+                .step_movers(world.as_ref(), world.as_ref(), time_ms, None);
+            for (index, recipient) in recipients.into_iter().enumerate() {
+                let projected = game.inner.filter_events_for_recipient(recipient, &[]);
+                starts[index] += loop_start_count(&projected, 77);
+                stops[index] += loop_stop_count(&projected, 77);
+            }
+            if starts == [1, 1] && stops == [1, 1] {
+                break;
+            }
+        }
+        assert_eq!(
+            starts,
+            [1, 1],
+            "opening the mover authorizes both recipients"
+        );
+        assert_eq!(stops, [1, 1], "closing the mover revokes both recipients");
+    }
+
+    #[test]
+    fn bot_receives_visibility_resync_without_a_new_loop_event() {
+        let world = Arc::new(VisibilityWorld::default());
+        let mut game = loop_test_match(world.clone(), &[]);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        game.add_human(SlotId::new(0).unwrap(), "human".into(), Team::Alpha)
+            .unwrap();
+        game.add_bot(
+            SlotId::new(2).unwrap(),
+            "recorder".into(),
+            Box::new(LoopEventRecorder(received.clone())),
+        )
+        .unwrap();
+        game.tick(&[]).unwrap();
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        game.inner
+            .pending_bot_events
+            .push(world_loop_start(Vec3::new(800.0, 0.0, 24.0)));
+        game.tick(&[]).unwrap();
+        assert!(received.lock().unwrap().is_empty());
+
+        world
+            .blocked
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        game.tick(&[]).unwrap();
+        assert_eq!(loop_start_count(&received.lock().unwrap(), 77), 1);
+        game.tick(&[]).unwrap();
+        assert_eq!(loop_start_count(&received.lock().unwrap(), 77), 1);
+    }
+
+    #[test]
+    fn bomb_round_reset_clears_active_and_recipient_loop_state() {
+        let world = Arc::new(VisibilityWorld::default());
+        let game = spatial_privacy_match(world);
+        let mut previous = game.inner.history.back().unwrap().clone();
+        let mut current = previous.clone();
+        previous.hud = vec![(
+            SlotId::new(0).unwrap(),
+            qf_protocol::GametypeHudWire::Bomb(qf_protocol::BombHudWire {
+                match_state: "playing".into(),
+                round_state: "round".into(),
+                round: 4,
+                clock_ms: 0,
+                score: [0, 0],
+                attacker: false,
+                carrying: false,
+                bomb: "idle".into(),
+                bomb_origin: None,
+                site: String::new(),
+                plant_site: String::new(),
+                progress: 0.0,
+                winner: -1,
+                can_shoot: false,
+                ready: false,
+                carrier_pref: false,
+                spectating: false,
+            }),
+        )];
+        current.hud = vec![(
+            SlotId::new(0).unwrap(),
+            qf_protocol::GametypeHudWire::Bomb(qf_protocol::BombHudWire {
+                match_state: "playing".into(),
+                round_state: "pre".into(),
+                round: 5,
+                clock_ms: 0,
+                score: [0, 0],
+                attacker: false,
+                carrying: false,
+                bomb: "idle".into(),
+                bomb_origin: None,
+                site: String::new(),
+                plant_site: String::new(),
+                progress: 0.0,
+                winner: -1,
+                can_shoot: false,
+                ready: false,
+                carrier_pref: false,
+                spectating: false,
+            }),
+        )];
+        assert!(super::bomb_round_reset(&previous, &current));
+        current.hud = vec![(
+            SlotId::new(0).unwrap(),
+            qf_protocol::GametypeHudWire::Freeplay { can_shoot: false },
+        )];
+        assert!(!super::bomb_round_reset(&previous, &current));
+
+        let NetGameEvent::Sound(loop_event) = world_loop_start(Vec3::new(800.0, 0.0, 24.0)) else {
+            unreachable!()
+        };
+        game.inner
+            .active_world_loops
+            .borrow_mut()
+            .insert(77, loop_event.clone());
+        game.inner
+            .authorized_active_loops
+            .borrow_mut()
+            .insert(0, BTreeMap::from([(77, loop_event)]));
+        let stops = game.inner.clear_active_world_loops();
+        assert_eq!(loop_stop_count(&stops, 77), 1);
+        assert!(game.inner.active_world_loops.borrow().is_empty());
+        assert!(game.inner.authorized_active_loops.borrow().is_empty());
+    }
+
+    #[test]
+    fn projectile_snapshots_require_strict_los_for_humans_and_bots() {
+        let world = Arc::new(VisibilityWorld::default());
+        let game = spatial_privacy_match(world.clone());
+        let players = spatial_test_players(&game);
+        let projectile = Projectile {
+            id: 901,
+            owner: 1,
+            weapon: WeaponId::RocketLauncher,
+            origin: Vec3::new(800.0, 0.0, 24.0),
+            velocity: Vec3::new(100.0, 0.0, 0.0),
+            age_ms: 0,
+        };
+        let projectiles = [projectile.clone()];
+        let slots = [0, 1, 2, 3];
+        let hud = HudValues::default();
+        let bot_count = |movers: &[qf_sim::entities::MoverPose]| {
+            let snapshot = game.inner.make_bot_snapshot(BotSnapshotProjection {
+                slot: 2,
+                owner: &players[&2],
+                players: &players,
+                hud: &hud,
+                objectives: &[],
+                projectiles: &projectiles,
+                movers,
+            });
+            bot_projectile_count(&snapshot)
+        };
+        let recipient_has_projectile = |views: &[(SlotId, Vec<Projectile>)], slot: u8| {
+            views.iter().any(|(recipient, visible)| {
+                recipient.as_u8() == slot && visible.iter().any(|value| value.id == projectile.id)
+            })
+        };
+
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let hidden = game
+            .inner
+            .project_projectile_views(&slots, &players, &projectiles, &[]);
+        assert!(
+            !recipient_has_projectile(&hidden, 0),
+            "wall hides it from a human teammate"
+        );
+        assert!(
+            !recipient_has_projectile(&hidden, 2),
+            "wall hides it from a bot teammate"
+        );
+        assert!(
+            recipient_has_projectile(&hidden, 1),
+            "the owner retains its projectile"
+        );
+        assert!(
+            recipient_has_projectile(&hidden, 3),
+            "spectators retain projectile views"
+        );
+        assert_eq!(
+            bot_count(&[]),
+            0,
+            "bot snapshots use the same strict wall LOS"
+        );
+
+        world
+            .blocked
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let exposed = game
+            .inner
+            .project_projectile_views(&slots, &players, &projectiles, &[]);
+        assert!(recipient_has_projectile(&exposed, 0));
+        assert!(recipient_has_projectile(&exposed, 2));
+        assert_eq!(bot_count(&[]), 1);
+
+        let mover = [qf_sim::entities::MoverPose {
+            entity: 1,
+            model: 9,
+            origin: Vec3::new(400.0, 0.0, 0.0),
+            angles: Vec3::ZERO,
+        }];
+        let mover_hidden =
+            game.inner
+                .project_projectile_views(&slots, &players, &projectiles, &mover);
+        assert!(
+            !recipient_has_projectile(&mover_hidden, 0),
+            "mover occludes human view"
+        );
+        assert!(
+            !recipient_has_projectile(&mover_hidden, 2),
+            "mover occludes bot view"
+        );
+        assert_eq!(bot_count(&mover), 0, "bot snapshots honor mover occlusion");
+    }
+
+    #[test]
+    fn current_mover_pose_blocks_center_and_wire_trace() {
+        let world = Arc::new(VisibilityWorld::default());
+        let game_type = RhaiGametypeHost::compile(
+            "fn spawn_filter() { #{mode_tag: \"mover-los\", team_based: false, spawn_pickups: false, max_players_in_team: 0} } fn init(g) { } fn tick(g) { }",
+        )
+        .unwrap();
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 8,
+                max_clients: 1,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        let start = Vec3::new(0.0, 0.0, 64.0);
+        let end = Vec3::new(800.0, 0.0, 64.0);
+        let closed = [qf_sim::entities::MoverPose {
+            entity: 1,
+            model: 9,
+            origin: Vec3::new(400.0, 0.0, 0.0),
+            angles: Vec3::ZERO,
+        }];
+        let open = [qf_sim::entities::MoverPose {
+            origin: Vec3::new(400.0, 0.0, 200.0),
+            ..closed[0]
+        }];
+        assert!(!game.inner.trace_los(start, end, &closed));
+        assert!(game.inner.trace_los(start, end, &open));
+        game.tick(&[]).unwrap();
+    }
+    #[test]
+    fn held_roster_pose_never_authorizes_hidden_actor_events() {
+        let source = r#"
+            fn spawn_filter() { #{mode_tag: "event-privacy", team_based: true, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { }
+            fn on_player_joined(g, id) {
+                if id == 0 { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+                else { g.spawn_at(id, [800.0, 0.0, 24.0], 0.0); }
+                g.set_health(id, 100.0);
+                g.set_armor(id, 0.0);
+            }
+            fn hud(g, id) { #{ can_shoot: false } }
+        "#;
+        let world = Arc::new(VisibilityWorld::default());
+        let game_type = RhaiGametypeHost::compile(source).unwrap();
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 9,
+                max_clients: 2,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world.clone(),
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        game.add_human(SlotId::new(0).unwrap(), "viewer".into(), Team::Alpha)
+            .unwrap();
+        game.add_human(SlotId::new(1).unwrap(), "actor".into(), Team::Beta)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        assert!(
+            game.frame(None).unwrap().roster_views[0].1[1]
+                .pose
+                .is_some()
+        );
+
+        world
+            .blocked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        game.tick(&[]).unwrap();
+        assert!(
+            game.frame(None).unwrap().roster_views[0].1[1]
+                .pose
+                .is_some()
+        );
+
+        let actor = SlotId::new(1).unwrap();
+        let viewer = SlotId::new(0).unwrap();
+        let events = vec![
+            qf_protocol::NetGameEvent::attributed_pmove(
+                actor,
+                qf_sim::movement::pmove::PredictedEvent {
+                    event: qf_sim::movement::pmove::PmEvent::Jump,
+                    parameter: 0,
+                },
+                Vec3::new(800.0, 0.0, 24.0),
+            ),
+            qf_protocol::NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::JumpPad {
+                entity: 0,
+                actor: Some(1),
+                origin: Vec3::new(800.0, 0.0, 24.0),
+                velocity: Vec3::new(0.0, 0.0, 400.0),
+            }),
+            qf_protocol::NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::Hurt {
+                entity: 2,
+                victim: Some(1),
+                damage: 10,
+                kill: false,
+                no_protection: false,
+            }),
+            qf_protocol::NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::Teleport {
+                entity: 1,
+                actor: Some(1),
+                origin: Vec3::new(300.0, 0.0, 24.0),
+                destination: qf_sim::entities::Destination {
+                    origin: Vec3::new(800.0, 0.0, 24.0),
+                    angles: Vec3::ZERO,
+                },
+                velocity: Vec3::ZERO,
+            }),
+        ];
+        assert!(
+            game.inner
+                .filter_events_for_recipient(viewer, &events)
+                .is_empty()
+        );
+        let self_events = game.inner.filter_events_for_recipient(actor, &events);
+        assert_eq!(self_events.len(), events.len());
+    }
+
+    #[test]
+    fn damage_feedback_uses_applied_outcome_and_is_recipient_targeted() {
+        let source = r#"
+            fn spawn_filter() { #{mode_tag: "feedback", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { this.deny = false; }
+            fn tick(g) { }
+            fn on_player_joined(g, id) {
+                g.spawn_at(id, [id * 100.0, 0.0, 24.0], 0.0);
+                g.set_health(id, 100.0);
+                g.set_armor(id, 0.0);
+            }
+            fn on_command(g, id, name, args) {
+                if name == "deny" { this.deny = true; return true; }
+                false
+            }
+            fn on_damage(g, victim, attacker, amount, cause) {
+                if this.deny { return; }
+                g.apply_damage(victim, amount / 2.0);
+            }
+            fn hud(g, id) { #{ can_shoot: false } }
+        "#;
+        let game_type = RhaiGametypeHost::compile(source).unwrap();
+        let world = Arc::new(EmptyWorld);
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 10,
+                max_clients: 3,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        for (slot, team) in [(0, Team::Alpha), (1, Team::Beta), (2, Team::Alpha)] {
+            game.add_human(SlotId::new(slot).unwrap(), format!("p{slot}"), team)
+                .unwrap();
+        }
+        game.tick(&[]).unwrap();
+        game.inner.pending_sim_events.extend([
+            SimEvent::Damage(qf_sim::combat::DamageRequest {
+                victim: 1,
+                attacker: Some(0),
+                amount: 20.0,
+                cause: qf_sim::combat::DamageCause::Weapon,
+            }),
+            SimEvent::Damage(qf_sim::combat::DamageRequest {
+                victim: 0,
+                attacker: Some(2),
+                amount: 12.0,
+                cause: qf_sim::combat::DamageCause::Blast,
+            }),
+            SimEvent::Damage(qf_sim::combat::DamageRequest {
+                victim: 1,
+                attacker: None,
+                amount: 6.0,
+                cause: qf_sim::combat::DamageCause::World,
+            }),
+        ]);
+        game.tick(&[]).unwrap();
+        let events = game.drain_events();
+        let victim_one_damage: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                qf_protocol::NetGameEvent::VictimDamage {
+                    victim,
+                    applied_damage,
+                } if victim.as_u8() == 1 => Some(*applied_damage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(victim_one_damage, vec![10.0, 3.0]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::HitConfirm { attacker, victim, applied_damage }
+                if attacker.as_u8() == 0 && victim.as_u8() == 1 && *applied_damage == 10.0
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::HitConfirm { attacker, victim, applied_damage }
+                if attacker.as_u8() == 2 && victim.as_u8() == 0 && *applied_damage == 6.0
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, qf_protocol::NetGameEvent::HitConfirm { .. }))
+                .count(),
+            2,
+        );
+
+        let for_zero = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(0).unwrap(), &events);
+        assert!(for_zero.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::HitConfirm { attacker, victim, applied_damage }
+                if attacker.as_u8() == 0 && victim.as_u8() == 1 && *applied_damage == 10.0
+        )));
+        assert!(for_zero.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::VictimDamage { victim, applied_damage }
+                if victim.as_u8() == 0 && *applied_damage == 6.0
+        )));
+        assert!(!for_zero.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::VictimDamage { victim, .. } if victim.as_u8() == 1
+        )));
+        let for_two = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(2).unwrap(), &events);
+        assert!(for_two.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::HitConfirm { attacker, .. } if attacker.as_u8() == 2
+        )));
+        assert!(
+            !for_two
+                .iter()
+                .any(|event| matches!(event, qf_protocol::NetGameEvent::VictimDamage { .. }))
+        );
+
+        game.command(super::super::MatchCommand {
+            slot: SlotId::new(0).unwrap(),
+            name: "deny".into(),
+            args: String::new(),
+        })
+        .unwrap();
+        game.inner
+            .pending_sim_events
+            .push(SimEvent::Damage(qf_sim::combat::DamageRequest {
+                victim: 1,
+                attacker: Some(0),
+                amount: 99.0,
+                cause: qf_sim::combat::DamageCause::Weapon,
+            }));
+        game.tick(&[]).unwrap();
+        assert!(!game.drain_events().iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::VictimDamage { .. }
+                | qf_protocol::NetGameEvent::HitConfirm { .. }
+        )));
+    }
+    #[test]
+    fn roster_hold_tick_age_handles_wrapping_and_the_32_tick_boundary() {
+        assert!(super::visibility_hold_is_recent(0, u32::MAX));
+        assert!(super::visibility_hold_is_recent(31, u32::MAX));
+        assert!(!super::visibility_hold_is_recent(32, u32::MAX));
+        assert!(super::visibility_hold_is_recent(132, 100));
+        assert!(!super::visibility_hold_is_recent(133, 100));
     }
 
     #[test]

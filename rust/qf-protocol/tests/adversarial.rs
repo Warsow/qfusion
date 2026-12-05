@@ -15,7 +15,7 @@ use qf_sim::combat::{
     Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId, WeaponState,
 };
 use qf_sim::entities::{Destination, MoverPose, TriggerEvent, Victim};
-use qf_sim::movement::pmove::{PmType, PmoveState, PmoveStats};
+use qf_sim::movement::pmove::{PmEvent, PmType, PmoveState, PmoveStats, PredictedEvent};
 use qf_sim::movement::walk::WalkCommand;
 use qf_sim::sound::{PlayerSound, SoundChannel, SoundEvent, SoundName, SoundPosition};
 
@@ -172,7 +172,7 @@ fn golden_header_and_sequence_boundaries_are_stable() {
     let mut bytes = [0_u8; MAX_DATAGRAM];
     encode_header(&header, &mut bytes).unwrap();
     assert_eq!(&bytes[..4], b"QFNP");
-    assert_eq!(bytes[4], 2);
+    assert_eq!(bytes[4], PROTOCOL_VERSION);
     assert_eq!(bytes[5], 2);
     assert_eq!(&bytes[6..8], &1172_u16.to_be_bytes());
     assert_eq!(decode_header(&bytes[..HEADER_LEN + 1172]).unwrap(), header);
@@ -195,6 +195,67 @@ fn golden_header_and_sequence_boundaries_are_stable() {
         decode_header(&bytes[..27]),
         Err(ProtocolError::Truncated)
     ));
+}
+
+#[test]
+fn legacy_headers_and_v3_changed_event_payload_are_rejected_before_body_decode() {
+    let mut payload = [0_u8; MAX_DATAGRAM];
+    let hello = HandshakeMsg::Hello {
+        client_nonce: 0x1020_3040_5060_7080,
+        version: 2,
+        name: "legacy-client".into(),
+    };
+    let payload_len = encode_handshake(&hello, &mut payload).unwrap();
+    let mut datagram = [0_u8; MAX_DATAGRAM];
+    encode_header(
+        &PacketHeader {
+            kind: PacketKind::Handshake,
+            payload_len: payload_len as u16,
+            sequence: 0,
+            ack: 0,
+            ack_bits: 0,
+            session_token: 0,
+            tick: 0,
+        },
+        &mut datagram,
+    )
+    .unwrap();
+    datagram[4] = 2;
+    datagram[HEADER_LEN..HEADER_LEN + payload_len].copy_from_slice(&payload[..payload_len]);
+    assert_eq!(
+        decode_header(&datagram[..HEADER_LEN + payload_len]),
+        Err(ProtocolError::UnsupportedVersion(2))
+    );
+
+    let changed_payload = S2CReliable::Events {
+        server_tick: 10,
+        events: vec![NetGameEvent::HitConfirm {
+            attacker: slot(1),
+            victim: slot(2),
+            applied_damage: 12.5,
+        }],
+    };
+    let payload_len = encode_s2c(&changed_payload, &mut payload).unwrap();
+    let mut datagram = [0_u8; MAX_DATAGRAM];
+    encode_header(
+        &PacketHeader {
+            kind: PacketKind::Session,
+            payload_len: payload_len as u16,
+            sequence: 1,
+            ack: 0,
+            ack_bits: 0,
+            session_token: 1,
+            tick: 10,
+        },
+        &mut datagram,
+    )
+    .unwrap();
+    datagram[4] = 2;
+    datagram[HEADER_LEN..HEADER_LEN + payload_len].copy_from_slice(&payload[..payload_len]);
+    assert_eq!(
+        decode_header(&datagram[..HEADER_LEN + payload_len]),
+        Err(ProtocolError::UnsupportedVersion(2))
+    );
 }
 
 #[test]
@@ -254,7 +315,7 @@ fn all_handshake_messages_and_every_prefix_are_strict() {
         encode_handshake(
             &HandshakeMsg::Hello {
                 client_nonce: 0,
-                version: 2,
+                version: PROTOCOL_VERSION,
                 name: "x".into()
             },
             &mut [0; 128]
@@ -446,10 +507,14 @@ fn every_supported_net_event_variant_roundtrips() {
         }),
         NetGameEvent::Trigger(TriggerEvent::JumpPad {
             entity: 12,
+            actor: Some(3),
+            origin: Vec3::new(4.0, 5.0, 6.0),
             velocity: Vec3::new(0.0, 0.0, 900.0),
         }),
         NetGameEvent::Trigger(TriggerEvent::Teleport {
             entity: 13,
+            actor: Some(4),
+            origin: Vec3::new(-1.0, -2.0, -3.0),
             destination: Destination {
                 origin: Vec3::new(10.0, 20.0, 30.0),
                 angles: Vec3::new(5.0, 90.0, 0.0),
@@ -518,6 +583,23 @@ fn every_supported_net_event_variant_roundtrips() {
         NetGameEvent::Announcement {
             text: "Capture".into(),
         },
+        NetGameEvent::attributed_pmove(
+            slot(7),
+            PredictedEvent {
+                event: PmEvent::WallJump,
+                parameter: 12,
+            },
+            Vec3::new(7.0, 8.0, 9.0),
+        ),
+        NetGameEvent::VictimDamage {
+            victim: slot(8),
+            applied_damage: 12.5,
+        },
+        NetGameEvent::HitConfirm {
+            attacker: slot(7),
+            victim: slot(8),
+            applied_damage: 12.5,
+        },
     ];
     let mut out = [0_u8; 65536];
     let msg = S2CReliable::Events {
@@ -552,6 +634,227 @@ fn every_supported_net_event_variant_roundtrips() {
         })],
     };
     assert!(encode_s2c(&nan_sound, &mut out).is_err());
+}
+
+#[test]
+fn spatial_trigger_and_pmove_helpers_redact_unauthorized_or_unknown_actors() {
+    let pad = TriggerEvent::JumpPad {
+        entity: 2,
+        actor: Some(5),
+        origin: Vec3::new(1.0, 2.0, 3.0),
+        velocity: Vec3::new(0.0, 0.0, 500.0),
+    };
+    assert!(NetGameEvent::trigger_for_recipient(pad.clone(), false).is_none());
+    assert!(matches!(
+        NetGameEvent::trigger_for_recipient(pad, true),
+        Some(NetGameEvent::Trigger(TriggerEvent::JumpPad {
+            actor: Some(5),
+            ..
+        }))
+    ));
+    let unknown = TriggerEvent::Teleport {
+        entity: 3,
+        actor: None,
+        origin: Vec3::new(4.0, 5.0, 6.0),
+        destination: Destination {
+            origin: Vec3::new(7.0, 8.0, 9.0),
+            angles: Vec3::ZERO,
+        },
+        velocity: Vec3::ZERO,
+    };
+    assert!(NetGameEvent::trigger_for_recipient(unknown, true).is_none());
+
+    let kind = PredictedEvent {
+        event: PmEvent::Jump,
+        parameter: 0,
+    };
+    assert!(
+        NetGameEvent::attributed_pmove_for_recipient(slot(5), kind, Vec3::ONE, false).is_none()
+    );
+    assert!(NetGameEvent::attributed_pmove_for_recipient(slot(5), kind, Vec3::ONE, true).is_some());
+}
+
+#[test]
+fn reliable_event_batches_preserve_tick_order_and_fit_one_wire_chunk() {
+    let mut events: Vec<_> = (0..100)
+        .map(|parameter| {
+            NetGameEvent::attributed_pmove(
+                slot(3),
+                PredictedEvent {
+                    event: PmEvent::Jump,
+                    parameter,
+                },
+                Vec3::new(parameter as f32, 2.0, 3.0),
+            )
+        })
+        .collect();
+    events.push(NetGameEvent::KillFeed {
+        attacker: Some(slot(3)),
+        victim: slot(4),
+        weapon: WeaponId::RocketLauncher,
+    });
+
+    let batches = split_events_for_reliable(55, events).unwrap();
+    assert!(batches.len() > 2);
+    let mut decoded = Vec::new();
+    for batch in &batches {
+        let S2CReliable::Events {
+            server_tick,
+            events,
+        } = batch
+        else {
+            panic!("splitter only returns event messages");
+        };
+        assert_eq!(*server_tick, 55);
+        let mut bytes = [0_u8; MAX_RELIABLE_EVENT_BATCH_BYTES];
+        let len = encode_s2c(batch, &mut bytes).unwrap();
+        assert!(len <= MAX_RELIABLE_EVENT_BATCH_BYTES);
+        assert_eq!(decode_s2c(&bytes[..len]).unwrap(), *batch);
+        decoded.extend(events.iter().cloned());
+    }
+    let mut endpoint =
+        SessionEndpoint::<S2CReliable, C2SReliable>::new(token(0x5555), MonoTime::ZERO);
+    let first = &batches[0];
+    endpoint
+        .queue_reliable_with_class(first, first.reliability_class())
+        .unwrap();
+    let mut datagram = [0_u8; MAX_DATAGRAM];
+    let datagram_len = endpoint
+        .poll_transmit(MonoTime::ZERO, 55, None, &mut datagram)
+        .unwrap()
+        .unwrap();
+    assert!(datagram_len <= MAX_DATAGRAM);
+
+    assert_eq!(decoded.len(), 101);
+    assert!(
+        decoded[..100]
+            .iter()
+            .all(|event| event.reliability_class() == ReliableClass::Cosmetic)
+    );
+    assert!(decoded[..100].iter().enumerate().all(|(index, event)| {
+        matches!(event, NetGameEvent::Pmove { kind, .. } if kind.parameter == index as i32)
+    }));
+    assert_eq!(batches[0].reliability_class(), ReliableClass::Cosmetic);
+    assert!(matches!(&decoded[100], NetGameEvent::KillFeed { .. }));
+    assert_eq!(
+        batches.last().unwrap().reliability_class(),
+        ReliableClass::Critical
+    );
+
+    assert_eq!(
+        split_events_for_reliable(
+            56,
+            vec![
+                NetGameEvent::Pmove {
+                    actor: slot(3),
+                    kind: PredictedEvent {
+                        event: PmEvent::Jump,
+                        parameter: 0
+                    },
+                    origin: Vec3::ZERO,
+                };
+                MAX_RELIABLE_EVENTS_PER_TICK + 1
+            ],
+        ),
+        Err(ProtocolError::InvalidField("events.count"))
+    );
+    assert_eq!(
+        split_events_for_reliable(
+            57,
+            vec![NetGameEvent::Announcement {
+                text: "x".repeat(900)
+            }],
+        ),
+        Err(ProtocolError::InvalidField("events.event_too_large"))
+    );
+}
+
+#[test]
+fn actual_damage_feedback_is_finite_targeted_and_has_no_spatial_payload() {
+    let victim = NetGameEvent::victim_damage_feedback(slot(2), 13.5).unwrap();
+    let attacker = NetGameEvent::hit_confirmation(slot(1), slot(2), 13.5).unwrap();
+    assert!(
+        matches!(&victim, NetGameEvent::VictimDamage { victim: s, applied_damage } if *s == slot(2) && *applied_damage == 13.5)
+    );
+    assert!(
+        matches!(&attacker, NetGameEvent::HitConfirm { attacker: a, victim: v, applied_damage } if *a == slot(1) && *v == slot(2) && *applied_damage == 13.5)
+    );
+    assert_eq!(
+        NetGameEvent::victim_damage_feedback(slot(2), f32::NAN),
+        Err(ProtocolError::InvalidField(
+            "damage_feedback.applied_damage"
+        ))
+    );
+    assert_eq!(
+        NetGameEvent::hit_confirmation(slot(1), slot(2), 0.0),
+        Err(ProtocolError::InvalidField(
+            "damage_feedback.applied_damage"
+        ))
+    );
+
+    assert!(
+        NetGameEvent::victim_damage_for_recipient(slot(3), slot(2), 13.5)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        NetGameEvent::victim_damage_for_recipient(slot(2), slot(2), 13.5).unwrap(),
+        Some(NetGameEvent::VictimDamage { victim, .. }) if victim == slot(2)
+    ));
+    assert!(
+        NetGameEvent::hit_confirmation_for_recipient(slot(2), slot(1), slot(2), 13.5)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        NetGameEvent::hit_confirmation_for_recipient(slot(1), slot(1), slot(2), 13.5).unwrap(),
+        Some(NetGameEvent::HitConfirm { attacker, victim, .. })
+            if attacker == slot(1) && victim == slot(2)
+    ));
+
+    for (event, expected_len) in [(victim, 13), (attacker, 14)] {
+        let message = S2CReliable::Events {
+            server_tick: 10,
+            events: vec![event],
+        };
+        let mut bytes = [0_u8; MAX_RELIABLE_EVENT_BATCH_BYTES];
+        let len = encode_s2c(&message, &mut bytes).unwrap();
+        assert_eq!(len, expected_len);
+        assert_eq!(decode_s2c(&bytes[..len]).unwrap(), message);
+    }
+}
+
+#[test]
+fn cosmetic_backpressure_reserves_capacity_for_critical_reliable_messages() {
+    let token = token(0x4545);
+    let mut endpoint = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, MonoTime::ZERO);
+    let cosmetic = S2CReliable::Events {
+        server_tick: 1,
+        events: vec![NetGameEvent::Sound(SoundEvent::Play {
+            sound: SoundName::Path("sound/test".into()),
+            position: SoundPosition::Local,
+            volume: 1.0,
+            channel: SoundChannel::Auto,
+        })],
+    };
+    for _ in 0..MAX_RELIABLE_COSMETIC_MESSAGES {
+        assert_eq!(
+            endpoint.queue_reliable_with_class(&cosmetic, ReliableClass::Cosmetic),
+            Ok(ReliableAdmission::Queued)
+        );
+    }
+    assert_eq!(
+        endpoint.queue_reliable_with_class(&cosmetic, ReliableClass::Cosmetic),
+        Ok(ReliableAdmission::Backpressure)
+    );
+    let critical = S2CReliable::ServerPrint {
+        kind: PrintKind::Warning,
+        text: "authoritative".into(),
+    };
+    assert_eq!(
+        endpoint.queue_reliable_with_class(&critical, ReliableClass::Critical),
+        Ok(ReliableAdmission::Queued)
+    );
 }
 
 #[test]
@@ -839,7 +1142,7 @@ fn handshake_cookie_datagrams_and_retry_timeout_are_deterministic() {
 
     let hello = HandshakeMsg::Hello {
         client_nonce: 55,
-        version: 2,
+        version: PROTOCOL_VERSION,
         name: "client".into(),
     };
     let connect_template = HandshakeMsg::Connect {
@@ -1054,7 +1357,7 @@ fn lossy_duplex_delivers_twenty_pak_serverdata_and_later_message_exactly_once() 
             text: "ready".into(),
         })
         .unwrap();
-    for i in 0..14 {
+    for i in 0..MAX_RELIABLE_PENDING_MESSAGES - 2 {
         server
             .queue_reliable(&S2CReliable::ServerPrint {
                 kind: PrintKind::Info,
@@ -1119,7 +1422,7 @@ fn lossy_duplex_delivers_twenty_pak_serverdata_and_later_message_exactly_once() 
 
     assert!(server_packets >= 2);
     assert!(client_packets >= 1);
-    assert_eq!(delivered.len(), 16);
+    assert_eq!(delivered.len(), MAX_RELIABLE_PENDING_MESSAGES);
     assert!(
         matches!(&delivered[0], S2CReliable::ServerData { content_manifest, options_schema, .. } if content_manifest.len() == 20 && options_schema.len() == 8)
     );
@@ -1539,7 +1842,7 @@ fn public_driver_binds_body_directions_and_handshake_terminal_states() {
 
     let hello = HandshakeMsg::Hello {
         client_nonce: 9,
-        version: 2,
+        version: PROTOCOL_VERSION,
         name: "terminal".into(),
     };
     let connect = HandshakeMsg::Connect {
@@ -1596,7 +1899,7 @@ fn public_driver_binds_body_directions_and_handshake_terminal_states() {
 
     let too_large_hello = HandshakeMsg::Hello {
         client_nonce: 12,
-        version: 2,
+        version: PROTOCOL_VERSION,
         name: "h".repeat(2_000),
     };
     assert!(
@@ -1625,7 +1928,7 @@ fn public_driver_binds_body_directions_and_handshake_terminal_states() {
             mt(0),
             HandshakeMsg::Hello {
                 client_nonce: 13,
-                version: 2,
+                version: PROTOCOL_VERSION,
                 name: "small".into()
             },
             too_large_connect
@@ -2754,17 +3057,24 @@ fn replace_event_float(event: &mut NetGameEvent, index: usize, value: f32) {
         NetGameEvent::Weapon(WeaponEvent::Impact { origin, normal, .. }) => {
             replace_vec(origin, &mut index, value) || replace_vec(normal, &mut index, value)
         }
-        NetGameEvent::Trigger(TriggerEvent::JumpPad { velocity, .. }) => {
-            replace_vec(velocity, &mut index, value)
-        }
+        NetGameEvent::Trigger(TriggerEvent::JumpPad {
+            origin, velocity, ..
+        }) => replace_vec(origin, &mut index, value) || replace_vec(velocity, &mut index, value),
         NetGameEvent::Trigger(TriggerEvent::Teleport {
+            origin,
             destination,
             velocity,
             ..
         }) => {
-            replace_vec(&mut destination.origin, &mut index, value)
+            replace_vec(origin, &mut index, value)
+                || replace_vec(&mut destination.origin, &mut index, value)
                 || replace_vec(&mut destination.angles, &mut index, value)
                 || replace_vec(velocity, &mut index, value)
+        }
+        NetGameEvent::Pmove { origin, .. } => replace_vec(origin, &mut index, value),
+        NetGameEvent::VictimDamage { applied_damage, .. }
+        | NetGameEvent::HitConfirm { applied_damage, .. } => {
+            replace_scalar(applied_damage, &mut index, value)
         }
         NetGameEvent::Pickup { origin, .. } | NetGameEvent::Explosion { origin } => {
             replace_vec(origin, &mut index, value)
@@ -2956,20 +3266,24 @@ fn every_reliable_weapon_trigger_pickup_sound_and_explosion_float_is_strict() {
         (
             NetGameEvent::Trigger(TriggerEvent::JumpPad {
                 entity: 1,
+                actor: None,
+                origin: Vec3::ZERO,
                 velocity: Vec3::new(1.0, 2.0, 3.0),
             }),
-            3,
+            6,
         ),
         (
             NetGameEvent::Trigger(TriggerEvent::Teleport {
                 entity: 1,
+                actor: Some(2),
+                origin: Vec3::ZERO,
                 destination: Destination {
                     origin: Vec3::new(1.0, 2.0, 3.0),
                     angles: Vec3::new(4.0, 5.0, 6.0),
                 },
                 velocity: Vec3::new(7.0, 8.0, 9.0),
             }),
-            9,
+            12,
         ),
         (
             NetGameEvent::Pickup {
@@ -3011,6 +3325,32 @@ fn every_reliable_weapon_trigger_pickup_sound_and_explosion_float_is_strict() {
                 origin: Vec3::new(1.0, 2.0, 3.0),
             },
             3,
+        ),
+        (
+            NetGameEvent::attributed_pmove(
+                slot(1),
+                PredictedEvent {
+                    event: PmEvent::Jump,
+                    parameter: 0,
+                },
+                Vec3::new(1.0, 2.0, 3.0),
+            ),
+            3,
+        ),
+        (
+            NetGameEvent::VictimDamage {
+                victim: slot(2),
+                applied_damage: 8.5,
+            },
+            1,
+        ),
+        (
+            NetGameEvent::HitConfirm {
+                attacker: slot(1),
+                victim: slot(2),
+                applied_damage: 8.5,
+            },
+            1,
         ),
     ];
     for (event, count) in cases {

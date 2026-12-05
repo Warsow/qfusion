@@ -11,10 +11,45 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
 
 use crate::app::App;
-use crate::audio::FrameAudio;
+use crate::audio::{FrameAudio, GameSound};
 use crate::hud::HudFrameContext;
 use crate::hud::runtime::HudKeyState;
-use crate::session::{SessionSnapshot, net::ClientConn};
+use crate::session::{
+    AttributedMovementEvent, CombatFeedback, RecorderEvent, SessionActiveView, SessionInput,
+    SessionSnapshot, SessionStepOutput, SessionWorkerView, SpectatorMode,
+};
+
+trait FrameAudioSink {
+    fn handle_attributed_movement(
+        &mut self,
+        events: &[AttributedMovementEvent],
+        local_player: usize,
+    );
+    fn handle_combat_feedback(&mut self, feedback: &[CombatFeedback], local_player: usize);
+}
+
+impl FrameAudioSink for GameSound {
+    fn handle_attributed_movement(
+        &mut self,
+        events: &[AttributedMovementEvent],
+        local_player: usize,
+    ) {
+        GameSound::handle_attributed_movement(self, events, local_player);
+    }
+
+    fn handle_combat_feedback(&mut self, feedback: &[CombatFeedback], local_player: usize) {
+        GameSound::handle_combat_feedback(self, feedback, local_player);
+    }
+}
+
+fn dispatch_frame_audio_feedback(
+    sink: &mut impl FrameAudioSink,
+    output: &SessionStepOutput,
+    local_player: usize,
+) {
+    sink.handle_attributed_movement(&output.events.attributed_movement, local_player);
+    sink.handle_combat_feedback(&output.combat_feedback, local_player);
+}
 
 impl App {
     /// Process one redraw and keep requesting frames while the window remains alive.
@@ -24,11 +59,11 @@ impl App {
             self.process_commands(event_loop);
         }
         let instant = Instant::now();
-        let elapsed = self
+        let mut elapsed = self
             .last_frame
             .replace(instant)
             .map_or(Duration::ZERO, |last| instant.duration_since(last));
-        let now = self.protocol_time_at(instant);
+        let mut now = self.protocol_time_at(instant);
 
         if self.fatal_error.is_none()
             && self.session.active().is_none()
@@ -37,12 +72,21 @@ impl App {
             self.fatal_error = Some(error.to_string());
             self.shutdown_session();
         }
-        if self.fatal_error.is_none()
-            && self.session.active().is_some()
-            && let Err(error) = self.attach_active_generation()
-        {
-            self.fatal_error = Some(format!("failed to attach active map: {error}"));
-            self.shutdown_session();
+        if self.fatal_error.is_none() && self.session.active().is_some() {
+            match self.attach_active_generation() {
+                Ok(true) => {
+                    self.input.clear_gameplay_inputs();
+                    let attached_at = Instant::now();
+                    self.last_frame = Some(attached_at);
+                    elapsed = Duration::ZERO;
+                    now = self.protocol_time_at(attached_at);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.fatal_error = Some(format!("failed to attach active map: {error}"));
+                    self.shutdown_session();
+                }
+            }
         }
 
         if self.fatal_error.is_none() && self.session.active().is_some() {
@@ -79,8 +123,12 @@ impl App {
             height,
             scale,
         });
-        if let Some(renderer) = &mut self.renderer {
-            renderer.render_status(&canvas, scale);
+        let outcome = self
+            .renderer
+            .as_mut()
+            .map(|renderer| renderer.render_status(&canvas, scale));
+        if let Some(outcome) = outcome {
+            self.observe_surface_outcome(outcome);
         }
     }
 
@@ -89,48 +137,89 @@ impl App {
         let Some(active) = self.session.active() else {
             return;
         };
+        // Refresh the previous count before stepping; the paired publication replaces it below.
+        self.collect_recorded_ticks();
         let before = active.snapshot();
+        let before_generation = active.spawn_count();
+        let action_edges = self.input.peek_action_edges();
         let walk = self.input.step_frame_input(
             elapsed,
             before.zoom_time,
             before.is_walking,
             !self.ui.is_active(),
         );
-        let step = match self
-            .session
-            .step(now, elapsed, walk, &mut || self.input.weapon_input.take())
-        {
-            Ok(step) => step,
-            Err(error) => {
-                self.fatal_error = Some(error.to_string());
-                self.shutdown_session();
-                return;
-            }
+        let mut held_walk = walk;
+        held_walk.up = if before.is_walking {
+            self.input.key_axis(KeyCode::Space, KeyCode::KeyC)
+        } else {
+            (self.input.key_axis(KeyCode::Space, KeyCode::KeyC)
+                + self.input.key_axis(KeyCode::KeyR, KeyCode::KeyF))
+            .clamp(-1.0, 1.0)
         };
+        held_walk.special = self.input.right_mouse_down;
+        let session_input = SessionInput {
+            walk,
+            held_walk,
+            action_edges,
+            fire_held: Some(self.input.weapon_input.is_firing()),
+            preview_weapon: self.input.weapon_input.peek(),
+        };
+        let (step, published) =
+            match self
+                .session
+                .step_with_input(now, elapsed, session_input, &mut || {
+                    self.input.weapon_input.take()
+                }) {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    self.fatal_error = Some(error.to_string());
+                    self.shutdown_session();
+                    return;
+                }
+            };
         if let Some(event) = step.recorder_event {
-            self.recording_status(event);
+            self.recording_status_from_view(event, &published);
         }
-        self.collect_recorded_ticks();
-        if let Err(error) = self.attach_active_generation() {
-            self.fatal_error = Some(format!("failed to attach active map: {error}"));
-            self.shutdown_session();
-            return;
+        if published.recording {
+            self.recording_status_from_view(
+                RecorderEvent::TickCount(published.recording_ticks),
+                &published,
+            );
         }
-        let Some(active) = self.session.active() else {
+        let Some(active) = published.active.as_ref() else {
             return;
         };
+        if active.spawn_count() != before_generation {
+            self.input.clear_gameplay_inputs();
+            self.last_frame = Some(Instant::now());
+            return;
+        }
         let snapshot: SessionSnapshot = active.snapshot();
         let map = active.loaded_map();
         let network_players = active.network_players();
+        let input_discontinuity = before.local_team != snapshot.local_team
+            || before.alive != snapshot.alive
+            || before.is_spectating != snapshot.is_spectating;
+        if step.input_reset || input_discontinuity {
+            self.input.clear_gameplay_inputs();
+        } else {
+            self.input
+                .commit_action_edges(step.committed_action_edges.0, step.committed_action_edges.1);
+        }
 
         self.fx.add_explosions(&step.explosions);
         if let Some(audio) = &mut self.audio {
             audio.play_explosions(&step.explosions);
         }
-        self.input
-            .sync_view_after_step(snapshot.sim_view_angles, step.view_rewritten);
+        if matches!(snapshot.spectator_mode, Some(SpectatorMode::Chase { .. })) {
+            self.input.view_angles = snapshot.sim_view_angles;
+        } else {
+            self.input
+                .sync_view_after_step(snapshot.sim_view_angles, step.view_rewritten);
+        }
 
         if let Some(audio) = &mut self.audio {
+            dispatch_frame_audio_feedback(audio, &step, snapshot.local_slot);
             profiling::scope!("client::audio_update");
             audio.update(FrameAudio {
                 eye: snapshot.eye,
@@ -207,8 +296,8 @@ impl App {
             &empty_canvas
         };
         let dynamic_lights = self.fx.dynamic_lights();
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_entities_visible(&step.events.visibility);
+        let outcome = self.renderer.as_mut().map(|renderer| {
+            renderer.set_entities_visible(active.visibility());
             renderer.set_dynamic_props(active.assets(), &dynamic_props);
             renderer.render_world(
                 &SceneFrame {
@@ -230,7 +319,47 @@ impl App {
                 },
                 canvas,
                 screen.scale,
-            );
+            )
+        });
+        if let Some(outcome) = outcome {
+            self.observe_surface_outcome(outcome);
+        }
+    }
+
+    fn recording_status_from_view(&mut self, event: RecorderEvent, published: &SessionWorkerView) {
+        let path = published
+            .recording_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+        match event {
+            RecorderEvent::Started => {
+                if let Some(hud) = &mut self.hud {
+                    hud.record.set_recording(0);
+                    hud.record.show_message("REC STARTED");
+                }
+                tracing::info!(path = path.as_deref().unwrap_or(""), "recording started");
+            }
+            RecorderEvent::NeedWalkMode => {
+                if let Some(hud) = &mut self.hud {
+                    hud.record.show_message("REC NEED WALK");
+                }
+                tracing::warn!("recording needs an active walking player");
+            }
+            RecorderEvent::TickCount(ticks) => {
+                if let Some(hud) = &mut self.hud {
+                    hud.record.set_recording(ticks);
+                }
+            }
+            RecorderEvent::Saved => {
+                if let Some(hud) = &mut self.hud {
+                    hud.record.show_message("REC SAVED");
+                }
+            }
+            RecorderEvent::SaveFailed => {
+                if let Some(hud) = &mut self.hud {
+                    hud.record.show_message("REC FAILED");
+                }
+            }
         }
     }
 
@@ -238,7 +367,7 @@ impl App {
         fx: &mut qf_render::fx::Fx,
         remote_beam_slots: &mut BTreeSet<usize>,
         input: &crate::input::InputState,
-        active: &ClientConn<crate::session::Active>,
+        active: &SessionActiveView,
         snapshot: &SessionSnapshot,
         network_players: &[crate::session::NetPlayerView],
     ) {
@@ -300,5 +429,42 @@ impl App {
             }
         }
         *remote_beam_slots = retained_beams;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CountingAudioSink {
+        movement_calls: usize,
+        combat_calls: usize,
+        local_players: Vec<usize>,
+    }
+
+    impl FrameAudioSink for CountingAudioSink {
+        fn handle_attributed_movement(
+            &mut self,
+            _events: &[AttributedMovementEvent],
+            local_player: usize,
+        ) {
+            self.movement_calls += 1;
+            self.local_players.push(local_player);
+        }
+
+        fn handle_combat_feedback(&mut self, _feedback: &[CombatFeedback], local_player: usize) {
+            self.combat_calls += 1;
+            self.local_players.push(local_player);
+        }
+    }
+
+    #[test]
+    fn frame_feedback_dispatch_calls_each_injected_sink_once_with_local_slot() {
+        let mut sink = CountingAudioSink::default();
+        dispatch_frame_audio_feedback(&mut sink, &SessionStepOutput::default(), 7);
+
+        assert_eq!(sink.movement_calls, 1);
+        assert_eq!(sink.combat_calls, 1);
+        assert_eq!(sink.local_players, vec![7, 7]);
     }
 }

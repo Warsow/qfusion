@@ -63,6 +63,99 @@ pub fn initial_visibility_order(baseline: &[(usize, bool)]) -> Vec<(usize, bool)
     changes
 }
 
+/// Outcome of one surface-acquisition attempt.
+///
+/// `Acquired` and `Suboptimal` mean that a drawable texture was obtained and
+/// presentation can continue. The remaining variants did not produce a drawable
+/// frame and are classified for callers that need to coordinate a render pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceAcquireOutcome {
+    Acquired,
+    Suboptimal,
+    SuspendedZeroSize,
+    Outdated,
+    Lost,
+    Timeout,
+    Occluded,
+    ValidationFailed,
+}
+
+impl SurfaceAcquireOutcome {
+    /// Whether a surface texture was acquired and presentation completed.
+    pub fn is_acquired(self) -> bool {
+        matches!(self, Self::Acquired | Self::Suboptimal)
+    }
+
+    /// Whether this outcome is a recoverable surface condition.
+    pub fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::Acquired
+                | Self::Suboptimal
+                | Self::SuspendedZeroSize
+                | Self::Outdated
+                | Self::Lost
+                | Self::Timeout
+                | Self::Occluded
+        )
+    }
+
+    /// Whether acquisition failed in a way that should stop drawable work until
+    /// the renderer or its backing context is repaired.
+    pub fn is_unrecoverable(self) -> bool {
+        matches!(self, Self::ValidationFailed)
+    }
+
+    /// Whether the caller should suspend rendering/presenting for this outcome.
+    pub fn should_pause_rendering(self) -> bool {
+        !self.is_acquired()
+    }
+
+    /// Whether this outcome asks the surface to be reconfigured before retry.
+    pub fn should_reconfigure(self) -> bool {
+        matches!(self, Self::Suboptimal | Self::Outdated)
+    }
+
+    /// Whether this outcome should simply retry acquisition later.
+    pub fn should_retry_later(self) -> bool {
+        matches!(
+            self,
+            Self::SuspendedZeroSize | Self::Lost | Self::Timeout | Self::Occluded
+        )
+    }
+}
+
+/// Convert a physical window size into a drawable size.
+/// A drawable requires both dimensions to be nonzero.
+pub fn drawable_surface_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some((width, height))
+    }
+}
+
+/// Choose a tearing-free presentation mode supported by the surface.
+///
+/// `Fifo` is the explicit safe fallback. `Mailbox` and `Immediate` are never
+/// required by this renderer.
+pub fn tearing_free_present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if supported.contains(&wgpu::PresentMode::AutoVsync) {
+        wgpu::PresentMode::AutoVsync
+    } else {
+        wgpu::PresentMode::Fifo
+    }
+}
+
+/// Apply the renderer's deterministic surface configuration policy.
+pub fn apply_surface_configuration_policy(
+    config: &mut wgpu::SurfaceConfiguration,
+    supported_present_modes: &[wgpu::PresentMode],
+) {
+    config.present_mode = tearing_free_present_mode(supported_present_modes);
+    config.desired_maximum_frame_latency = 1;
+}
+
 /// Return real mover poses plus pose-free model candidates used only to preload
 /// every inline brush mesh that may reactivate in a later authoritative snapshot.
 fn mover_mesh_candidates(
@@ -107,6 +200,7 @@ pub struct ClientRenderer {
     scene: Option<SceneRenderer>,
     generation: Option<qf_protocol::SpawnCount>,
     config: wgpu::SurfaceConfiguration,
+    drawable_size: Option<(u32, u32)>,
     world_format: wgpu::TextureFormat,
     depth_view: wgpu::TextureView,
     start: Instant,
@@ -124,15 +218,20 @@ impl ClientRenderer {
         content: Arc<AssetManager>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (context, surface, adapter) = GpuContext::new_with_surface(target)?;
+        let drawable_size = drawable_surface_size(initial_size.0, initial_size.1);
+        let (config_width, config_height) = drawable_size.unwrap_or((1, 1));
         let mut config = surface
-            .get_default_config(&adapter, initial_size.0.max(1), initial_size.1.max(1))
+            .get_default_config(&adapter, config_width, config_height)
             .ok_or("surface is not supported by the selected adapter")?;
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        let supported_present_modes = surface.get_capabilities(&adapter).present_modes;
+        apply_surface_configuration_policy(&mut config, &supported_present_modes);
         let world_format = config.format.remove_srgb_suffix();
         if world_format != config.format {
             config.view_formats.push(world_format);
         }
-        surface.configure(&context.device, &config);
+        if drawable_size.is_some() {
+            surface.configure(&context.device, &config);
+        }
         let mut overlay =
             OverlayRenderer::new(&context.device, &context.queue, config.format, content);
         overlay.resize(&context.device, config.width, config.height);
@@ -147,6 +246,7 @@ impl ClientRenderer {
             scene: None,
             generation: None,
             config,
+            drawable_size,
             world_format,
             depth_view,
             start: Instant::now(),
@@ -228,9 +328,16 @@ impl ClientRenderer {
 
     /// Resize the existing surface and its size-dependent targets.
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        let Some((width, height)) = drawable_surface_size(width, height) else {
+            self.drawable_size = None;
+            return;
+        };
+
+        if self.drawable_size == Some((width, height)) {
             return;
         }
+
+        self.drawable_size = Some((width, height));
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.context.device, &self.config);
@@ -238,9 +345,23 @@ impl ClientRenderer {
         self.overlay.resize(&self.context.device, width, height);
     }
 
-    /// Current surface dimensions in physical pixels.
+    /// Whether the surface currently has a drawable nonzero size.
+    pub fn is_drawable(&self) -> bool {
+        self.drawable_size.is_some()
+    }
+
+    /// Whether surface acquisition and presentation are suspended by a zero size.
+    pub fn is_surface_suspended(&self) -> bool {
+        self.drawable_size.is_none()
+    }
+
+    /// Current drawable surface dimensions in physical pixels.
+    /// Returns zero dimensions while drawable work is suspended.
     pub fn size(&self) -> [f32; 2] {
-        [self.config.width as f32, self.config.height as f32]
+        match self.drawable_size {
+            Some((width, height)) => [width as f32, height as f32],
+            None => [0.0, 0.0],
+        }
     }
 
     /// Replace the horizontal camera field of view used for world frames.
@@ -268,9 +389,14 @@ impl ClientRenderer {
     }
 
     /// Render a status canvas without an attached world scene.
-    pub fn render_status(&mut self, canvas: &qf_render::canvas::Canvas, scale_factor: f32) {
-        let Some(frame_texture) = self.acquire_surface() else {
-            return;
+    pub fn render_status(
+        &mut self,
+        canvas: &qf_render::canvas::Canvas,
+        scale_factor: f32,
+    ) -> SurfaceAcquireOutcome {
+        let (outcome, frame_texture) = self.acquire_surface();
+        let Some(frame_texture) = frame_texture else {
+            return outcome;
         };
         let view = frame_texture.texture.create_view(&Default::default());
         let mut encoder = self
@@ -314,6 +440,7 @@ impl ClientRenderer {
             scale_factor,
         );
         self.submit_and_present(encoder, frame_texture);
+        outcome
     }
 
     /// Prepare and render one active world frame and its HUD.
@@ -322,13 +449,14 @@ impl ClientRenderer {
         frame: &SceneFrame<'_>,
         hud: &qf_render::canvas::Canvas,
         scale_factor: f32,
-    ) {
-        let Some(frame_texture) = self.acquire_surface() else {
-            return;
+    ) -> SurfaceAcquireOutcome {
+        let (outcome, frame_texture) = self.acquire_surface();
+        let Some(frame_texture) = frame_texture else {
+            return outcome;
         };
         let size = self.size();
         let Some(scene) = self.scene.as_mut() else {
-            return;
+            return outcome;
         };
         let frame = SceneFrame {
             camera: CameraView {
@@ -410,17 +538,32 @@ impl ClientRenderer {
             profile.map_after_submit(slot);
         }
         self.context.queue.present(frame_texture);
+        outcome
     }
 
-    fn acquire_surface(&mut self) -> Option<wgpu::SurfaceTexture> {
+    fn acquire_surface(&mut self) -> (SurfaceAcquireOutcome, Option<wgpu::SurfaceTexture>) {
+        if self.drawable_size.is_none() {
+            return (SurfaceAcquireOutcome::SuspendedZeroSize, None);
+        }
+
         match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.context.device, &self.config);
-                None
+            wgpu::CurrentSurfaceTexture::Success(frame) => {
+                (SurfaceAcquireOutcome::Acquired, Some(frame))
             }
-            _ => None,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.surface.configure(&self.context.device, &self.config);
+                (SurfaceAcquireOutcome::Suboptimal, Some(frame))
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.context.device, &self.config);
+                (SurfaceAcquireOutcome::Outdated, None)
+            }
+            wgpu::CurrentSurfaceTexture::Lost => (SurfaceAcquireOutcome::Lost, None),
+            wgpu::CurrentSurfaceTexture::Timeout => (SurfaceAcquireOutcome::Timeout, None),
+            wgpu::CurrentSurfaceTexture::Occluded => (SurfaceAcquireOutcome::Occluded, None),
+            wgpu::CurrentSurfaceTexture::Validation => {
+                (SurfaceAcquireOutcome::ValidationFailed, None)
+            }
         }
     }
 
@@ -461,6 +604,73 @@ mod tests {
                 current: generation(2),
             }
         );
+    }
+
+    #[test]
+    fn zero_width_or_height_is_not_drawable() {
+        assert_eq!(drawable_surface_size(0, 0), None);
+        assert_eq!(drawable_surface_size(0, 100), None);
+        assert_eq!(drawable_surface_size(100, 0), None);
+        assert_eq!(drawable_surface_size(100, 100), Some((100, 100)));
+    }
+
+    #[test]
+    fn surface_present_mode_policy_prefers_auto_vsync_and_falls_back_safely() {
+        assert_eq!(
+            tearing_free_present_mode(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::AutoVsync]),
+            wgpu::PresentMode::AutoVsync
+        );
+        assert_eq!(
+            tearing_free_present_mode(&[wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            tearing_free_present_mode(&[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]),
+            wgpu::PresentMode::Fifo
+        );
+    }
+
+    fn surface_config(present_mode: wgpu::PresentMode) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 640,
+            height: 480,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        }
+    }
+
+    #[test]
+    fn surface_configuration_policy_is_deterministic() {
+        let mut config = surface_config(wgpu::PresentMode::Immediate);
+        apply_surface_configuration_policy(
+            &mut config,
+            &[wgpu::PresentMode::Fifo, wgpu::PresentMode::AutoVsync],
+        );
+        assert_eq!(config.present_mode, wgpu::PresentMode::AutoVsync);
+        assert_eq!(config.desired_maximum_frame_latency, 1);
+
+        let mut fallback = surface_config(wgpu::PresentMode::Immediate);
+        apply_surface_configuration_policy(&mut fallback, &[wgpu::PresentMode::Mailbox]);
+        assert_eq!(fallback.present_mode, wgpu::PresentMode::Fifo);
+        assert_eq!(fallback.desired_maximum_frame_latency, 1);
+    }
+
+    #[test]
+    fn acquisition_outcomes_classify_pause_and_retry_policy() {
+        assert!(!SurfaceAcquireOutcome::Acquired.should_pause_rendering());
+        assert!(!SurfaceAcquireOutcome::Suboptimal.should_pause_rendering());
+        assert!(SurfaceAcquireOutcome::SuspendedZeroSize.should_pause_rendering());
+        assert!(SurfaceAcquireOutcome::Timeout.is_recoverable());
+        assert!(SurfaceAcquireOutcome::Outdated.is_recoverable());
+        assert!(SurfaceAcquireOutcome::Lost.is_recoverable());
+        assert!(SurfaceAcquireOutcome::ValidationFailed.is_unrecoverable());
+        assert!(SurfaceAcquireOutcome::Outdated.should_reconfigure());
+        assert!(SurfaceAcquireOutcome::SuspendedZeroSize.should_retry_later());
     }
 
     #[test]

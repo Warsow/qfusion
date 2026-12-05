@@ -1,8 +1,10 @@
 //! Deterministic, bounded, sans-I/O wire protocol for qfusion sessions.
 //!
-//! Version 2 uses explicit, stable one-byte discriminants and big-endian integers
-//! and IEEE-754 `f32` bit patterns. Encoders reject non-finite floats and invalid
-//! values rather than normalizing or silently clamping them. Decoders reject
+//! Version 3 uses explicit, stable one-byte discriminants and big-endian integers
+//! and IEEE-754 `f32` bit patterns. It adds attributed movement and trigger
+//! events, directed damage feedback, and recipient-specific hit confirmation.
+//! Encoders reject non-finite floats and invalid values rather than normalizing
+//! or silently clamping them. Decoders reject
 //! unknown tags, malformed lengths, invalid UTF-8, and trailing bytes.
 //!
 //! Datagrams are limited to 1,200 bytes including the 28-byte header (at most
@@ -24,7 +26,7 @@
 //! transport, peer binding, and scheduling; protocol validation does not provide
 //! cryptographic authentication.
 
-//! ## QFNP v2 snapshot body and CMP1 encoding
+//! ## QFNP v3 snapshot body and CMP1 encoding
 //!
 //! Snapshot-body integers and `f32` bit patterns are big-endian. A `bool` is
 //! one byte (`0` or `1`); strings are a big-endian `u16` UTF-8 byte length
@@ -139,8 +141,10 @@
 //! controls. The decoder rejects truncated tokens, zero or out-of-range
 //! back-reference distances, and output beyond the bounded snapshot buffer.
 //!
-//! These rules are the QFNP v2 snapshot contract; there are no pre-v2
-//! deployments or legacy compatibility encodings.
+//! These rules are the QFNP v3 snapshot contract; v2 wire layouts are not
+//! compatible and are rejected before payload decoding. The server recognizes only
+//! a structurally valid legacy v2 Hello for its bounded, non-amplifying
+//! VersionMismatch response; it does not decode v2 session payloads as v3.
 //!
 /// Session payload flag identifying datagrams sent from server to client.
 pub const SESSION_FLAG_FROM_SERVER: u8 = 0x04;

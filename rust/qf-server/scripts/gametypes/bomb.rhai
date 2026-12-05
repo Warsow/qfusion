@@ -111,7 +111,6 @@ fn init(g) {
     this.atk_spawns = [];
     this.def_spawns = [];
     this.sites = [];
-    this.pushes = [];
     this.payloads = #{};
     this.next_payload = 1;
 
@@ -135,12 +134,6 @@ fn init(g) {
 
 fn scan_map(g) {
     let letters = ["A", "B"];
-    for e in g.entities_by_classname("trigger_push") {
-        if e.bounds != () {
-            let bounds = e.bounds;
-            this.pushes.push(#{ mins: bounds.mins, maxs: bounds.maxs });
-        }
-    }
     for e in g.entities_by_classname("team_ctf_betaspawn") {
         this.atk_spawns.push(spawn_point(e));
     }
@@ -256,15 +249,7 @@ fn spawn_player(g, id) {
         pool = free;
     }
     let s = pool[g.rand(pool.len())];
-    let chosen = s;
-    if g.team(id) == this.attacker && this.pushes.len() > 0 {
-        let push = this.pushes[0];
-        let width = (push.maxs[0] - push.mins[0]) / 2.0;
-        if width > 0.0 {
-            chosen = #{ origin: [push.mins[0] - 17.0, (push.mins[1] + push.maxs[1]) / 2.0, s.origin[2]], yaw: s.yaw };
-        }
-    }
-    g.spawn_at(id, chosen.origin, chosen.yaw);
+    g.spawn_at(id, s.origin, s.yaw);
     g.set_noclip(id, false);
     this.give_inventory(g, id);
 }

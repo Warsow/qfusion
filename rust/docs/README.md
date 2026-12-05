@@ -87,7 +87,7 @@ A local map screenshot without `--hud` takes the pure headless world path and do
 & "$env:CARGO_TARGET_DIR\debug\qf-client.exe" --connect 127.0.0.1:27960 --game-dir $base --hud adem --screenshot remote.png
 ```
 
-Network screenshots wait for an active verified snapshot; Bomb screenshots also wait, with a bounded timeout, for the server-reported match start.
+Local Bomb `--hud --screenshot` starts a local child match and waits, with a bounded timeout, for server-reported post-start match setup. Remote `--connect ... --screenshot` captures immediately from the first active verified snapshot, including warmup.
 
 ## CLI and utility help
 

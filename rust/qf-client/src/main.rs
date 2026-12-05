@@ -5,7 +5,6 @@ use std::process::ExitCode;
 use qf_client::app::App;
 use qf_client::cli::{self, CliAction};
 use qf_client::screenshot::run_screenshot;
-use qf_client::session_factory::create_session;
 use qf_client::telemetry::{Telemetry, TraceOptions};
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -28,17 +27,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let launch = create_session(&options, false)?;
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
-        Err(error) => {
-            let mut session = launch.session;
-            session.shutdown();
-            return Err(format!("cannot create window event loop: {error}"));
-        }
+        Err(error) => return Err(format!("cannot create window event loop: {error}")),
     };
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(&options, launch, trace_options.frames);
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new(&options, trace_options.frames);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("window event loop failed: {error}"))?;

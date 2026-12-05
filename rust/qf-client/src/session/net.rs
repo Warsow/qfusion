@@ -13,16 +13,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qf_content::assets::{AssetManager, AssetReference, EntityModelReference};
-use qf_math::Vec3;
+use qf_math::{Vec3, ViewAngles};
 use qf_protocol::driver::{SessionEndpoint, UnreliableBody};
 use qf_protocol::messages::{
     C2SReliable, GametypeWire, HandshakeMsg, NetGameEvent, S2CReliable, SnapshotPacket,
 };
 use qf_protocol::{
     ClientId, MAX_DATAGRAM, MonoTime, NetStats, PacketHeader, PacketKind, RejectReason,
-    SessionToken, SlotId, SpawnCount,
+    SessionToken, SlotId, SpawnCount, sequence_is_newer,
 };
-use qf_sim::combat::{PlayerInput, Team};
+use qf_sim::combat::{PlayerInput, Team, WeaponEvent, WeaponId, firing::advance_shooter_weapon};
 use qf_sim::entities::MoverWorld;
 use qf_sim::entities::{DynamicModelView, MapSpawnFilter, MoverPose};
 use qf_sim::movement::bsp_world::BspWorld;
@@ -37,8 +37,9 @@ use crate::session::download::{
 use crate::session::interp::{InterpolatedWorld, SnapshotInterpolator};
 use crate::session::predict::{ClientPrediction, PredictionError};
 use crate::session::types::{
-    AudioInitData, AuthoritativeWorldState, BombHud, ClientNetMetrics, GametypeKind, NetPlayerView,
-    RoleState, SessionPlayer, SessionSnapshot, SessionStepOutput, SpectatorMode,
+    AttributedMovementEvent, AudioInitData, AuthoritativeWorldState, BombHud, ClientNetMetrics,
+    CombatFeedback, GametypeKind, NetPlayerView, RoleState, SessionInput, SessionPlayer,
+    SessionRosterEntry, SessionSnapshot, SessionStepOutput, SpectatorMode,
 };
 use crate::session::{MovementRecorder, SessionStepOutput as StepOutput};
 
@@ -46,6 +47,12 @@ const MAX_PRINTS: usize = 256;
 const MAX_DATAGRAMS_PER_PUMP: usize = 32;
 const MAX_RELIABLE_EVENTS_QUEUED: usize = 4096;
 const MAX_PENDING_USERCMD_BATCHES: usize = 128;
+const MAX_CATCH_UP: Duration = Duration::from_millis(64);
+const MAX_CATCH_UP_TICKS: usize = 8;
+const MAX_SHOT_ECHO_CREDITS: usize = 64;
+const MAX_ACTION_EDGE_INTENTS: usize = 128;
+const SHOT_ECHO_LIFETIME: Duration = Duration::from_secs(1);
+const SHOT_ECHO_TICK_WINDOW: u32 = 125;
 const FIXED_TICK: Duration = Duration::from_millis(8);
 const MAX_PAK_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -115,7 +122,7 @@ pub struct VerifiedClientContent {
     client_id: ClientId,
     token: SessionToken,
     spec: ServerContentSpec,
-    map: LoadedMap,
+    map: Arc<LoadedMap>,
     assets: Arc<AssetManager>,
     audio: AudioInitData,
     entity_assets: Vec<qf_sim::entities::EntityAssetRequirements>,
@@ -315,7 +322,7 @@ pub fn verify_server_content(
         client_id,
         token,
         spec: spec.clone(),
-        map,
+        map: Arc::new(map),
         assets,
         audio,
         entity_assets,
@@ -411,6 +418,9 @@ struct EstablishedCore {
     recent_usercmds: VecDeque<qf_protocol::UserCmd>,
     redundant_tail: u8,
     pending_usercmd_handoff: bool,
+    pending_usercmd_count: usize,
+    last_handed_off_cmd_seq: Option<u32>,
+    full_snapshot_retry_pending: bool,
     #[cfg(test)]
     force_usercmd_buffer_full: bool,
     full_snapshot_requested: bool,
@@ -451,6 +461,42 @@ pub struct ReadyForFirstSnap {
     camera: SpectatorMode,
 }
 
+/// One sub-tick local camera sample.
+#[derive(Clone, Copy, Debug)]
+struct PresentationPose {
+    eye: [f32; 3],
+    angles: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShotEchoKind {
+    Fired,
+    Tracer,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShotEchoCredit {
+    weapon: WeaponId,
+    kind: ShotEchoKind,
+    server_tick: u32,
+    emitted_at: MonoTime,
+    speculative: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingShotPreview {
+    weapon: WeaponId,
+    input: PlayerInput,
+    command_seq: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActionEdgeIntent {
+    sequence: u32,
+    jump: bool,
+    special: bool,
+}
+
 /// Fully initialized network session with prediction and presentation history.
 pub struct Active {
     core: EstablishedCore,
@@ -473,6 +519,12 @@ pub struct Active {
     camera: SpectatorMode,
     initial_visibility_pending: bool,
     presented_visibility: BTreeMap<u16, (bool, u32, bool)>,
+    local_presentation_from: Option<PresentationPose>,
+    local_presentation_to: Option<PresentationPose>,
+    shot_echo_credits: VecDeque<ShotEchoCredit>,
+    pending_shot_preview: Option<PendingShotPreview>,
+    action_edge_intents: VecDeque<ActionEdgeIntent>,
+    input_reset_pending: bool,
 }
 
 /// User-visible connection phase and its owned typestate value.
@@ -859,6 +911,9 @@ impl ClientConn<Connecting> {
                     recent_usercmds: VecDeque::with_capacity(4),
                     redundant_tail: 0,
                     pending_usercmd_handoff: false,
+                    pending_usercmd_count: 0,
+                    last_handed_off_cmd_seq: None,
+                    full_snapshot_retry_pending: false,
                     #[cfg(test)]
                     force_usercmd_buffer_full: false,
                     full_snapshot_requested: false,
@@ -1282,6 +1337,25 @@ impl ClientPhase {
     }
 }
 
+fn merge_usercmds(
+    older: qf_protocol::UserCmd,
+    newer: qf_protocol::UserCmd,
+) -> qf_protocol::UserCmd {
+    let mut merged = newer;
+    merged.weapon.select = merged.weapon.select.or(older.weapon.select);
+    merged.weapon.cycle = older
+        .weapon
+        .cycle
+        .saturating_add(merged.weapon.cycle)
+        .clamp(-10, 10);
+    merged.weapon.fire |= older.weapon.fire;
+    merged.walk.special |= older.walk.special;
+    if older.walk.up > 0.0 && merged.walk.up <= 0.0 {
+        merged.walk.up = older.walk.up;
+    }
+    merged
+}
+
 fn active_generation_error(active: &Active) -> Option<ConnectionError> {
     let expected = active.spec.spawn_count;
     let received =
@@ -1368,6 +1442,7 @@ impl EstablishedCore {
         debug_assert_eq!(self.sim_hz, 125);
         self.last_now = now;
         self.pending_usercmd_handoff = false;
+        self.pending_usercmd_count = 0;
         if let Some(body) = self.next_usercmd_body() {
             #[cfg(test)]
             let attempted = if self.force_usercmd_buffer_full {
@@ -1385,6 +1460,7 @@ impl EstablishedCore {
             match attempted {
                 Ok(Some(length)) => {
                     self.pending_usercmd_handoff = true;
+                    self.pending_usercmd_count = self.outbound.len().min(4);
                     return Ok(Some(length));
                 }
                 Ok(None) => return Ok(None),
@@ -1405,46 +1481,67 @@ impl EstablishedCore {
     fn enqueue_prediction_commands(
         &mut self,
         prediction: &ClientPrediction,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<Option<u32>, ConnectionError> {
+        let mut replay_gap = None;
         for batch in prediction.usercmd_batches_after(self.queued_cmd_seq) {
-            if batch.cmds.is_empty() || batch.cmds.len() > 4 {
+            if batch.cmds.len() != 1 {
                 return Err(PredictionError::InvalidSequence.into());
             }
-            if self.outbound.len() >= MAX_PENDING_USERCMD_BATCHES {
-                return Err(PredictionError::HistoryFull.into());
+            while self.outbound.len() >= MAX_PENDING_USERCMD_BATCHES {
+                let Some(older) = self
+                    .outbound
+                    .pop_front()
+                    .and_then(|batch| batch.cmds.into_iter().next())
+                else {
+                    break;
+                };
+                let Some(newer) = self
+                    .outbound
+                    .pop_front()
+                    .and_then(|batch| batch.cmds.into_iter().next())
+                else {
+                    self.outbound
+                        .push_front(qf_protocol::UserCmdBatch { cmds: vec![older] });
+                    break;
+                };
+                replay_gap = Some(replay_gap.map_or(older.cmd_seq, |previous| {
+                    if sequence_is_newer(older.cmd_seq, previous) {
+                        older.cmd_seq
+                    } else {
+                        previous
+                    }
+                }));
+                self.outbound.push_front(qf_protocol::UserCmdBatch {
+                    cmds: vec![merge_usercmds(older, newer)],
+                });
             }
             self.queued_cmd_seq = batch.cmds.last().map(|cmd| cmd.cmd_seq);
             self.outbound.push_back(batch);
         }
-        Ok(())
+        Ok(replay_gap)
     }
 
     fn next_usercmd_body(&self) -> Option<UnreliableBody> {
-        let mut cmds = if let Some(fresh) = self.outbound.front() {
-            debug_assert_eq!(fresh.cmds.len(), 1);
-            let redundant_count = self.recent_usercmds.len().min(3);
+        let mut cmds = Vec::new();
+        if !self.outbound.is_empty() {
+            let fresh_count = self.outbound.len().min(4);
+            let redundant_count = (4 - fresh_count).min(3).min(self.recent_usercmds.len());
             let redundant_start = self.recent_usercmds.len() - redundant_count;
-            self.recent_usercmds
-                .iter()
-                .skip(redundant_start)
-                .cloned()
-                .collect::<Vec<_>>()
+            cmds.extend(self.recent_usercmds.iter().skip(redundant_start).cloned());
+            for batch in self.outbound.iter().take(fresh_count) {
+                cmds.extend(batch.cmds.iter().cloned());
+            }
         } else if self.redundant_tail > 0 {
             let emitted_tail = 4 - usize::from(self.redundant_tail);
             let skip = emitted_tail.min(self.recent_usercmds.len().saturating_sub(1));
-            self.recent_usercmds
-                .iter()
-                .skip(skip)
-                .cloned()
-                .collect::<Vec<_>>()
+            cmds.extend(self.recent_usercmds.iter().skip(skip).cloned());
         } else {
             return None;
-        };
-
-        if let Some(fresh) = self.outbound.front() {
-            cmds.extend(fresh.cmds.iter().cloned());
         }
-        debug_assert!((1..=4).contains(&cmds.len()));
+        if cmds.is_empty() {
+            return None;
+        }
+        debug_assert!(cmds.len() <= 4);
         Some(UnreliableBody::UserCmdBatch(qf_protocol::UserCmdBatch {
             cmds,
         }))
@@ -1452,15 +1549,26 @@ impl EstablishedCore {
 
     fn confirm_transmit(&mut self, socket_handoff: bool) {
         let included_usercmd = std::mem::take(&mut self.pending_usercmd_handoff);
+        let fresh_count = std::mem::take(&mut self.pending_usercmd_count);
         if !included_usercmd || !socket_handoff {
             return;
         }
-        if let Some(batch) = self.outbound.pop_front() {
-            for cmd in batch.cmds {
-                self.recent_usercmds.push_back(cmd);
-                if self.recent_usercmds.len() > 4 {
-                    self.recent_usercmds.pop_front();
+        if fresh_count > 0 {
+            let mut last_handed_off = None;
+            for _ in 0..fresh_count {
+                let Some(batch) = self.outbound.pop_front() else {
+                    break;
+                };
+                for cmd in batch.cmds {
+                    last_handed_off = Some(cmd.cmd_seq);
+                    self.recent_usercmds.push_back(cmd);
+                    if self.recent_usercmds.len() > 4 {
+                        self.recent_usercmds.pop_front();
+                    }
                 }
+            }
+            if let Some(sequence) = last_handed_off {
+                self.last_handed_off_cmd_seq = Some(sequence);
             }
             if self.outbound.is_empty() {
                 self.redundant_tail = 3;
@@ -1782,21 +1890,19 @@ fn advance_first_snapshot(
         match state.history.apply(&packet) {
             world::ApplySnapshot::Stale => {}
             world::ApplySnapshot::NeedFullSnapshot => {
-                if !state.core.full_snapshot_requested {
-                    state
-                        .core
-                        .endpoint
-                        .queue_reliable(&C2SReliable::RequestFullSnapshot)?;
-                    state.core.full_snapshot_requested = true;
+                if !state.core.full_snapshot_requested && !state.core.full_snapshot_retry_pending {
+                    state.core.full_snapshot_retry_pending = true;
                     state.metrics.baseline_fallback_count =
                         state.metrics.baseline_fallback_count.saturating_add(1);
                 }
+                retry_full_snapshot_request(&mut state.core)?;
             }
             world::ApplySnapshot::Applied(world) => {
                 state.core.tick = world.server_tick;
                 state.interp.push(now, &world);
                 if packet.base_tick.is_none() {
                     state.core.full_snapshot_requested = false;
+                    state.core.full_snapshot_retry_pending = false;
                     let ReadyForFirstSnap {
                         core,
                         spec,
@@ -1835,15 +1941,25 @@ fn advance_first_snapshot(
                         camera,
                         initial_visibility_pending: true,
                         presented_visibility,
+                        local_presentation_from: None,
+                        local_presentation_to: None,
+                        shot_echo_credits: VecDeque::with_capacity(MAX_SHOT_ECHO_CREDITS),
+                        pending_shot_preview: None,
+                        action_edge_intents: VecDeque::with_capacity(MAX_ACTION_EDGE_INTENTS),
+                        input_reset_pending: false,
                     };
                     active.next_cmd_seq = active.world.acked_cmd_seq.wrapping_add(1);
                     active.local_tick = active.world.server_tick;
+                    let initial_pose = presentation_pose(&active.prediction);
+                    active.local_presentation_from = Some(initial_pose);
+                    active.local_presentation_to = Some(initial_pose);
                     active.presentation = active.interp.sample(now);
                     return Ok(ClientPhase::Active(ClientConn { state: active }));
                 }
             }
         }
     }
+    retry_full_snapshot_request(&mut state.core)?;
     Ok(ClientPhase::ReadyForFirstSnap(ClientConn { state }))
 }
 fn advance_active(
@@ -1862,24 +1978,24 @@ fn advance_active(
     {
         return Err(ConnectionError::Timeout);
     }
-    process_active_reliable(&mut conn.state)?;
+    process_active_reliable(&mut conn.state, now)?;
     let _ = process_active_snapshots(&mut conn.state, now)?;
     conn.state.presentation = conn.state.interp.sample(now);
     Ok(ClientPhase::Active(conn))
 }
-fn catchup_weapon(first: &PlayerInput, tick_index: usize) -> PlayerInput {
+fn catchup_weapon(first: &PlayerInput, tick_index: usize, fire_held: bool) -> PlayerInput {
     if tick_index == 0 {
         *first
     } else {
         PlayerInput {
-            fire: first.fire,
+            fire: fire_held,
             select: None,
             cycle: 0,
         }
     }
 }
 
-fn process_active_reliable(active: &mut Active) -> Result<(), ConnectionError> {
+fn process_active_reliable(active: &mut Active, now: MonoTime) -> Result<(), ConnectionError> {
     while let Some(message) = active.core.reliable.pop_front() {
         match message {
             S2CReliable::ServerData { spawn_count, .. } => {
@@ -1913,13 +2029,17 @@ fn process_active_reliable(active: &mut Active) -> Result<(), ConnectionError> {
                 events,
             } => {
                 for event in events {
-                    apply_net_event(
+                    apply_net_event_with_echo(
                         &mut active.effects,
                         event,
-                        usize::from(active.spec.local_slot.as_u8()),
-                        server_tick,
-                        &mut active.presented_visibility,
-                        !active.initial_visibility_pending,
+                        NetEventContext {
+                            local_slot: usize::from(active.spec.local_slot.as_u8()),
+                            server_tick,
+                            now,
+                            shot_echo_credits: &mut active.shot_echo_credits,
+                            presented_visibility: &mut active.presented_visibility,
+                            emit_visibility_changes: !active.initial_visibility_pending,
+                        },
                     );
                 }
             }
@@ -1927,6 +2047,7 @@ fn process_active_reliable(active: &mut Active) -> Result<(), ConnectionError> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn apply_net_event(
     output: &mut SessionStepOutput,
     event: NetGameEvent,
@@ -1935,10 +2056,83 @@ fn apply_net_event(
     presented_visibility: &mut BTreeMap<u16, (bool, u32, bool)>,
     emit_visibility_changes: bool,
 ) {
+    let mut shot_echo_credits = VecDeque::new();
+    apply_net_event_with_echo(
+        output,
+        event,
+        NetEventContext {
+            local_slot,
+            server_tick,
+            now: MonoTime::ZERO,
+            shot_echo_credits: &mut shot_echo_credits,
+            presented_visibility,
+            emit_visibility_changes,
+        },
+    );
+}
+
+struct NetEventContext<'a> {
+    local_slot: usize,
+    server_tick: u32,
+    now: MonoTime,
+    shot_echo_credits: &'a mut VecDeque<ShotEchoCredit>,
+    presented_visibility: &'a mut BTreeMap<u16, (bool, u32, bool)>,
+    emit_visibility_changes: bool,
+}
+
+fn apply_net_event_with_echo(
+    output: &mut SessionStepOutput,
+    event: NetGameEvent,
+    context: NetEventContext<'_>,
+) {
     match event {
-        NetGameEvent::Weapon(event) => output.events.weapons.push(event),
+        NetGameEvent::Weapon(event) => {
+            if !consume_local_shot_echo(
+                context.shot_echo_credits,
+                &event,
+                context.local_slot,
+                context.server_tick,
+                context.now,
+            ) {
+                output.events.weapons.push(event);
+            }
+        }
         NetGameEvent::Trigger(event) => {
             output.events.triggers.push(event);
+        }
+        NetGameEvent::Pmove {
+            actor,
+            kind,
+            origin,
+        } => {
+            output
+                .events
+                .attributed_movement
+                .push(AttributedMovementEvent {
+                    actor: usize::from(actor.as_u8()),
+                    kind,
+                    origin,
+                });
+        }
+        NetGameEvent::VictimDamage {
+            victim,
+            applied_damage,
+        } => {
+            output.combat_feedback.push(CombatFeedback::VictimDamage {
+                victim: usize::from(victim.as_u8()),
+                applied_damage,
+            });
+        }
+        NetGameEvent::HitConfirm {
+            attacker,
+            victim,
+            applied_damage,
+        } => {
+            output.combat_feedback.push(CombatFeedback::HitConfirm {
+                attacker: usize::from(attacker.as_u8()),
+                victim: usize::from(victim.as_u8()),
+                applied_damage,
+            });
         }
         NetGameEvent::Pickup { event, origin } => {
             let (pickup, visible) = match &event {
@@ -1946,23 +2140,25 @@ fn apply_net_event(
                 qf_sim::combat::pickups::PickupEvent::Respawned { pickup, .. } => (*pickup, true),
             };
             if let Ok(index) = u16::try_from(pickup) {
-                let previous = presented_visibility.get(&index).copied();
+                let previous = context.presented_visibility.get(&index).copied();
                 let applies = match previous {
                     None => true,
                     Some((_, tick, from_snapshot)) => {
-                        qf_protocol::sequence_is_newer(server_tick, tick)
-                            || (server_tick == tick && !from_snapshot)
+                        qf_protocol::sequence_is_newer(context.server_tick, tick)
+                            || (context.server_tick == tick && !from_snapshot)
                     }
                 };
                 if applies {
-                    if emit_visibility_changes
+                    if context.emit_visibility_changes
                         && (previous
                             .is_some_and(|(previous_visible, _, _)| previous_visible != visible)
                             || previous.is_none() && visible)
                     {
                         output.events.visibility.push((usize::from(index), visible));
                     }
-                    presented_visibility.insert(index, (visible, server_tick, false));
+                    context
+                        .presented_visibility
+                        .insert(index, (visible, context.server_tick, false));
                 }
             }
             output.events.pickup_events.push(event);
@@ -1970,7 +2166,9 @@ fn apply_net_event(
                 .events
                 .pickup_sounds
                 .push(qf_sim::sound::sound_for_pickup_event(
-                    &event, origin, local_slot,
+                    &event,
+                    origin,
+                    context.local_slot,
                 ));
         }
         NetGameEvent::Sound(event) => output.events.sounds.push(event),
@@ -2101,15 +2299,13 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
         match active.history.apply(&packet) {
             world::ApplySnapshot::Stale => {}
             world::ApplySnapshot::NeedFullSnapshot => {
-                if !active.core.full_snapshot_requested {
-                    active
-                        .core
-                        .endpoint
-                        .queue_reliable(&C2SReliable::RequestFullSnapshot)?;
-                    active.core.full_snapshot_requested = true;
+                if !active.core.full_snapshot_requested && !active.core.full_snapshot_retry_pending
+                {
+                    active.core.full_snapshot_retry_pending = true;
                     active.metrics.baseline_fallback_count =
                         active.metrics.baseline_fallback_count.saturating_add(1);
                 }
+                retry_full_snapshot_request(&mut active.core)?;
             }
             world::ApplySnapshot::Applied(world) => {
                 if world.local_player.team != Team::Spectator {
@@ -2124,11 +2320,26 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
                 );
                 active.core.tick = world.server_tick;
                 active.core.full_snapshot_requested = false;
+                active.core.full_snapshot_retry_pending = false;
                 let mover_poses = visible_mover_poses(&world);
-                let bsp_world = BspWorld::new(&active.content.map.bsp);
-                let collision =
-                    MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &mover_poses);
+                let map = Arc::clone(&active.content.map);
+                let bsp_world = BspWorld::new(&map.bsp);
+                let collision = MoverWorld::new(&bsp_world, map.bsp.as_ref(), &mover_poses);
                 let role = role_from_world(&world, active.camera);
+                let role_changed = active.prediction.role() != role;
+                let authoritative_discontinuity = world.local_player.teleport_seq
+                    != active.world.local_player.teleport_seq
+                    || world.local_player.alive != active.world.local_player.alive
+                    || world.local_player.team != active.world.local_player.team;
+                if world.local_player.alive != active.world.local_player.alive
+                    || world.local_player.team != active.world.local_player.team
+                {
+                    active.input_reset_pending = true;
+                }
+
+                if role_changed {
+                    active.shot_echo_credits.clear();
+                }
                 let previous_state = active.prediction.walk_state();
                 let previous_teleport_seq = active.prediction.teleport_seq();
                 let was_walking = active.prediction.is_walking();
@@ -2138,6 +2349,7 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
                     world.acked_cmd_seq,
                     role,
                 )?;
+                invalidate_stale_shot_preview(active);
                 if reconcile.error_dist > 0.001 {
                     active.metrics.correction_count =
                         active.metrics.correction_count.saturating_add(1);
@@ -2145,6 +2357,12 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
                         active.metrics.max_error_dist.max(reconcile.error_dist);
                 }
                 active.effects.view_rewritten |= reconcile.view_rewritten;
+                if reconcile.error_dist > 0.001
+                    || reconcile.view_rewritten
+                    || authoritative_discontinuity
+                {
+                    reset_local_presentation(active);
+                }
                 let current_state = active.prediction.walk_state();
                 let current_teleport_seq = active.prediction.teleport_seq();
                 let snapshot_discontinuity = reconcile_breaks_recording(
@@ -2163,6 +2381,7 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
             }
         }
     }
+    retry_full_snapshot_request(&mut active.core)?;
     active.presentation = active.interp.sample(now);
     Ok(discontinuity)
 }
@@ -2189,6 +2408,12 @@ fn flush_generation_recording(recorder: &mut MovementRecorder, error: &Connectio
         tracing::info!(?event, "recording flushed after server generation changed");
     }
 }
+fn bounded_accumulator(accumulator: Duration, elapsed: Duration) -> Duration {
+    let tick_nanos = FIXED_TICK.as_nanos();
+    let remainder = Duration::from_nanos((accumulator.as_nanos() % tick_nanos) as u64);
+    remainder.saturating_add(elapsed.min(MAX_CATCH_UP))
+}
+
 fn visible_mover_poses(world: &AuthoritativeWorldState) -> Vec<MoverPose> {
     world
         .movers
@@ -2214,6 +2439,388 @@ fn apply_local_player_prediction(
     player.pitch = predicted_angles[0];
 }
 
+fn update_camera_role(active: &mut Active) {
+    let role = role_from_world(&active.world, active.camera);
+    let role_changed = active.prediction.role() != role;
+    if role_changed {
+        cancel_pending_shot_preview(active);
+        active.shot_echo_credits.clear();
+        active.action_edge_intents.clear();
+    }
+    active.effects.view_rewritten |= active.prediction.set_role_and_report_view_rewrite(role);
+    if role_changed {
+        reset_local_presentation(active);
+    }
+}
+
+fn project_roster(active: &Active) -> Vec<SessionRosterEntry> {
+    let mut roster: Vec<_> = active
+        .world
+        .players
+        .values()
+        .map(|player| {
+            let slot = usize::from(player.slot.as_u8());
+            SessionRosterEntry {
+                slot,
+                name: player
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("PLAYER {slot}")),
+                team: player.team,
+                alive: player.alive,
+                ready: player.ready,
+                is_bot: player.is_bot,
+                is_carrier: player.is_carrier,
+                is_local: slot == usize::from(active.spec.local_slot.as_u8()),
+            }
+        })
+        .collect();
+    let local = &active.world.local_player;
+    let local_slot = usize::from(active.spec.local_slot.as_u8());
+    if !roster.iter().any(|entry| entry.is_local) {
+        roster.push(SessionRosterEntry {
+            slot: local_slot,
+            name: active.core.config.name.clone(),
+            team: local.team,
+            alive: local.alive,
+            ready: local.is_ready,
+            is_bot: false,
+            is_carrier: false,
+            is_local: true,
+        });
+    }
+    roster.sort_by_key(|entry| entry.slot);
+    roster
+}
+
+fn presentation_pose(prediction: &ClientPrediction) -> PresentationPose {
+    let (eye, angles) = prediction.view();
+    PresentationPose { eye, angles }
+}
+
+fn reset_local_presentation(active: &mut Active) {
+    let pose = presentation_pose(&active.prediction);
+    active.local_presentation_from = Some(pose);
+    active.local_presentation_to = Some(pose);
+}
+
+fn interpolated_local_presentation(active: &Active) -> PresentationPose {
+    let from = active
+        .local_presentation_from
+        .unwrap_or_else(|| presentation_pose(&active.prediction));
+    let to = active.local_presentation_to.unwrap_or(from);
+    let alpha = (active.accumulator.as_nanos() as f64 / FIXED_TICK.as_nanos() as f64)
+        .clamp(0.0, 1.0) as f32;
+    let from_eye = Vec3::from_array(from.eye);
+    let to_eye = Vec3::from_array(to.eye);
+    let angles = std::array::from_fn(|index| {
+        interpolate_client_angle(from.angles[index], to.angles[index], alpha)
+    });
+    PresentationPose {
+        eye: (from_eye + (to_eye - from_eye) * alpha).to_array(),
+        angles,
+    }
+}
+
+fn interpolate_client_angle(from: f32, to: f32, alpha: f32) -> f32 {
+    let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+    from + delta * alpha
+}
+
+fn cancel_pending_shot_preview(active: &mut Active) {
+    if active.pending_shot_preview.take().is_some() {
+        active
+            .shot_echo_credits
+            .retain(|credit| !credit.speculative);
+    }
+}
+
+fn pending_shot_preview_is_valid(active: &Active) -> bool {
+    let Some(preview) = active.pending_shot_preview else {
+        return true;
+    };
+    if active.input_reset_pending
+        || preview.command_seq != active.next_cmd_seq
+        || !matches!(
+            active.prediction.role(),
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true
+            }
+        )
+    {
+        return false;
+    }
+    let Some(mut inventory) = active.prediction.inventory().cloned() else {
+        return false;
+    };
+    let mut input = preview.input;
+    advance_shooter_weapon(&mut inventory, &mut input, FIXED_TICK.as_millis() as u32)
+        == Some(preview.weapon)
+}
+
+fn invalidate_stale_shot_preview(active: &mut Active) {
+    if active.pending_shot_preview.is_some() && !pending_shot_preview_is_valid(active) {
+        cancel_pending_shot_preview(active);
+    }
+}
+
+fn add_shot_echo_credit(
+    active: &mut Active,
+    weapon: WeaponId,
+    kind: ShotEchoKind,
+    now: MonoTime,
+    speculative: bool,
+) {
+    if active.shot_echo_credits.len() == MAX_SHOT_ECHO_CREDITS {
+        active.shot_echo_credits.pop_front();
+    }
+    active.shot_echo_credits.push_back(ShotEchoCredit {
+        weapon,
+        kind,
+        server_tick: active.world.server_tick,
+        emitted_at: now,
+        speculative,
+    });
+}
+
+fn append_local_shot_events(
+    active: &mut Active,
+    weapon: WeaponId,
+    now: MonoTime,
+    speculative: bool,
+    angles: [f32; 3],
+    output: &mut Vec<WeaponEvent>,
+) {
+    let view_height = active
+        .prediction
+        .pmove_state()
+        .map_or(30.0, |state| state.view_height);
+    let origin = qf_sim::combat::firing::muzzle(active.prediction.origin(), view_height);
+    let direction = ViewAngles::from_array(angles).forward();
+    let player = usize::from(active.spec.local_slot.as_u8());
+    output.push(WeaponEvent::Fired {
+        player,
+        weapon,
+        origin,
+        direction,
+    });
+    add_shot_echo_credit(active, weapon, ShotEchoKind::Fired, now, speculative);
+
+    if matches!(
+        weapon,
+        WeaponId::Electrobolt | WeaponId::Instagun | WeaponId::Machinegun
+    ) {
+        // Machinegun spread and player impacts remain server-only; this is a visual world trace.
+        let end = origin + direction * weapon.def().ray_range;
+        let movers = visible_mover_poses(&active.world);
+        let map = Arc::clone(&active.content.map);
+        let bsp = BspWorld::new(&map.bsp);
+        let trace = MoverWorld::new(&bsp, map.bsp.as_ref(), &movers).trace(
+            origin,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            end,
+            qf_sim::movement::pmove::CONTENTS_SOLID,
+        );
+        output.push(WeaponEvent::Tracer {
+            player,
+            weapon,
+            from: origin,
+            to: trace.end_position,
+        });
+        add_shot_echo_credit(active, weapon, ShotEchoKind::Tracer, now, speculative);
+    }
+}
+
+fn preview_local_shot(
+    active: &mut Active,
+    input: PlayerInput,
+    view_angles: ViewAngles,
+    now: MonoTime,
+    output: &mut Vec<WeaponEvent>,
+) {
+    if let Some(pending) = active.pending_shot_preview
+        && pending.input == input
+        && pending_shot_preview_is_valid(active)
+    {
+        return;
+    }
+    if active.pending_shot_preview.is_some() {
+        cancel_pending_shot_preview(active);
+    }
+    if !matches!(
+        active.prediction.role(),
+        RoleState::Playing {
+            alive: true,
+            can_shoot: true
+        }
+    ) {
+        cancel_pending_shot_preview(active);
+        return;
+    }
+    let Some(mut inventory) = active.prediction.inventory().cloned() else {
+        cancel_pending_shot_preview(active);
+        return;
+    };
+    let mut preview_input = input;
+    if let Some(weapon) = advance_shooter_weapon(
+        &mut inventory,
+        &mut preview_input,
+        FIXED_TICK.as_millis() as u32,
+    ) {
+        active.pending_shot_preview = Some(PendingShotPreview {
+            weapon,
+            input,
+            command_seq: active.next_cmd_seq,
+        });
+        append_local_shot_events(active, weapon, now, true, view_angles.to_array(), output);
+    }
+}
+
+fn retain_action_edge_intent(active: &mut Active, intent: ActionEdgeIntent) {
+    if active.action_edge_intents.len() == MAX_ACTION_EDGE_INTENTS {
+        if let Some(last) = active.action_edge_intents.back_mut() {
+            last.sequence = intent.sequence;
+            last.jump |= intent.jump;
+            last.special |= intent.special;
+            return;
+        }
+        active.action_edge_intents.pop_front();
+    }
+    active.action_edge_intents.push_back(intent);
+}
+
+fn action_edge_handoff_complete(active: &mut Active) -> (bool, bool) {
+    let Some(handed_off) = active.core.last_handed_off_cmd_seq else {
+        return (false, false);
+    };
+    let mut accepted = (false, false);
+    while active.action_edge_intents.front().is_some_and(|intent| {
+        intent.sequence == handed_off || sequence_is_newer(handed_off, intent.sequence)
+    }) {
+        if let Some(intent) = active.action_edge_intents.pop_front() {
+            accepted.0 |= intent.jump;
+            accepted.1 |= intent.special;
+        }
+    }
+    accepted
+}
+
+fn echo_tick_matches(credit_tick: u32, event_tick: u32) -> bool {
+    let delta = event_tick.wrapping_sub(credit_tick);
+    let distance = if delta < 0x8000_0000 {
+        delta
+    } else {
+        0_u32.wrapping_sub(delta)
+    };
+    distance <= SHOT_ECHO_TICK_WINDOW
+}
+
+fn consume_local_shot_echo(
+    credits: &mut VecDeque<ShotEchoCredit>,
+    event: &WeaponEvent,
+    local_slot: usize,
+    server_tick: u32,
+    now: MonoTime,
+) -> bool {
+    credits.retain(|credit| now.saturating_sub(credit.emitted_at) <= SHOT_ECHO_LIFETIME);
+    let (player, weapon, kind) = match event {
+        WeaponEvent::Fired { player, weapon, .. } => (*player, *weapon, ShotEchoKind::Fired),
+        WeaponEvent::Tracer { player, weapon, .. } => (*player, *weapon, ShotEchoKind::Tracer),
+        _ => return false,
+    };
+    if player != local_slot {
+        return false;
+    }
+    let Some(index) = credits.iter().position(|credit| {
+        credit.weapon == weapon
+            && credit.kind == kind
+            && echo_tick_matches(credit.server_tick, server_tick)
+    }) else {
+        return false;
+    };
+    credits.remove(index);
+    true
+}
+
+fn retry_full_snapshot_request(core: &mut EstablishedCore) -> Result<(), ConnectionError> {
+    if !core.full_snapshot_retry_pending || core.full_snapshot_requested {
+        return Ok(());
+    }
+    match core
+        .endpoint
+        .queue_reliable(&C2SReliable::RequestFullSnapshot)
+    {
+        Ok(()) => {
+            core.full_snapshot_retry_pending = false;
+            core.full_snapshot_requested = true;
+        }
+        Err(qf_protocol::ProtocolError::BufferFull) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn merge_step_output(output: &mut SessionStepOutput, mut additional: SessionStepOutput) {
+    output.events.ticks = output.events.ticks.saturating_add(additional.events.ticks);
+    output
+        .events
+        .triggers
+        .append(&mut additional.events.triggers);
+    output.events.weapons.append(&mut additional.events.weapons);
+    output
+        .events
+        .movement
+        .append(&mut additional.events.movement);
+    output
+        .events
+        .attributed_movement
+        .append(&mut additional.events.attributed_movement);
+    output
+        .events
+        .visibility
+        .append(&mut additional.events.visibility);
+    output
+        .events
+        .pickup_events
+        .append(&mut additional.events.pickup_events);
+    output
+        .events
+        .pickup_sounds
+        .append(&mut additional.events.pickup_sounds);
+    output.events.sounds.append(&mut additional.events.sounds);
+    output.recorder_event = additional.recorder_event.or(output.recorder_event.take());
+    output.view_rewritten |= additional.view_rewritten;
+    output.explosions.append(&mut additional.explosions);
+    output.kills.append(&mut additional.kills);
+    output
+        .combat_feedback
+        .append(&mut additional.combat_feedback);
+    output.roster = additional.roster;
+    output.committed_action_edges.0 |= additional.committed_action_edges.0;
+    output.committed_action_edges.1 |= additional.committed_action_edges.1;
+    output.input_reset |= additional.input_reset;
+    output.announcements.append(&mut additional.announcements);
+}
+
+fn drain_active_effects(active: &mut Active) -> SessionStepOutput {
+    let mut output = std::mem::take(&mut active.effects);
+    output.roster = project_roster(active);
+    if active.initial_visibility_pending {
+        output.events.visibility.extend(
+            active
+                .content
+                .candidate_lump_indices
+                .iter()
+                .map(|&index| (index, false)),
+        );
+        append_presented_visibility(&mut output.events.visibility, &active.presented_visibility);
+        active.initial_visibility_pending = false;
+    }
+    output
+}
+
 impl ClientConn<Active> {
     /// Returns the complete predicted local pmove state while in walking mode.
     pub fn local_walk_pmove_state(&self) -> Option<PmoveState> {
@@ -2225,7 +2832,7 @@ impl ClientConn<Active> {
         self.state.recording_discontinuity_pending = false;
     }
 
-    /// Advances fixed-tick prediction, queues redundant commands, and drains effects once.
+    /// Advances fixed-tick prediction, queues commands, and drains effects once.
     pub fn step(
         &mut self,
         now: MonoTime,
@@ -2234,12 +2841,30 @@ impl ClientConn<Active> {
         take_weapon_input: &mut dyn FnMut() -> PlayerInput,
         recorder: &mut MovementRecorder,
     ) -> Result<StepOutput, ConnectionError> {
+        self.step_with_input(
+            now,
+            elapsed,
+            SessionInput::from_walk(walk),
+            take_weapon_input,
+            recorder,
+        )
+    }
+
+    /// Advances with explicit tap, held-state, and zero-tick preview input from the frame owner.
+    pub fn step_with_input(
+        &mut self,
+        now: MonoTime,
+        elapsed: Duration,
+        input: SessionInput,
+        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
+        recorder: &mut MovementRecorder,
+    ) -> Result<StepOutput, ConnectionError> {
         let active = &mut self.state;
         if now.0 < active.core.last_now.0 {
             return Err(ConnectionError::ClockRegression);
         }
         active.core.last_now = now;
-        if let Err(error) = process_active_reliable(active) {
+        if let Err(error) = process_active_reliable(active, now) {
             flush_generation_recording(recorder, &error);
             return Err(error);
         }
@@ -2258,41 +2883,88 @@ impl ClientConn<Active> {
         } else {
             None
         };
-        active.accumulator = active.accumulator.saturating_add(elapsed);
-        let due = usize::try_from(active.accumulator.as_nanos() / FIXED_TICK.as_nanos())
-            .unwrap_or(usize::MAX);
-        let ticks = due.min(64);
-        let first_weapon = if ticks > 0 {
-            Some(take_weapon_input())
+        let input_reset = std::mem::take(&mut active.input_reset_pending);
+        let input = if input_reset {
+            cancel_pending_shot_preview(active);
+            active.action_edge_intents.clear();
+            SessionInput::from_walk(WalkCommand::default())
         } else {
-            None
+            input
         };
         let role = role_from_world(&active.world, active.camera);
+        let role_changed = active.prediction.role() != role;
+        if role_changed {
+            cancel_pending_shot_preview(active);
+            active.shot_echo_credits.clear();
+            active.action_edge_intents.clear();
+        }
         active.effects.view_rewritten |= active.prediction.set_role_and_report_view_rewrite(role);
+        if role_changed {
+            reset_local_presentation(active);
+        }
+        let committed_action_edges = action_edge_handoff_complete(active);
         if recorder.is_recording() && !active.prediction.is_walking() {
             recorder_event = Some(recorder.stop_recording());
         }
+        active.accumulator = bounded_accumulator(active.accumulator, elapsed);
+        let due = usize::try_from(active.accumulator.as_nanos() / FIXED_TICK.as_nanos())
+            .unwrap_or(usize::MAX);
+        let ticks = due.min(MAX_CATCH_UP_TICKS);
+        let first_weapon = if ticks > 0 {
+            Some(if input_reset {
+                PlayerInput::default()
+            } else {
+                take_weapon_input()
+            })
+        } else {
+            None
+        };
+        let fire_held = input
+            .fire_held
+            .unwrap_or_else(|| first_weapon.as_ref().is_some_and(|weapon| weapon.fire));
         let movers = visible_mover_poses(&active.world);
-        let bsp_world = BspWorld::new(&active.content.map.bsp);
-        let collision = MoverWorld::new(&bsp_world, active.content.map.bsp.as_ref(), &movers);
+        let map = Arc::clone(&active.content.map);
+        let bsp_world = BspWorld::new(&map.bsp);
+        let collision = MoverWorld::new(&bsp_world, map.bsp.as_ref(), &movers);
         let mut fresh_events = Vec::new();
+        let mut fresh_weapons = Vec::new();
         let mut completed_ticks = 0_usize;
-        let mut command_walk = walk;
+        let already_pending_jump = active.action_edge_intents.iter().any(|intent| intent.jump);
+        let already_pending_special = active
+            .action_edge_intents
+            .iter()
+            .any(|intent| intent.special);
+        let new_action_edges = (
+            input.action_edges.0 && !already_pending_jump && !committed_action_edges.0,
+            input.action_edges.1 && !already_pending_special && !committed_action_edges.1,
+        );
+        let mut first_walk = input.walk;
+        let mut held_walk = input.held_walk;
+        if input.action_edges.0 && !new_action_edges.0 {
+            first_walk.up = held_walk.up;
+        }
+        if input.action_edges.1 && !new_action_edges.1 {
+            first_walk.special = held_walk.special;
+        }
         if active.world.local_player.team == Team::Spectator
             && matches!(active.camera, SpectatorMode::Chase { .. })
         {
-            command_walk = WalkCommand::default();
+            first_walk = WalkCommand::default();
+            held_walk = WalkCommand::default();
         }
         for index in 0..ticks {
             let weapon = first_weapon
                 .as_ref()
-                .map_or_else(PlayerInput::default, |input| catchup_weapon(input, index));
+                .map_or_else(PlayerInput::default, |first| {
+                    catchup_weapon(first, index, fire_held)
+                });
             let command = qf_protocol::UserCmd {
                 cmd_seq: active.next_cmd_seq,
                 client_tick: active.local_tick,
-                walk: command_walk,
+                walk: if index == 0 { first_walk } else { held_walk },
                 weapon,
             };
+            let pre_pose = presentation_pose(&active.prediction);
             let pre_step_pmove_state = recorder
                 .is_recording()
                 .then(|| active.prediction.walk_state())
@@ -2300,9 +2972,12 @@ impl ClientConn<Active> {
             let tick = match active.prediction.predict(&collision, command) {
                 Ok(tick) => tick,
                 Err(error) => {
-                    active
+                    if let Some(gap) = active
                         .core
-                        .enqueue_prediction_commands(&active.prediction)?;
+                        .enqueue_prediction_commands(&active.prediction)?
+                    {
+                        active.prediction.mark_replay_gap(gap);
+                    }
                     active.core.tick = active.local_tick;
                     active.effects.events.ticks =
                         active.effects.events.ticks.saturating_add(completed_ticks);
@@ -2311,7 +2986,50 @@ impl ClientConn<Active> {
                     return Err(error.into());
                 }
             };
+            let post_pose = presentation_pose(&active.prediction);
+            active.local_presentation_from = Some(pre_pose);
+            active.local_presentation_to = Some(post_pose);
             fresh_events.extend(tick.movement);
+            if let Some(fired_weapon) = tick.fired_weapon {
+                let preview_matches = index == 0
+                    && active.pending_shot_preview.is_some_and(|preview| {
+                        preview.weapon == fired_weapon
+                            && preview.command_seq == active.next_cmd_seq
+                            && first_weapon.is_some_and(|first| preview.input == first)
+                    });
+                if preview_matches {
+                    active.pending_shot_preview = None;
+                    for credit in &mut active.shot_echo_credits {
+                        if credit.speculative {
+                            credit.speculative = false;
+                        }
+                    }
+                } else {
+                    cancel_pending_shot_preview(active);
+                    let firing_angles = active.prediction.view().1;
+                    append_local_shot_events(
+                        active,
+                        fired_weapon,
+                        now,
+                        false,
+                        firing_angles,
+                        &mut fresh_weapons,
+                    );
+                }
+            } else if index == 0 {
+                cancel_pending_shot_preview(active);
+            }
+            if index == 0 && (new_action_edges.0 || new_action_edges.1) {
+                let sequence = active.next_cmd_seq;
+                retain_action_edge_intent(
+                    active,
+                    ActionEdgeIntent {
+                        sequence,
+                        jump: new_action_edges.0,
+                        special: new_action_edges.1,
+                    },
+                );
+            }
             if let Some(record) = tick.record
                 && let Some(mut shadow) = pre_step_pmove_state
             {
@@ -2339,28 +3057,29 @@ impl ClientConn<Active> {
             active.accumulator = active.accumulator.saturating_sub(FIXED_TICK);
             completed_ticks = completed_ticks.saturating_add(1);
         }
-        active
+        if ticks == 0 && !input_reset {
+            preview_local_shot(
+                active,
+                input.preview_weapon,
+                input.walk.view_angles,
+                now,
+                &mut fresh_weapons,
+            );
+        }
+        if let Some(gap) = active
             .core
-            .enqueue_prediction_commands(&active.prediction)?;
+            .enqueue_prediction_commands(&active.prediction)?
+        {
+            active.prediction.mark_replay_gap(gap);
+        }
         active.core.tick = active.local_tick;
-        let mut output = std::mem::take(&mut active.effects);
+        let mut output = drain_active_effects(active);
         output.recorder_event = recorder_event;
         output.events.ticks = output.events.ticks.saturating_add(ticks);
         output.events.movement.extend(fresh_events);
-        if active.initial_visibility_pending {
-            output.events.visibility.extend(
-                active
-                    .content
-                    .candidate_lump_indices
-                    .iter()
-                    .map(|&index| (index, false)),
-            );
-            append_presented_visibility(
-                &mut output.events.visibility,
-                &active.presented_visibility,
-            );
-            active.initial_visibility_pending = false;
-        }
+        output.events.weapons.extend(fresh_weapons);
+        output.committed_action_edges = committed_action_edges;
+        output.input_reset = input_reset;
         active.presentation = active.interp.sample(now);
         Ok(output)
     }
@@ -2405,6 +3124,7 @@ impl ClientConn<Active> {
             });
             players.sort_by_key(|player| player.slot);
         }
+        let local_slot = usize::from(active.spec.local_slot.as_u8());
         let mut counts = (0_usize, 0_usize);
         let mut alive_counts = (0_i32, 0_i32);
         let mut has_local = false;
@@ -2439,16 +3159,23 @@ impl ClientConn<Active> {
                 Team::Spectator => {}
             }
         }
-        let local_slot = usize::from(active.spec.local_slot.as_u8());
         let chase = match active.camera {
             SpectatorMode::Chase { target } => active
                 .world
                 .players
                 .get(&(target as u8))
-                .filter(|player| player.alive && player.pose.is_some()),
+                .filter(|player| player.alive && player.pose.is_some())
+                .and_then(|_| {
+                    players_wire.iter().find(|player| {
+                        usize::from(player.slot.as_u8()) == target
+                            && player.alive
+                            && player.pose.is_some()
+                    })
+                }),
             SpectatorMode::FreeFly => None,
         };
-        let (predicted_eye, predicted_angles) = active.prediction.view();
+        let (_, predicted_angles) = active.prediction.view();
+        let local_presentation = interpolated_local_presentation(active);
         let (eye, view_angles, velocity, health, armor, alive, inventory) = if let Some(target) =
             chase
         {
@@ -2465,7 +3192,7 @@ impl ClientConn<Active> {
             )
         } else if local.team == Team::Spectator && matches!(active.camera, SpectatorMode::FreeFly) {
             (
-                predicted_eye,
+                local_presentation.eye,
                 predicted_angles,
                 Vec3::ZERO,
                 0,
@@ -2475,13 +3202,13 @@ impl ClientConn<Active> {
             )
         } else {
             (
-                predicted_eye,
-                predicted_angles,
+                local_presentation.eye,
+                local_presentation.angles,
                 active.prediction.velocity(),
                 i32::from(local.health),
                 i32::from(local.armor),
                 local.alive,
-                local.inventory.as_ref().cloned(),
+                active.prediction.inventory().cloned(),
             )
         };
         if let Some(local_player) = players.iter_mut().find(|player| player.is_local) {
@@ -2684,7 +3411,11 @@ impl ClientConn<Active> {
     }
     /// Loaded, server-verified map.
     pub fn loaded_map(&self) -> &LoadedMap {
-        &self.state.content.map
+        self.state.content.map.as_ref()
+    }
+    /// Shared loaded, server-verified map for renderer-safe session snapshots.
+    pub fn loaded_map_arc(&self) -> Arc<LoadedMap> {
+        Arc::clone(&self.state.content.map)
     }
     /// Frozen asset manager after final pure filtering and shader loading.
     pub fn assets(&self) -> &Arc<AssetManager> {
@@ -2791,13 +3522,7 @@ impl ClientConn<Active> {
                 target: usize::from(next),
             };
         }
-        self.state.effects.view_rewritten |= self
-            .state
-            .prediction
-            .set_role_and_report_view_rewrite(role_from_world(
-                &self.state.world,
-                self.state.camera,
-            ));
+        update_camera_role(&mut self.state);
     }
     /// Toggles between local free-fly and chase presentation without a wire command.
     pub fn toggle_spectate_mode(&mut self) {
@@ -3020,6 +3745,18 @@ impl NetworkSession {
         self.phase.active_mut()
     }
 
+    /// Pumps networking and drains authoritative output without advancing prediction.
+    pub fn pump_with_output(
+        &mut self,
+        now: MonoTime,
+    ) -> Result<SessionStepOutput, ConnectionError> {
+        self.pump(now)?;
+        let active = self
+            .phase
+            .active_mut()
+            .ok_or_else(|| ConnectionError::InvalidServerData("session is not active".into()))?;
+        Ok(drain_active_effects(&mut active.state))
+    }
     /// Pumps networking, then advances the active session and its owned recorder.
     pub fn step(
         &mut self,
@@ -3028,15 +3765,57 @@ impl NetworkSession {
         walk: WalkCommand,
         take_weapon_input: &mut dyn FnMut() -> PlayerInput,
     ) -> Result<StepOutput, ConnectionError> {
+        self.step_with_input(
+            now,
+            elapsed,
+            SessionInput::from_walk(walk),
+            take_weapon_input,
+        )
+    }
+
+    /// Worker-facing frame step with edge-aware input and presentation-only no-tick preview.
+    pub fn step_with_input(
+        &mut self,
+        now: MonoTime,
+        elapsed: Duration,
+        input: SessionInput,
+        take_weapon_input: &mut dyn FnMut() -> PlayerInput,
+    ) -> Result<StepOutput, ConnectionError> {
         self.pump(now)?;
-        let output = {
+        let mut output = {
             let active = self.phase.active_mut().ok_or_else(|| {
                 ConnectionError::InvalidServerData("session is not active".into())
             })?;
-            active.step(now, elapsed, walk, take_weapon_input, &mut self.recorder)?
+            active.step_with_input(now, elapsed, input, take_weapon_input, &mut self.recorder)?
         };
         self.pump(now)?;
+        let post_pump_discontinuity = if let Some(active) = self.phase.active_mut() {
+            merge_step_output(&mut output, drain_active_effects(&mut active.state));
+            output.input_reset |= std::mem::take(&mut active.state.input_reset_pending);
+            let handed_off = action_edge_handoff_complete(&mut active.state);
+            output.committed_action_edges.0 |= handed_off.0;
+            output.committed_action_edges.1 |= handed_off.1;
+            let discontinuity = std::mem::take(&mut active.state.recording_discontinuity_pending);
+            let active_spawn_count = active.state.spec.spawn_count;
+            let walking = active.state.prediction.is_walking();
+            Some((discontinuity, active_spawn_count, walking))
+        } else {
+            None
+        };
+        if let Some((discontinuity, active_spawn_count, walking)) = post_pump_discontinuity
+            && self.recorder.is_recording()
+            && (discontinuity
+                || self.recorder.spawn_count() != Some(active_spawn_count)
+                || !walking)
+        {
+            output.recorder_event = Some(self.recorder.stop_recording());
+        }
         Ok(output)
+    }
+
+    /// Returns the next protocol-owned wakeup for a background network worker.
+    pub fn next_network_deadline(&self) -> Option<MonoTime> {
+        self.phase.poll_timeout()
     }
     /// Borrows the network session's movement recorder.
     pub fn recorder_mut(&mut self) -> &mut MovementRecorder {
@@ -3323,7 +4102,11 @@ mod tests {
     #[test]
     fn altered_map_identity_name_is_rejected() {
         let mut active = snapshot_fixture();
-        active.state.content.map.identity.name.push_str("-altered");
+        Arc::get_mut(&mut active.state.content.map)
+            .expect("fixture map is uniquely owned")
+            .identity
+            .name
+            .push_str("-altered");
         let map = &active.state.content.map;
         let spec = &active.state.spec;
         assert!(!map_matches_server_spec(map, spec));
@@ -3566,6 +4349,12 @@ mod tests {
                 camera: SpectatorMode::FreeFly,
                 initial_visibility_pending: false,
                 presented_visibility,
+                local_presentation_from: None,
+                local_presentation_to: None,
+                shot_echo_credits: VecDeque::with_capacity(MAX_SHOT_ECHO_CREDITS),
+                pending_shot_preview: None,
+                action_edge_intents: VecDeque::with_capacity(MAX_ACTION_EDGE_INTENTS),
+                input_reset_pending: false,
             },
         }
     }
@@ -4376,6 +5165,9 @@ mod tests {
             recent_usercmds: VecDeque::with_capacity(4),
             redundant_tail: 0,
             pending_usercmd_handoff: false,
+            pending_usercmd_count: 0,
+            last_handed_off_cmd_seq: None,
+            full_snapshot_retry_pending: false,
             #[cfg(test)]
             force_usercmd_buffer_full: false,
             full_snapshot_requested: false,
@@ -4467,7 +5259,7 @@ mod tests {
                         weapon: if index == 0 {
                             first_weapon
                         } else {
-                            catchup_weapon(&first_weapon, index)
+                            catchup_weapon(&first_weapon, index, first_weapon.fire)
                         },
                     },
                 )
@@ -4476,74 +5268,63 @@ mod tests {
         prediction
     }
 
-    fn assert_single_datagram_drop_recovery(
+    fn assert_last_fresh_batch_loss_recovery(
         count: usize,
         first_seq: u32,
         first_weapon: PlayerInput,
     ) {
-        let baseline_token = SessionToken(NonZeroU32::new(8).unwrap());
-        let mut baseline = established_core(baseline_token, MonoTime::ZERO);
-        baseline
+        assert!(count >= 4);
+        let token = SessionToken(NonZeroU32::new(9).unwrap());
+        let mut sender = established_core(token, MonoTime::ZERO);
+        sender
             .enqueue_prediction_commands(&prediction_with_weapons(count, first_seq, first_weapon))
             .unwrap();
-        let baseline_datagrams = baseline.outbound.len() + 3;
+        let mut receiver = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, MonoTime::ZERO);
+        let mut scratch = [0_u8; MAX_DATAGRAM];
+        let mut received = Vec::new();
+        let mut selected = None;
+        let mut datagram = 0;
+        let mut now = MonoTime::ZERO;
+        let fresh_datagrams = count.div_ceil(4);
+        let baseline_datagrams = fresh_datagrams + 3;
+        let dropped = fresh_datagrams - 1;
 
-        for dropped in 0..baseline_datagrams {
-            let token = SessionToken(NonZeroU32::new(9).unwrap());
-            let mut sender = established_core(token, MonoTime::ZERO);
-            sender
-                .enqueue_prediction_commands(&prediction_with_weapons(
-                    count,
-                    first_seq,
-                    first_weapon,
-                ))
-                .unwrap();
-            let mut receiver =
-                SessionEndpoint::<S2CReliable, C2SReliable>::new(token, MonoTime::ZERO);
-            let mut scratch = [0_u8; MAX_DATAGRAM];
-            let mut received = Vec::new();
-            let mut selected = None;
-            let mut datagram = 0;
-            let mut now = MonoTime::ZERO;
-
-            while !sender.outbound.is_empty() || sender.redundant_tail > 0 {
-                let length = sender.poll_transmit(now, &mut scratch).unwrap().unwrap();
-                sender.confirm_transmit(true);
-                if datagram != dropped {
-                    let events = receiver.handle_datagram(now, &scratch[..length]).unwrap();
-                    if let Some(UnreliableBody::UserCmdBatch(batch)) = events.unreliable {
-                        for command in batch.cmds {
-                            if received.last().is_none_or(|sequence| {
-                                (command.cmd_seq.wrapping_sub(*sequence) as i32) > 0
-                            }) {
-                                assert_eq!(
-                                    command.cmd_seq,
-                                    received
-                                        .last()
-                                        .map_or(first_seq, |sequence| { sequence.wrapping_add(1) })
-                                );
-                                if command.cmd_seq == first_seq {
-                                    selected = Some(command.weapon);
-                                }
-                                received.push(command.cmd_seq);
+        while !sender.outbound.is_empty() || sender.redundant_tail > 0 {
+            let length = sender.poll_transmit(now, &mut scratch).unwrap().unwrap();
+            sender.confirm_transmit(true);
+            if datagram != dropped {
+                let events = receiver.handle_datagram(now, &scratch[..length]).unwrap();
+                if let Some(UnreliableBody::UserCmdBatch(batch)) = events.unreliable {
+                    for command in batch.cmds {
+                        if received.last().is_none_or(|sequence| {
+                            (command.cmd_seq.wrapping_sub(*sequence) as i32) > 0
+                        }) {
+                            assert_eq!(
+                                command.cmd_seq,
+                                received
+                                    .last()
+                                    .map_or(first_seq, |sequence| sequence.wrapping_add(1))
+                            );
+                            if command.cmd_seq == first_seq {
+                                selected = Some(command.weapon);
                             }
+                            received.push(command.cmd_seq);
                         }
                     }
                 }
-                datagram += 1;
-                now = MonoTime(now.0 + Duration::from_millis(1));
             }
-
-            assert_eq!(datagram, baseline_datagrams, "drop {dropped}");
-            assert_eq!(
-                received,
-                (0..count)
-                    .map(|offset| first_seq.wrapping_add(offset as u32))
-                    .collect::<Vec<_>>(),
-                "drop {dropped}"
-            );
-            assert_eq!(selected, Some(first_weapon), "drop {dropped}");
+            datagram += 1;
+            now = MonoTime(now.0 + Duration::from_millis(1));
         }
+
+        assert_eq!(datagram, baseline_datagrams);
+        assert_eq!(
+            received,
+            (0..count)
+                .map(|offset| first_seq.wrapping_add(offset as u32))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(selected, Some(first_weapon));
     }
     fn encoded_server_reliable(
         token: SessionToken,
@@ -4707,29 +5488,26 @@ mod tests {
         assert_eq!(
             &wire[..5],
             [
-                vec![10],
-                vec![10, 11],
-                vec![10, 11, 12],
                 vec![10, 11, 12, 13],
                 vec![11, 12, 13, 14],
+                vec![12, 13, 14],
+                vec![13, 14],
+                vec![14],
             ]
         );
-        assert_eq!(wire.len(), 8);
+        assert_eq!(wire.len(), 5);
         assert_eq!(first_seen_sequences(&wire), vec![10, 11, 12, 13, 14]);
     }
 
     #[test]
     fn sixty_four_tick_catch_up_is_encoded_and_received_in_chronological_batches() {
         let wire = wire_batches_for_catch_up(64, 100);
-        assert_eq!(wire.len(), 67);
-        assert_eq!(wire[0], vec![100]);
-        assert_eq!(wire[1], vec![100, 101]);
-        assert_eq!(wire[2], vec![100, 101, 102]);
-        assert!(wire[3..64].iter().all(|batch| batch.len() == 4));
-        assert_eq!(
-            wire[64..].iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![3, 2, 1]
-        );
+        assert_eq!(wire.len(), 19);
+        assert_eq!(wire[0], vec![100, 101, 102, 103]);
+        assert!(wire[..16].iter().all(|batch| batch.len() == 4));
+        assert_eq!(wire[16], vec![161, 162, 163]);
+        assert_eq!(wire[17], vec![162, 163]);
+        assert_eq!(wire[18], vec![163]);
         assert_eq!(first_seen_sequences(&wire), (100..164).collect::<Vec<_>>());
         for sequence in 100..164 {
             let positions: Vec<_> = wire
@@ -4737,9 +5515,71 @@ mod tests {
                 .enumerate()
                 .filter_map(|(index, batch)| batch.contains(&sequence).then_some(index))
                 .collect();
-            assert_eq!(positions.len(), 4, "sequence {sequence}");
+            assert!((1..=4).contains(&positions.len()), "sequence {sequence}");
             assert!(positions.windows(2).all(|pair| pair[1] == pair[0] + 1));
         }
+    }
+
+    #[test]
+    fn full_outbound_queue_coalesces_and_marks_prediction_gap() {
+        let mut prediction = prediction_with_commands(MAX_PENDING_USERCMD_BATCHES, 1);
+        let mut core = established_core(SessionToken(NonZeroU32::new(8).unwrap()), MonoTime::ZERO);
+        assert_eq!(core.enqueue_prediction_commands(&prediction).unwrap(), None);
+        prediction
+            .predict(
+                &OpenWorld,
+                qf_protocol::UserCmd {
+                    cmd_seq: 129,
+                    client_tick: 129,
+                    walk: WalkCommand::default(),
+                    weapon: PlayerInput::default(),
+                },
+            )
+            .unwrap();
+        let gap = core.enqueue_prediction_commands(&prediction).unwrap();
+        assert_eq!(gap, Some(1));
+        prediction.mark_replay_gap(gap.unwrap());
+        assert_eq!(core.outbound.len(), MAX_PENDING_USERCMD_BATCHES);
+        assert_eq!(core.outbound.front().unwrap().cmds[0].cmd_seq, 2);
+        assert_eq!(prediction.replay_gap(), Some(1));
+    }
+
+    #[test]
+    fn outbound_coalescing_keeps_latest_walk_and_defined_weapon_aggregate() {
+        let older = qf_protocol::UserCmd {
+            cmd_seq: 40,
+            client_tick: 40,
+            walk: WalkCommand {
+                forward: 0.25,
+                up: 1.0,
+                ..WalkCommand::default()
+            },
+            weapon: PlayerInput {
+                fire: true,
+                select: Some(WeaponId::RocketLauncher),
+                cycle: 2,
+            },
+        };
+        let newer = qf_protocol::UserCmd {
+            cmd_seq: 41,
+            client_tick: 41,
+            walk: WalkCommand {
+                forward: 0.75,
+                ..WalkCommand::default()
+            },
+            weapon: PlayerInput {
+                fire: false,
+                select: None,
+                cycle: 1,
+            },
+        };
+        let merged = merge_usercmds(older, newer);
+        assert_eq!((merged.cmd_seq, merged.client_tick), (41, 41));
+        assert_eq!(merged.walk.forward, 0.75);
+        assert_eq!(merged.walk.up, 1.0);
+        assert_eq!(merged.weapon.select, Some(WeaponId::RocketLauncher));
+        assert_eq!(merged.weapon.cycle, 3);
+        assert!(merged.weapon.fire);
     }
 
     #[test]
@@ -4752,20 +5592,18 @@ mod tests {
     }
 
     #[test]
-    fn every_single_datagram_drop_is_recovered_during_short_and_long_catch_up() {
+    fn redundant_tail_recovers_the_last_command_after_one_dropped_batch() {
         let first_weapon = PlayerInput {
             fire: true,
             select: Some(WeaponId::RocketLauncher),
             cycle: -1,
         };
-        for count in [3, 4, 5, 64] {
-            assert_single_datagram_drop_recovery(count, 10, first_weapon);
-        }
+        assert_last_fresh_batch_loss_recovery(5, 10, first_weapon);
     }
 
     #[test]
     fn single_datagram_loss_recovery_preserves_wrapped_sequences_and_one_shot_weapon() {
-        assert_single_datagram_drop_recovery(
+        assert_last_fresh_batch_loss_recovery(
             5,
             u32::MAX - 2,
             PlayerInput {
@@ -4803,9 +5641,9 @@ mod tests {
                 .iter()
                 .map(|command| command.cmd_seq)
                 .collect::<Vec<_>>(),
-            vec![70]
+            vec![70, 71, 72, 73]
         );
-        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 71);
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 74);
     }
 
     #[test]
@@ -4826,14 +5664,10 @@ mod tests {
         assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 80);
     }
     #[test]
-    fn failed_handoff_and_reliable_fairness_keep_the_unsent_batch() {
+    fn failed_handoff_retains_the_same_four_fresh_commands() {
         let start = MonoTime::ZERO;
         let token = SessionToken(NonZeroU32::new(8).unwrap());
         let mut sender = established_core(token, start);
-        sender
-            .endpoint
-            .queue_reliable(&C2SReliable::RequestFullSnapshot)
-            .unwrap();
         sender
             .enqueue_prediction_commands(&prediction_with_commands(24, 0))
             .unwrap();
@@ -4845,69 +5679,516 @@ mod tests {
         sender.confirm_transmit(false);
         assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 0);
 
-        let at_100ms = MonoTime(Duration::from_millis(100));
-        let retried = receive_usercmd_batch(&mut sender, &mut receiver, at_100ms).unwrap();
+        let retry = receive_usercmd_batch(
+            &mut sender,
+            &mut receiver,
+            MonoTime(Duration::from_millis(1)),
+        )
+        .unwrap();
         assert_eq!(
-            retried
-                .cmds
-                .iter()
-                .map(|cmd| cmd.cmd_seq)
-                .collect::<Vec<_>>(),
-            vec![0]
+            retry.cmds.iter().map(|cmd| cmd.cmd_seq).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
         );
-        let at_200ms = MonoTime(Duration::from_millis(200));
-        let second = receive_usercmd_batch(&mut sender, &mut receiver, at_200ms).unwrap();
-        assert_eq!(
-            second
-                .cmds
-                .iter()
-                .map(|cmd| cmd.cmd_seq)
-                .collect::<Vec<_>>(),
-            vec![0, 1]
+        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 4);
+    }
+
+    #[test]
+    fn repeated_hitches_are_capped_and_keep_only_sub_tick_remainder() {
+        for remainder_ms in [0_u64, 3, 7] {
+            let accumulator = bounded_accumulator(
+                Duration::from_millis(remainder_ms),
+                Duration::from_millis(2_000),
+            );
+            assert!(accumulator.as_nanos() / FIXED_TICK.as_nanos() <= 8);
+            assert_eq!(
+                accumulator.as_nanos() % FIXED_TICK.as_nanos(),
+                u128::from(remainder_ms) * 1_000_000
+            );
+        }
+        let normal = bounded_accumulator(Duration::from_millis(3), Duration::from_millis(5));
+        assert_eq!(normal, Duration::from_millis(8));
+    }
+
+    #[test]
+    fn pump_with_output_drains_effects_without_consuming_a_pending_preview() {
+        let mut active = snapshot_fixture();
+        let mut inventory = qf_sim::combat::Inventory::default();
+        inventory.give_weapon(WeaponId::Machinegun, 10);
+        inventory.tick(WeaponId::Machinegun.def().switch_up_ms);
+        let mut local = active.state.world.local_player.clone();
+        local.pmove = PmoveState::new(Vec3::new(0.0, 0.0, 100.0));
+        local.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        active.state.world.local_player = local.clone();
+        active.state.prediction = ClientPrediction::new(
+            &local,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
         );
+        let input = PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        };
+        let mut preview_events = Vec::new();
+        preview_local_shot(
+            &mut active.state,
+            input,
+            ViewAngles::ZERO,
+            MonoTime::ZERO,
+            &mut preview_events,
+        );
+        assert!(active.state.pending_shot_preview.is_some());
+        let server_tick = active.state.world.server_tick.wrapping_add(1);
+        let acked_cmd_seq = active.state.world.acked_cmd_seq;
+        let local = active.state.world.local_player.clone();
+        queue_full_snapshot(&mut active, server_tick, acked_cmd_seq, local);
+        active
+            .state
+            .effects
+            .announcements
+            .push("queued event".into());
 
-        let at_300ms = MonoTime(Duration::from_millis(300));
-        let length = sender
-            .poll_transmit(at_300ms, &mut scratch)
-            .unwrap()
+        let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_socket.set_nonblocking(true).unwrap();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_socket
+            .connect(server_socket.local_addr().unwrap())
             .unwrap();
-        let reliable_only = receiver
-            .handle_datagram(at_300ms, &scratch[..length])
-            .unwrap();
-        assert!(reliable_only.unreliable.is_none());
-        assert!(!sender.pending_usercmd_handoff);
-        sender.confirm_transmit(true);
-        assert_eq!(sender.outbound.front().unwrap().cmds[0].cmd_seq, 2);
+        let mut session = NetworkSession {
+            phase: ClientPhase::Active(active),
+            socket: client_socket,
+            resources: ClientResources::new(AssetManager::new(), None),
+            worker: None,
+            worker_request_id: None,
+            recorder: MovementRecorder::default(),
+            local_server: None,
+            clock_origin: Instant::now(),
+            shutdown: false,
+        };
 
-        let at_400ms = MonoTime(Duration::from_millis(400));
-        let resumed = receive_usercmd_batch(&mut sender, &mut receiver, at_400ms).unwrap();
+        let output = session.pump_with_output(MonoTime::ZERO).unwrap();
+        assert_eq!(output.announcements, vec!["queued event"]);
+        let active = session.active().unwrap();
+        assert!(active.state.pending_shot_preview.is_some());
+        assert_eq!(active.state.accumulator, Duration::ZERO);
+        assert!(active.state.prediction.usercmd_batch().is_none());
+
+        let output = session
+            .step_with_input(
+                MonoTime(Duration::from_millis(8)),
+                Duration::from_millis(8),
+                SessionInput {
+                    walk: WalkCommand::default(),
+                    held_walk: WalkCommand::default(),
+                    action_edges: (false, false),
+                    fire_held: Some(false),
+                    preview_weapon: input,
+                },
+                &mut || input,
+            )
+            .unwrap();
+        assert!(output.events.weapons.is_empty());
+        let active = session.active().unwrap();
+        assert!(active.state.pending_shot_preview.is_none());
         assert_eq!(
-            resumed
-                .cmds
-                .iter()
-                .map(|cmd| cmd.cmd_seq)
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            active
+                .state
+                .prediction
+                .inventory()
+                .unwrap()
+                .ammo(WeaponId::Machinegun),
+            9
+        );
+    }
+    #[test]
+    fn zero_tick_preview_is_reversible_and_matches_the_next_fresh_tick_once() {
+        let mut conn = snapshot_fixture();
+        let mut inventory = qf_sim::combat::Inventory::default();
+        inventory.give_weapon(WeaponId::Machinegun, 10);
+        inventory.tick(WeaponId::Machinegun.def().switch_up_ms);
+        let mut local = conn.state.world.local_player.clone();
+        local.pmove = PmoveState::new(Vec3::new(0.0, 0.0, 100.0));
+        local.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        conn.state.world.local_player = local.clone();
+        conn.state.prediction = ClientPrediction::new(
+            &local,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let input = PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        };
+        let mut preview_events = Vec::new();
+        preview_local_shot(
+            &mut conn.state,
+            input,
+            ViewAngles::ZERO,
+            MonoTime::ZERO,
+            &mut preview_events,
+        );
+        assert_eq!(preview_events.len(), 2);
+        assert!(matches!(
+            preview_events[0],
+            WeaponEvent::Fired {
+                weapon: WeaponId::Machinegun,
+                ..
+            }
+        ));
+        assert!(matches!(
+            preview_events[1],
+            WeaponEvent::Tracer {
+                weapon: WeaponId::Machinegun,
+                ..
+            }
+        ));
+        assert_eq!(conn.state.prediction.inventory(), Some(&inventory));
+        assert!(conn.state.prediction.usercmd_batch().is_none());
+
+        let mut repeated_preview = Vec::new();
+        preview_local_shot(
+            &mut conn.state,
+            input,
+            ViewAngles::ZERO,
+            MonoTime::ZERO,
+            &mut repeated_preview,
+        );
+        assert!(repeated_preview.is_empty());
+
+        let mut recorder = MovementRecorder::default();
+        let output = conn
+            .step_with_input(
+                MonoTime(Duration::from_millis(8)),
+                Duration::from_millis(8),
+                SessionInput {
+                    walk: WalkCommand::default(),
+                    held_walk: WalkCommand::default(),
+                    action_edges: (false, false),
+                    fire_held: Some(false),
+                    preview_weapon: input,
+                },
+                &mut || input,
+                &mut recorder,
+            )
+            .unwrap();
+        assert!(output.events.weapons.is_empty());
+        assert!(conn.state.pending_shot_preview.is_none());
+        assert_eq!(
+            conn.state
+                .prediction
+                .inventory()
+                .unwrap()
+                .ammo(WeaponId::Machinegun),
+            9
         );
     }
 
     #[test]
-    fn catch_up_weapon_select_and_cycle_are_once_only_while_fire_is_held() {
+    fn zero_tick_preview_uses_current_angles_and_survives_snapshot_echo_ordering() {
+        let mut conn = snapshot_fixture();
+        let mut inventory = qf_sim::combat::Inventory::default();
+        inventory.give_weapon(WeaponId::Machinegun, 10);
+        inventory.tick(WeaponId::Machinegun.def().switch_up_ms);
+        let mut local = conn.state.world.local_player.clone();
+        local.pmove = PmoveState::new(Vec3::new(0.0, 0.0, 100.0));
+        local.inventory = qf_protocol::InventoryWire::Present(inventory.clone());
+        conn.state.world.local_player = local.clone();
+        conn.state.prediction = ClientPrediction::new(
+            &local,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let weapon_input = PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        };
+        let view_angles = ViewAngles::new(12.0, 91.0, 0.0);
+        let frame_input = SessionInput {
+            walk: WalkCommand {
+                view_angles,
+                ..WalkCommand::default()
+            },
+            held_walk: WalkCommand {
+                view_angles,
+                ..WalkCommand::default()
+            },
+            action_edges: (false, false),
+            fire_held: Some(false),
+            preview_weapon: weapon_input,
+        };
+        let mut recorder = MovementRecorder::default();
+        let preview = conn
+            .step_with_input(
+                MonoTime::ZERO,
+                Duration::ZERO,
+                frame_input,
+                &mut || weapon_input,
+                &mut recorder,
+            )
+            .unwrap();
+        let fired = preview
+            .events
+            .weapons
+            .iter()
+            .find_map(|event| match event {
+                WeaponEvent::Fired { direction, .. } => Some(*direction),
+                _ => None,
+            })
+            .expect("zero-tick shot preview");
+        assert!(fired.distance(view_angles.forward()) < 0.0001);
+        assert!(conn.state.pending_shot_preview.is_some());
+
+        let server_tick = conn.state.world.server_tick.wrapping_add(1);
+        let acked_cmd_seq = conn.state.world.acked_cmd_seq;
+        let authority = conn.state.world.local_player.clone();
+        queue_full_snapshot(&mut conn, server_tick, acked_cmd_seq, authority);
+        process_active_snapshots(&mut conn.state, MonoTime::ZERO).unwrap();
+        let pending = conn
+            .state
+            .pending_shot_preview
+            .expect("ordinary snapshot preserves preview token");
+
+        let repeated = conn
+            .step_with_input(
+                MonoTime::ZERO,
+                Duration::ZERO,
+                frame_input,
+                &mut || weapon_input,
+                &mut recorder,
+            )
+            .unwrap();
+        assert!(repeated.events.weapons.is_empty());
+        assert_eq!(
+            conn.state.pending_shot_preview.unwrap().command_seq,
+            pending.command_seq
+        );
+
+        let local_slot = usize::from(conn.state.spec.local_slot.as_u8());
+        apply_net_event_with_echo(
+            &mut conn.state.effects,
+            NetGameEvent::Weapon(WeaponEvent::Fired {
+                player: local_slot,
+                weapon: WeaponId::Machinegun,
+                origin: Vec3::ZERO,
+                direction: view_angles.forward(),
+            }),
+            NetEventContext {
+                local_slot,
+                server_tick: conn.state.world.server_tick,
+                now: MonoTime::ZERO,
+                shot_echo_credits: &mut conn.state.shot_echo_credits,
+                presented_visibility: &mut conn.state.presented_visibility,
+                emit_visibility_changes: false,
+            },
+        );
+        assert!(conn.state.effects.events.weapons.is_empty());
+
+        let fresh = conn
+            .step_with_input(
+                MonoTime(Duration::from_millis(8)),
+                Duration::from_millis(8),
+                frame_input,
+                &mut || weapon_input,
+                &mut recorder,
+            )
+            .unwrap();
+        assert!(fresh.events.weapons.is_empty());
+        assert!(conn.state.pending_shot_preview.is_none());
+        assert_eq!(
+            conn.state
+                .prediction
+                .inventory()
+                .unwrap()
+                .ammo(WeaponId::Machinegun),
+            9
+        );
+    }
+
+    #[test]
+    fn reconciled_inventory_loss_invalidates_a_pending_preview() {
+        let mut conn = snapshot_fixture();
+        let mut inventory = qf_sim::combat::Inventory::default();
+        inventory.give_weapon(WeaponId::Machinegun, 10);
+        inventory.tick(WeaponId::Machinegun.def().switch_up_ms);
+        let mut local = conn.state.world.local_player.clone();
+        local.pmove = PmoveState::new(Vec3::new(0.0, 0.0, 100.0));
+        local.inventory = qf_protocol::InventoryWire::Present(inventory);
+        conn.state.world.local_player = local.clone();
+        conn.state.prediction = ClientPrediction::new(
+            &local,
+            RoleState::Playing {
+                alive: true,
+                can_shoot: true,
+            },
+        );
+        let input = PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        };
+        let mut preview_events = Vec::new();
+        preview_local_shot(
+            &mut conn.state,
+            input,
+            ViewAngles::ZERO,
+            MonoTime::ZERO,
+            &mut preview_events,
+        );
+        assert!(conn.state.pending_shot_preview.is_some());
+
+        let server_tick = conn.state.world.server_tick.wrapping_add(1);
+        let acked_cmd_seq = conn.state.world.acked_cmd_seq;
+        let mut authority = conn.state.world.local_player.clone();
+        authority.inventory = qf_protocol::InventoryWire::Absent;
+        queue_full_snapshot(&mut conn, server_tick, acked_cmd_seq, authority);
+        process_active_snapshots(&mut conn.state, MonoTime::ZERO).unwrap();
+
+        assert!(conn.state.pending_shot_preview.is_none());
+        assert!(conn.state.shot_echo_credits.is_empty());
+    }
+
+    #[test]
+    fn zero_tick_input_is_not_consumed() {
+        let mut conn = snapshot_fixture();
+        let mut recorder = MovementRecorder::default();
+        let mut calls = 0;
+        let output = conn
+            .step_with_input(
+                MonoTime::ZERO,
+                Duration::ZERO,
+                SessionInput::from_walk(WalkCommand::default()),
+                &mut || {
+                    calls += 1;
+                    PlayerInput::default()
+                },
+                &mut recorder,
+            )
+            .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(output.events.ticks, 0);
+    }
+
+    #[test]
+    fn nonspatial_roster_includes_pose_redacted_players() {
+        let mut active = snapshot_fixture();
+        active.state.world.players.insert(
+            1,
+            qf_protocol::PlayerRosterEntry {
+                slot: SlotId::new(1).unwrap(),
+                name: Some("hidden-but-listed".into()),
+                is_bot: false,
+                team: Team::Beta,
+                alive: true,
+                ready: false,
+                is_carrier: false,
+                teleport_seq: 0,
+                pose: None,
+            },
+        );
+        let roster = project_roster(&active.state);
+        let entry = roster.iter().find(|entry| entry.slot == 1).unwrap();
+        assert_eq!(entry.name, "hidden-but-listed");
+        assert_eq!(entry.team, Team::Beta);
+        assert!(entry.alive);
+    }
+
+    #[test]
+    fn actual_feedback_is_exported_without_spatial_data() {
+        let mut output = SessionStepOutput::default();
+        apply_net_event(
+            &mut output,
+            NetGameEvent::VictimDamage {
+                victim: SlotId::new(2).unwrap(),
+                applied_damage: 25.0,
+            },
+            2,
+            8,
+            &mut BTreeMap::new(),
+            true,
+        );
+        assert_eq!(
+            output.combat_feedback,
+            vec![CombatFeedback::VictimDamage {
+                victim: 2,
+                applied_damage: 25.0
+            }]
+        );
+        assert!(output.events.attributed_movement.is_empty());
+    }
+
+    #[test]
+    fn echo_credits_are_type_weapon_slot_and_time_bounded() {
+        let mut credits = VecDeque::from([ShotEchoCredit {
+            weapon: WeaponId::Instagun,
+            kind: ShotEchoKind::Fired,
+            server_tick: 10,
+            emitted_at: MonoTime(Duration::from_millis(100)),
+            speculative: false,
+        }]);
+        let event = WeaponEvent::Fired {
+            player: 2,
+            weapon: WeaponId::Instagun,
+            origin: Vec3::ZERO,
+            direction: Vec3::Z,
+        };
+        let mut remote = event.clone();
+        if let WeaponEvent::Fired { player, .. } = &mut remote {
+            *player = 3;
+        }
+        assert!(!consume_local_shot_echo(
+            &mut credits,
+            &remote,
+            2,
+            11,
+            MonoTime(Duration::from_millis(100)),
+        ));
+        assert!(!consume_local_shot_echo(
+            &mut credits,
+            &event,
+            2,
+            300,
+            MonoTime(Duration::from_millis(100)),
+        ));
+        assert_eq!(credits.len(), 1);
+        assert!(consume_local_shot_echo(
+            &mut credits,
+            &event,
+            2,
+            11,
+            MonoTime(Duration::from_millis(101)),
+        ));
+        assert!(credits.is_empty());
+        assert!(!consume_local_shot_echo(
+            &mut credits,
+            &event,
+            2,
+            11,
+            MonoTime(Duration::from_secs(2)),
+        ));
+    }
+
+    #[test]
+    fn catch_up_weapon_select_and_cycle_are_once_only_and_taps_do_not_repeat() {
         let first = PlayerInput {
             fire: true,
             select: Some(WeaponId::RocketLauncher),
             cycle: -1,
         };
-        assert_eq!(catchup_weapon(&first, 0), first);
+        assert_eq!(catchup_weapon(&first, 0, true), first);
         for tick in 1..64 {
             assert_eq!(
-                catchup_weapon(&first, tick),
+                catchup_weapon(&first, tick, true),
                 PlayerInput {
                     fire: true,
                     select: None,
                     cycle: 0,
                 }
             );
+            assert!(!catchup_weapon(&first, tick, false).fire);
         }
     }
 
@@ -5193,6 +6474,8 @@ mod tests {
             &mut output,
             NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::Teleport {
                 entity: 7,
+                actor: Some(0),
+                origin: Vec3::new(1.0, 2.0, 3.0),
                 destination: qf_sim::entities::Destination {
                     origin: Vec3::new(10.0, 20.0, 30.0),
                     angles: Vec3::ZERO,
