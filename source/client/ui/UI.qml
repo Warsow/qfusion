@@ -58,8 +58,9 @@ QtObject {
 
     readonly property real desiredPopupContentWidth: 420.0
 
-    readonly property real demoCompactRowHeight: 56.0
-    readonly property real demoWideRowHeight: 22
+    // TODO: Why is it not laid out automatically?
+    readonly property real demoCompactRowHeight: 78.0
+    readonly property real demoWideRowHeight: 30
 
     readonly property real settingsRowHeight: 44
     readonly property real settingsRowSpacing: 48

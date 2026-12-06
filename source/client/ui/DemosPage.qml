@@ -16,7 +16,7 @@ Item {
     readonly property real demoNameWeight: 1.1
     readonly property real serverNameWeight: 1.0
 
-    readonly property real rowSpacing: selectedIndex >= 0 ? 22 : 16
+    readonly property real rowSpacing: selectedIndex >= 0 ? 12 : 6
     readonly property real headerAndListSpacing: rowSpacing
     readonly property real queryAndHeaderSpacing: 48
 
@@ -24,8 +24,8 @@ Item {
         ((selectedIndex >= 0 ? UI.demoCompactRowHeight : UI.demoWideRowHeight) * listView.count +
             listView.spacing * (listView.count - 1))
 
-    readonly property bool centered: maxListViewHeight < root.height + listHeader.height +
-        queryAndHeaderSpacing + headerAndListSpacing + listView.anchors.bottomMargin
+    readonly property bool centered: maxListViewHeight + listHeader.height + queryAndHeaderSpacing +
+        headerAndListSpacing + listView.anchors.bottomMargin + 2 * queryBox.height < root.height
 
     property int selectedIndex: -1
     property var selectedGametype
@@ -157,14 +157,16 @@ Item {
         }
     }
 
+    readonly property real baseLabelMargins: 6
+
     RowLayout {
         id: listHeader
         visible: selectedIndex < 0 && listView.count > 0
         // Keep it anchored to the parent item so supplied heading widths are consistent (TODO: This design is questionable)
         anchors.left: root.left
         anchors.right: root.right
-        anchors.leftMargin: listView.anchors.leftMargin + rowSpacing / 3
-        anchors.rightMargin: listView.anchors.leftMargin + rowSpacing / 3
+        anchors.leftMargin: listView.anchors.leftMargin + baseLabelMargins
+        anchors.rightMargin: listView.anchors.leftMargin + baseLabelMargins
         width: listView.width
         height: visible ? implicitHeight : 0
         spacing: rowSpacing / 2
@@ -212,13 +214,13 @@ Item {
         anchors.bottomMargin: 32
         anchors.leftMargin: 24
         width: selectedIndex >= 0 ? 0.5 * root.width : (root.width - 2 * anchors.leftMargin)
-        spacing: selectedIndex >= 0 ? 1.75 * rowSpacing : rowSpacing
+        spacing: rowSpacing
 
         delegate: DemosListDelegate {
             width: listView.width
             compact: selectedIndex >= 0
             selected: index === selectedIndex
-            rowSpacing: root.rowSpacing
+            labelMargins: root.baseLabelMargins
 
             demoName: model.demoName
             mapName: model.mapName

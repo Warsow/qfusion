@@ -25,10 +25,9 @@ MouseArea {
     property real gametypeColumnWidth
     property real timestampColumnWidth
 
-    property real rowSpacing
-    property real labelMargins: rowSpacing / 3
+    property real labelMargins
 
-    readonly property color textColor: containsMouse || selected ? Material.accent : Material.foreground
+    readonly property real leftmostLabelLeftMargin: _beacon.width + labelMargins
 
     readonly property real flashWidthOvershoot: 6.0
     readonly property real flashHeightOvershoot: 6.0
@@ -39,6 +38,30 @@ MouseArea {
 
     Behavior on height {
         NumberAnimation { duration: 67 }
+    }
+
+    Rectangle {
+        id: _background
+        anchors.fill: parent
+        radius: 4
+        opacity: selected || containsMouse ? 0.2 : 0.0
+        color: selected || containsMouse ? Qt.lighter(Material.background, 2.5) : Material.background
+        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on opacity { SmoothedAnimation { duration: 100 } }
+    }
+
+    Rectangle {
+        id: _beacon
+        anchors.left: _background.left
+        anchors.verticalCenter: _background.verticalCenter
+        width: 4
+        height: selected ? _background.height - 16 : 0
+        radius: 2
+        opacity: selected ? 1.0 : 0.0
+        color: selected ? Material.accent : Material.background
+        Behavior on height { SmoothedAnimation { duration: 100 } }
+        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on opacity { SmoothedAnimation { duration: 100 } }
     }
 
     onContainsMouseChanged: {
@@ -78,44 +101,51 @@ MouseArea {
                 anchors.left: root.left
                 anchors.right: undefined
                 anchors.top: undefined
-                anchors.bottom: root.bottom
+                anchors.bottom: undefined
+                anchors.verticalCenter: root.verticalCenter
             }
             AnchorChanges {
                 target: serverNameLabel
                 anchors.left: demoNameLabel.right
                 anchors.right: undefined
                 anchors.top: undefined
-                anchors.bottom: root.bottom
+                anchors.bottom: undefined
+                anchors.verticalCenter: root.verticalCenter
             }
             AnchorChanges {
                 target: mapNameLabel
                 anchors.left: serverNameLabel.right
                 anchors.right: undefined
                 anchors.top: undefined
-                anchors.bottom: root.bottom
+                anchors.bottom: undefined
+                anchors.verticalCenter: root.verticalCenter
             }
             AnchorChanges {
                 target: gametypeLabel
                 anchors.left: mapNameLabel.right
                 anchors.right: undefined
                 anchors.top: undefined
-                anchors.bottom: root.bottom
+                anchors.bottom: undefined
+                anchors.verticalCenter: root.verticalCenter
             }
             AnchorChanges {
                 target: timestampLabel
                 anchors.left: undefined
                 anchors.right: root.right
                 anchors.top: undefined
-                anchors.bottom: root.bottom
+                anchors.bottom: undefined
+                anchors.verticalCenter: root.verticalCenter
             }
             PropertyChanges {
                 target: demoNameLabel
+                anchors.leftMargin: labelMargins
                 width: demoColumnWidth
                 font.weight: Font.Medium
                 font.capitalization: Font.Normal
             }
             PropertyChanges {
                 target: serverNameLabel
+                anchors.leftMargin: labelMargins
                 horizontalAlignment: Qt.AlignHCenter
                 font.weight: Font.Medium
                 elide: Text.ElideMiddle
@@ -148,6 +178,7 @@ MouseArea {
                 anchors.right: undefined
                 anchors.top: root.top
                 anchors.bottom: undefined
+                anchors.verticalCenter: undefined
             }
             AnchorChanges {
                 target: serverNameLabel
@@ -155,6 +186,7 @@ MouseArea {
                 anchors.right: undefined
                 anchors.top: demoNameLabel.bottom
                 anchors.bottom: undefined
+                anchors.verticalCenter: undefined
             }
             AnchorChanges {
                 target: mapNameLabel
@@ -162,6 +194,7 @@ MouseArea {
                 anchors.right: gametypeLabel.left
                 anchors.top: timestampLabel.bottom
                 anchors.bottom: undefined
+                anchors.verticalCenter: undefined
             }
             AnchorChanges {
                 target: gametypeLabel
@@ -169,6 +202,7 @@ MouseArea {
                 anchors.right: root.right
                 anchors.top: timestampLabel.bottom
                 anchors.bottom: undefined
+                anchors.verticalCenter: undefined
             }
             AnchorChanges {
                 target: timestampLabel
@@ -176,15 +210,18 @@ MouseArea {
                 anchors.right: root.right
                 anchors.top: root.top
                 anchors.bottom: undefined
+                anchors.verticalCenter: undefined
             }
             PropertyChanges {
                 target: demoNameLabel
+                anchors.leftMargin: leftmostLabelLeftMargin
                 width: root.width - timestampLabel.implicitWidth - 24
                 font.capitalization: Font.AllUppercase
                 font.weight: Font.Bold
             }
             PropertyChanges {
                 target: serverNameLabel
+                anchors.leftMargin: leftmostLabelLeftMargin
                 horizontalAlignment: Qt.AlignLeft
                 font.capitalization: Font.MixedCase
                 font.weight: Font.Normal
@@ -225,7 +262,6 @@ MouseArea {
         font.weight: Font.Medium
         elide: Text.ElideRight
         text: demoName
-        color: textColor
     }
     UIFlashLabel {
         id: serverNameLabel
@@ -237,7 +273,6 @@ MouseArea {
         horizontalAlignment: Qt.AlignHCenter
         font.weight: Font.Medium
         text: serverName
-        color: textColor
     }
     UIFlashLabel {
         id: mapNameLabel
@@ -248,7 +283,6 @@ MouseArea {
         horizontalAlignment: Qt.AlignHCenter
         font.weight: Font.Medium
         text: mapName
-        color: textColor
     }
     UIFlashLabel {
         id: gametypeLabel
@@ -259,7 +293,6 @@ MouseArea {
         horizontalAlignment: Qt.AlignHCenter
         font.weight: Font.Medium
         text: gametype
-        color: textColor
     }
     UIFlashLabel {
         id: timestampLabel
@@ -271,7 +304,6 @@ MouseArea {
         horizontalAlignment: Qt.AlignRight
         font.weight: Font.Medium
         text: timestamp
-        color: textColor
     }
     UIFlashLabel {
         id: tagsLabel
@@ -281,11 +313,11 @@ MouseArea {
         anchors.left: parent.left
         anchors.top: serverNameLabel.bottom
         anchors.margins: labelMargins
+        anchors.leftMargin: leftmostLabelLeftMargin
         width: parent.width
         maximumLineCount: 1
         elide: Text.ElideMiddle
         text: tags
-        color: textColor
         opacity: 0.7
     }
 }
