@@ -20,33 +20,56 @@ PathView {
     }
 
     Rectangle {
+        id: underline
         height: 4
         radius: 1
         z: 2
-        width: Math.max(root.currentItem.width, 128)
-        y: root.currentItem.height
-        x: 0.5 * (root.width - width)
-        Behavior on width { SmoothedAnimation { duration: 125 } }
-        Behavior on x { SmoothedAnimation { duration: 125 } }
-        color: UI.ui.colorWithAlpha(Material.accentColor, root.enabled ? 1.0 : 0.7)
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        color: UI.ui.colorWithAlpha(Material.foreground, root.enabled ? 1.0 : 0.7)
+        Component.onCompleted: growUnderlineAnim.start()
+    }
+
+    SequentialAnimation {
+        id: growUnderlineAnim
+        PropertyAction {
+            target: underline
+            property: "width"
+            value: 0.0
+        }
+        PauseAnimation { duration: 200 }
+        NumberAnimation {
+            target: underline
+            property: "width"
+            from: 0.0
+            to: 144
+            duration: 100
+        }
     }
 
     delegate: UITabButton {
         id: button
 
         text: (checked && !root.moving) ? (UI.headerTextPrefix + root.model[index]["text"] + UI.headerTextSuffix) : root.model[index]["text"]
+        width: 144
 
         // Gets broken on first click, but still is helpful to highlight the current item initially
         checked: PathView.isCurrentItem
         clickableIfChecked: false
 
-        Component.onCompleted: {
-            // Hacks to disable darkening of tab buttons under the "accept/decline" settings overlay
-            button.textColor = Qt.binding(() => {
-                const color = (button.down || button.checked) ? root.Material.accentColor : root.Material.foreground
-                return UI.ui.colorWithAlpha(color, root.enabled ? 1.0 : 0.7)
-            })
-        }
+        leftPartSkewDegrees: 0.7 * UI.maxButtonBodySlantDegrees * ((x - 0.5 * root.width) / (0.5 * root.width))
+        rightPartSkewDegrees: 0.7 * UI.maxButtonBodySlantDegrees * ((x + width - 0.5 * root.width) / (0.5 * root.width))
+
+        readonly property real centerSkewFrac: (x + 0.5 * (width - root.width)) / (0.5 * root.width)
+
+        // Note: centerSkewFrac never reaches 1.0, so we add an extra multiplier
+        textSkewDegrees: centerSkewFrac * (hovered ? 1.25 : 0.9) * UI.maxButtonTextSlantDegrees
+        flashAlignment: centerSkewFrac < 0.5 ? Qt.AlignRight : Qt.AlignLeft
+
+        backgroundOpacity: hovered && !checked ? 1.0 : 0.0
+
+        // Hacks to disable darkening of tab buttons under the "accept/decline" settings overlay
+        textColor: UI.ui.colorWithAlpha(root.Material.foreground, root.enabled ? 1.0 : 0.7)
 
         onClicked: {
             console.assert(PathView.view && PathView.view.currentItem)
@@ -55,6 +78,8 @@ PathView {
                 const oldItemX        = x
                 UI.ui.playForwardSound()
                 root.currentIndex = index
+                growUnderlineAnim.stop()
+                growUnderlineAnim.start()
                 root.switchingRequested(index, oldItemX < oldCurrentItemX)
             }
         }

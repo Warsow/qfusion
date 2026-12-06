@@ -63,22 +63,38 @@ Item {
         UITabButton {
             text: "Play online"
             width: 0.25 * menuTabBar.width
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: root.selectMainMenuComponent(mainMenuPlayOnlineComponent)
+            leftPartSkewDegrees: -0.6 * UI.maxButtonBodySlantDegrees
+            rightPartSkewDegrees: -0.35 * UI.maxButtonBodySlantDegrees
+            textSkewDegrees: (hovered ? -1.0 : -0.5) * UI.maxButtonTextSlantDegrees
         }
         UITabButton {
             text: "Local game"
             width: 0.25 * menuTabBar.width
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: root.selectMainMenuComponent(mainMenuLocalGameComponent)
+            leftPartSkewDegrees: -0.35 * UI.maxButtonBodySlantDegrees
+            rightPartSkewDegrees: -0.1 * UI.maxButtonBodySlantDegrees
+            textSkewDegrees: (hovered ? -0.5 : -0.25) * UI.maxButtonTextSlantDegrees
         }
         UITabButton {
             text: "Demos"
             width: 0.25 * menuTabBar.width
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: root.selectMainMenuComponent(mainMenuDemosComponent)
+            leftPartSkewDegrees: +0.1 * UI.maxButtonBodySlantDegrees
+            rightPartSkewDegrees: +0.35 * UI.maxButtonBodySlantDegrees
+            textSkewDegrees: (hovered ? +0.5 : +0.25) * UI.maxButtonTextSlantDegrees
         }
         UITabButton {
             text: "Settings"
             width: 0.25 * menuTabBar.width
+            anchors.verticalCenter: parent.verticalCenter
             onClicked: root.selectMainMenuComponent(mainMenuSettingsComponent)
+            leftPartSkewDegrees: +0.35 * UI.maxButtonBodySlantDegrees
+            rightPartSkewDegrees: +0.6 * UI.maxButtonBodySlantDegrees
+            textSkewDegrees: (hovered ? +1.0 : +0.5) * UI.maxButtonTextSlantDegrees
         }
     }
 
@@ -88,12 +104,18 @@ Item {
         transformOrigin: Item.Right
         anchors.top: parent.top
         anchors.right: parent.right
+        anchors.rightMargin: 10
         width: implicitWidth
         height: UI.tabHeight
         z: +1
         UITabButton {
             text: UI.ui.isClientDisconnected ? "Quit" : "Disconnect"
-            width: (UI.ui.isClientDisconnected ? 0.10 : 0.15) * mainMenuStackView.width
+            anchors.verticalCenter: parent.verticalCenter
+            width: (UI.ui.isClientDisconnected ? 0.12 : 0.15) * mainMenuStackView.width
+            leftPartSkewDegrees: 0.9 * UI.maxButtonBodySlantDegrees
+            rightPartSkewDegrees: 1.0 * UI.maxButtonBodySlantDegrees
+            textSkewDegrees: 1.0 * UI.maxButtonTextSlantDegrees
+            flashAlignment: Qt.AlignRight
             onClicked: {
                 UI.ui.playForwardSound()
                 if (UI.ui.isClientDisconnected) {
