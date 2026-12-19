@@ -187,7 +187,11 @@ void MovementSubsystem::frame( BotInput *input ) {
 
 	const bool shouldSelectNewScript = !m_activeScript;
 	if( shouldSelectNewScript ) {
-		if( m_bot->Skill() >= 0.33f ) {
+		// Won't produce input unless we're sufficiently close to the nav target and it requires staying on the same place
+		if( produceBotInput( &m_shuffleInPlaceScript, input ) ) {
+			setActiveScript( &m_shuffleInPlaceScript );
+		}
+		if( !m_activeScript && m_bot->Skill() >= 0.33f ) {
 			if( produceBotInput( &m_bunnyHopScript, input ) ) {
 				setActiveScript( &m_bunnyHopScript );
 			}

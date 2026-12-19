@@ -7,6 +7,7 @@
 
 #include "predictioncontext.h"
 
+#include "shuffleinplacescript.h"
 #include "bunnytostairsorrampexitaction.h"
 #include "bunnyfollowingreachchainaction.h"
 #include "bunnytestingnextreachdirsaction.h"
@@ -84,6 +85,7 @@ class MovementSubsystem {
 	friend class WalkToPointScript;
 	friend class ElevatorScript;
 	friend class JumppadScript;
+	friend class ShuffleInPlaceScript;
 	friend class LandToPreventFallingScript;
 	friend class BunnyToBestFloorClusterPointAction;
 	friend class PredictingAndCachingMovementScript;
@@ -206,6 +208,7 @@ private:
 	int64_t m_noScriptOnGroundSinceLevelTime { 0 };
 	int64_t m_noScriptOnGroundSinceLevelFramenum { 0 };
 
+	ShuffleInPlaceScript m_shuffleInPlaceScript { this };
 	JumppadScript m_jumppadScript { this };
 	ElevatorScript m_elevatorScript { this };
 	BunnyHopScript m_bunnyHopScript { this };
