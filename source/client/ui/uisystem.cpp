@@ -1369,7 +1369,7 @@ void QtUISystem::drawMenuPartInMainContext( RenderSystem *renderSystem ) {
 void QtUISystem::drawHudPartInMainContext( RenderSystem *renderSystem ) {
 	WSW_PROFILER_SCOPE();
 
-	if( m_hudSandbox && m_hudSandbox->m_hasValidFboContent ) {
+	if( m_hudSandbox && m_hudSandbox->m_hasValidFboContent && m_widthInPixels > 1 && m_heightInPixels > 1 ) {
 		if( m_canShowHud || m_isShowingChatPopup || m_isShowingTeamChatPopup || m_isShowingActionRequests ) {
 			const GLuint externalTexNum = m_hudSandbox->m_framebufferObject->texture();
 			shader_s *const material    = renderSystem->wrapHudTextureHandleInMaterial( externalTexNum );
@@ -1400,18 +1400,20 @@ void QtUISystem::drawHudPartInMainContext( RenderSystem *renderSystem ) {
 				m_columnRangesOfCellGridRows[row] = { numGridColumns, 0u };
 			}
 
+			const auto clampX = [&]( qreal x ) -> unsigned { return (unsigned)wsw::clamp( 0.0, x, windowWidth - 1.0 ); };
+			const auto clampY = [&]( qreal y ) -> unsigned { return (unsigned)wsw::clamp( 0.0, y, windowHeight - 1.0 ); };
 			for( const auto &[itemRect, margin]: m_boundsOfDrawnHudItems ) {
 				assert( margin >= 0.0 );
-				const auto minX = (unsigned)wsw::max( std::round( itemRect.x() - margin ), 0.0 );
-				const auto maxX = (unsigned)wsw::min( std::round( itemRect.x() + itemRect.width() + margin ), windowWidth - 1.0 );
-				const auto minY = (unsigned)wsw::max( std::round( itemRect.y() - margin ), 0.0 );
-				const auto maxY = (unsigned)wsw::min( std::round( itemRect.y() + itemRect.height() + margin ), windowHeight - 1.0 );
+				const unsigned clampedMinX = clampX( std::floor( itemRect.x() - margin ) );
+				const unsigned clampedMaxX = clampX( std::ceil( itemRect.x() + itemRect.width() + margin ) );
+				const unsigned clampedMinY = clampY( std::floor( itemRect.y() - margin ) );
+				const unsigned clampedMaxY = clampY( std::ceil( itemRect.y() + itemRect.height() + margin ) );
 				// This accounts for degenerate/clipped out rectangles
-				if( minX < maxX && minY < maxY ) [[likely]] {
-					const unsigned minColumn = minX / cellWidth;
-					const unsigned minRow    = minY / cellHeight;
-					const unsigned maxColumn = maxX / cellWidth;
-					const unsigned maxRow    = maxY / cellHeight;
+				if( clampedMinX < clampedMaxX && clampedMinY < clampedMaxY ) [[likely]] {
+					const unsigned minColumn = clampedMinX / cellWidth;
+					const unsigned minRow    = clampedMinY / cellHeight;
+					const unsigned maxColumn = clampedMaxX / cellWidth;
+					const unsigned maxRow    = clampedMaxY / cellHeight;
 					assert( minRow <= maxRow && maxRow < numGridRows );
 					assert( minColumn <= maxColumn && maxColumn < numGridColumns );
 					for( unsigned row = minRow; row <= maxRow; ++row ) {
