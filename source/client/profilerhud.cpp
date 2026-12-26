@@ -659,7 +659,7 @@ void ProfilerHud::drawSelf( RenderSystem *renderSystem, unsigned screenWidth, un
 
 	DECLARE_SCOPED_DRAW_2D_REQUEST( request, renderSystem );
 
-	const int margin      = 8 * VID_GetPixelRatio();
+	const int margin      = std::lround( 8 * VID_GetLogicalScale() );
 	const auto lineHeight = (int)SCR_FontHeight( cls.consoleFont );
 
 	const int paneX     = ( 2 * (int)screenWidth ) / 3;

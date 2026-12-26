@@ -43,7 +43,7 @@ using wsw::operator""_asView;
 
 static UnsignedConfigVar v_width { "vid_width"_asView, { .byDefault = 0, .flags = CVAR_ARCHIVE | CVAR_LATCH_VIDEO } };
 static UnsignedConfigVar v_height { "vid_height"_asView, { .byDefault = 0, .flags = CVAR_ARCHIVE | CVAR_LATCH_VIDEO } };
-static UnsignedConfigVar v_pixelRatio { "vid_pixelRatio"_asView, { .byDefault = 0, .flags = CVAR_DEVELOPER | CVAR_LATCH_VIDEO } };
+static FloatConfigVar v_logicalScale { "vid_logicalScale"_asView, { .byDefault = 0, .flags = CVAR_DEVELOPER | CVAR_LATCH_VIDEO } };
 
 IntConfigVar v_xPos { "vid_xPos"_asView, { .byDefault = 0, .flags = CVAR_ARCHIVE } };
 IntConfigVar v_yPos { "vid_yPos"_asView, { .byDefault = 0, .flags = CVAR_ARCHIVE } };
@@ -251,12 +251,12 @@ int VID_GetWindowHeight( void ) {
 	return viddef.height;
 }
 
-int VID_GetPixelRatio( void ) {
-	// TODO: Should we limit the var upper bound? It's more consistent if it's applied here though.
-	if( int value = (int)v_pixelRatio.get(); value > 0 ) {
-		return wsw::clamp( value, 1, 2 );
+float VID_GetLogicalScale( void ) {
+	// TODO: Precache in viddef?
+	if( const float value = v_logicalScale.get(); value > 0 ) {
+		return wsw::clamp( value, 1.0f, 3.0f );
 	}
-	return wsw::clamp( Sys_GetPixelRatio(), 1, 2 );
+	return (float)viddef.height / 1080.0f;
 }
 
 std::span<const VideoMode> VID_GetValidVideoModes() {

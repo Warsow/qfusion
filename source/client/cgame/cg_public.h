@@ -83,7 +83,7 @@ namespace wsw::ui { class UISystem; }
 
 void CG_Init( RenderSystem *renderSystem, SoundSystem *soundSystem, wsw::ui::UISystem *uiSystem,
 			  const char *serverName, unsigned int playerNum,
-			  int vidWidth, int vidHeight, int pixelRatio,
+			  int vidWidth, int vidHeight, float vidScale,
 			  bool demoplaying, const char *demoName, bool pure, unsigned snapFrameTime,
 			  int protocol, const char *demoExtension, int sharedSeed, bool gameStart );
 void CG_Shutdown();

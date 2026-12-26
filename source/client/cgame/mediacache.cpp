@@ -114,23 +114,22 @@ void CG_RegisterLevelMinimap( void ) {
 }
 
 void CG_RegisterFonts() {
-	// TODO: Just use int explicitly and get rid of ceil?
-	const float scale = VID_GetPixelRatio();
+	const float scale = VID_GetLogicalScale();
 
 	const char *family = DEFAULT_SYSTEM_FONT_FAMILY;
 	const int style    = QFONT_STYLE_NONE;
 
-	cgs.fontPlayerNameTiny = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)ceilf( 13 * scale ) );
+	cgs.fontPlayerNameTiny = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)std::lround( 13 * scale ) );
 	if( !cgs.fontPlayerNameTiny ) {
 		CG_Error( "Couldn't load default font \"%s\"", family );
 	}
 
-	cgs.fontPlayerNameSmall = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)ceilf( 15 * scale ) );
+	cgs.fontPlayerNameSmall = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)std::lround( 15 * scale ) );
 	if( !cgs.fontPlayerNameSmall ) {
 		CG_Error( "Couldn't load default font \"%s\"", family );
 	}
 
-	cgs.fontPlayerNameLarge = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)ceilf( 24 * scale ) );
+	cgs.fontPlayerNameLarge = SCR_RegisterFont( cg.renderSystem, family, style, (unsigned)std::lround( 24 * scale ) );
 	if( !cgs.fontPlayerNameLarge ) {
 		CG_Error( "Couldn't load default font \"%s\"", family );
 	}

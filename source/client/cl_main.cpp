@@ -207,7 +207,7 @@ void CL_GameModule_Init( void ) {
 
 	const int64_t start = Sys_Milliseconds();
 	CG_Init( RF_GetRenderSystem(), soundSystem, wsw::ui::UISystem::instance(), cls.servername, cl.playernum,
-			 VID_GetWindowWidth(), VID_GetWindowHeight(), VID_GetPixelRatio(),
+			 VID_GetWindowWidth(), VID_GetWindowHeight(), VID_GetLogicalScale(),
 			 cls.demoPlayer.playing, cls.demoPlayer.playing ? cls.demoPlayer.filename : "",
 			 cls.sv_pure, cl.snapFrameTime, APP_PROTOCOL_VERSION, APP_DEMO_EXTENSION_STR,
 			 cls.mediaRandomSeed, cl.gamestart );
@@ -674,7 +674,7 @@ qfontface_t *SCR_RegisterFont( RenderSystem *renderSystem, const char *family, i
 }
 
 static void SCR_RegisterConsoleFont( RenderSystem *renderSystem ) {
-	const int size = ceilf( 15 * VID_GetPixelRatio() );
+	const int size = std::lround( 15 * VID_GetLogicalScale() );
 	cls.consoleFont = SCR_RegisterFont( renderSystem, DEFAULT_SYSTEM_FONT_FAMILY_MONO, DEFAULT_SYSTEM_FONT_STYLE, size );
 	if( !cls.consoleFont ) {
 		Com_Error( ERR_FATAL, "Couldn't load default font \"%s\"", DEFAULT_SYSTEM_FONT_FAMILY_MONO );
@@ -4403,7 +4403,7 @@ void CL_InitMedia() {
 		SCR_EnableQuickMenu( false );
 
 		// load user interface
-		wsw::ui::UISystem::init( VID_GetWindowWidth(), VID_GetWindowHeight(), VID_GetPixelRatio() );
+		wsw::ui::UISystem::init( VID_GetWindowWidth(), VID_GetWindowHeight(), VID_GetLogicalScale() );
 	}
 }
 

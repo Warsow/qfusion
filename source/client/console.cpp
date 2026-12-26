@@ -679,8 +679,8 @@ void Console::drawPane( RenderSystem *renderSystem, unsigned width, unsigned hei
 		return;
 	}
 
-	const int pixelRatio   = VID_GetPixelRatio();
-	const int sideMargin   = 8 * pixelRatio;
+	const float scale    = VID_GetLogicalScale();
+	const int sideMargin = std::lround( 8 * scale );
 	if( width < (unsigned)sideMargin ) {
 		return;
 	}
@@ -712,10 +712,10 @@ void Console::drawPane( RenderSystem *renderSystem, unsigned width, unsigned hei
 	// draw the background
 	request->drawStretchPic( 0, 0, width, height, 0, 0, 1, 1, kConsoleBackgroundColor, cls.whiteShader );
 
-	const int bottomLineHeight = 2 * pixelRatio;
+	const int bottomLineHeight = std::lround( 2 * scale );
 	SCR_DrawFillRect( request.get(), 0, height - bottomLineHeight, width, bottomLineHeight, colorOrange );
 
-	const int versionMargin = 4 * pixelRatio;
+	const int versionMargin = std::lround( 4 * scale );
 	const int versionX      = width - SCR_strWidth( renderSystem, version, cls.consoleFont, 0, 0 ) - versionMargin;
 	const int versionY      = height - SCR_FontHeight( cls.consoleFont ) - versionMargin;
 	SCR_DrawString( renderSystem, request.get(), versionX, versionY, ALIGN_LEFT_TOP, version, cls.consoleFont, colorOrange, 0 );
@@ -724,7 +724,7 @@ void Console::drawPane( RenderSystem *renderSystem, unsigned width, unsigned hei
 
 	const int promptWidth         = SCR_strWidth( renderSystem, "]", cls.consoleFont, 1, 0 );
 	const int inputWidth          = width - sideMargin * 2 - promptWidth - SCR_strWidth( renderSystem, "_", cls.consoleFont, 1, 0 );
-	const int inputReservedHeight = 14 * pixelRatio + smallCharHeight;
+	const int inputReservedHeight = std::lround( 14 * scale ) + smallCharHeight;
 
 	const int inputX = sideMargin + promptWidth;
 	const int inputY = height - inputReservedHeight;
@@ -1419,7 +1419,7 @@ void Console::drawNotifications( RenderSystem *renderSystem, unsigned width, uns
 
 	DECLARE_SCOPED_DRAW_2D_REQUEST( request, renderSystem );
 
-	const int pixelRatio  = VID_GetPixelRatio();
+	const float scale       = VID_GetLogicalScale();
 	const size_t fontHeight = SCR_FontHeight( cls.consoleFont );
 
 	if( const size_t totalHeight = matchingLines.size() * fontHeight; totalHeight > height ) {
@@ -1428,7 +1428,7 @@ void Console::drawNotifications( RenderSystem *renderSystem, unsigned width, uns
 	}
 
 	int textY = 0;
-	const int textX = 8 * pixelRatio;
+	const int textX = std::lround( 8 * scale );
 	for( const RegularEntry *line: matchingLines ) {
 		// TODO: Is it guaranteed to be zero-terminated?
 		SCR_DrawString( renderSystem, request.get(), textX, textY, ALIGN_LEFT_TOP, line->m_data, cls.consoleFont, colorWhite, 0 );

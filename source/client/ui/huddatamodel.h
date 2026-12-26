@@ -574,7 +574,7 @@ public:
 	void checkPropertyChanges( int64_t currTime );
 	void updateScoreboardData( const ReplicatedScoreboardData &scoreboardData );
 
-	explicit HudCommonDataModel( int pixelsPerLogicalUnit );
+	explicit HudCommonDataModel( qreal pixelsPerLogicalUnit );
 private:
 	[[nodiscard]]
 	auto getRegularLayoutModel() -> QObject *;
@@ -604,7 +604,7 @@ private:
 
 	void updateMiniviewData( int64_t currTime );
 
-	const int m_pixelsPerLogicalUnit;
+	const qreal m_pixelsPerLogicalUnit;
 
 	FragsFeedModel m_fragsFeedModel { this };
 

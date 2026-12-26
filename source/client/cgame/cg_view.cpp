@@ -2292,10 +2292,13 @@ static void drawCrosshair( Draw2DRequest *request, int weapon, int fireMode, std
 
 	std::optional<std::pair<shader_s *, std::pair<unsigned, unsigned>>> materialAndDimensions;
 	if( const wsw::StringView name = nameVar->get(); !name.empty() ) {
-		// Note: We use a fixed downscale factor as changing image size is very expensive and everything relies on caching
-		const unsigned sizeVarValue = sizeVar->get();
-		const bool isForMiniview    = miniviewScale != std::nullopt;
-		const unsigned chosenSize   = ( isForMiniview ? ( sizeVarValue / 2 ) : sizeVarValue ) * cgs.pixelRatio;
+		// Note: We use a fixed downscale factor for miniviews
+		// as changing image size is very expensive and everything relies on caching
+		const auto sizeVarValue  = (float)sizeVar->get();
+		const bool isForMiniview = miniviewScale != std::nullopt;
+		// TODO: Should we make it independent of scale, or use a custom scale?
+		// If implemented, it would complicate in-GUI-settings crosshair rendering.
+		const auto chosenSize = (unsigned)std::lround( ( isForMiniview ? 0.5 : 1.0f ) * sizeVarValue * cgs.vidScale );
 		if( fireMode == FIRE_MODE_STRONG ) {
 			materialAndDimensions = getStrongCrosshairMaterial( name, isForMiniview, chosenSize );
 		} else {

@@ -30,7 +30,7 @@ class UISystem {
 public:
 	virtual ~UISystem() = default;
 
-	static void init( int widthInPixels, int heightInPixels, int logicalUnitsToPixelsScale );
+	static void init( int widthInPixels, int heightInPixels, float logicalUnitsToPixelsScale );
 	static void shutdown();
 
 	[[nodiscard]]

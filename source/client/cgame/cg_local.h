@@ -483,7 +483,7 @@ typedef struct {
 	bool precacheDone;
 
 	int vidWidth, vidHeight;
-	int pixelRatio;
+	float vidScale;
 
 	bool demoPlaying;
 	bool demoTutorial;

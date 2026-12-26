@@ -90,7 +90,7 @@ void NativelyDrawnImage::updateSourceSize( int w, int h ) {
 	}
 }
 
-void NativelyDrawnImage::reloadIfNeeded( RenderSystem *renderSystem, int pixelsPerLogicalUnit ) {
+void NativelyDrawnImage::reloadIfNeeded( RenderSystem *renderSystem, qreal pixelsPerLogicalUnit ) {
 	if( !m_reloadRequestMask ) {
 		return;
 	}
@@ -134,7 +134,7 @@ void NativelyDrawnImage::reloadIfNeeded( RenderSystem *renderSystem, int pixelsP
 	m_createdByRenderSystem = renderSystem;
 }
 
-void NativelyDrawnImage::drawSelfNatively( RenderSystem *renderSystem, int64_t, int64_t, int pixelsPerLogicalUnit ) {
+void NativelyDrawnImage::drawSelfNatively( RenderSystem *renderSystem, int64_t, int64_t, qreal pixelsPerLogicalUnit ) {
 	reloadIfNeeded( renderSystem, pixelsPerLogicalUnit );
 
 	if( isLoaded() ) {
@@ -146,7 +146,7 @@ void NativelyDrawnImage::drawSelfNatively( RenderSystem *renderSystem, int64_t, 
 		};
 
 		const QPointF globalPoint( mapToGlobal( QPointF( x(), y() ) ) );
-		const auto qmlX = (int)globalPoint.x(), qmlY = (int)globalPoint.y();
+		const qreal qmlX = globalPoint.x(), qmlY = globalPoint.y();
 
 		// TODO: Check rounding
 		// TODO: Setup scissor if the clip rect is defined
@@ -155,16 +155,16 @@ void NativelyDrawnImage::drawSelfNatively( RenderSystem *renderSystem, int64_t, 
 
 		// Check whether the bitmap size is specified
 		if( m_desiredSize.isValid() ) {
-			const int x = pixelsPerLogicalUnit * ( qmlX + (int)width() / 2 );
-			const int y = pixelsPerLogicalUnit * ( qmlY + (int)height() / 2 );
+			const int x = pixelsPerLogicalUnit * ( qmlX + width() / 2 );
+			const int y = pixelsPerLogicalUnit * ( qmlY + height() / 2 );
 			const int w = pixelsPerLogicalUnit * m_sourceSize.width();
 			const int h = pixelsPerLogicalUnit * m_sourceSize.height();
 			request->drawStretchPic( x - w / 2, y - w / 2, w, h, 0.0f, 0.0f, 1.0f, 1.0f, color, m_material );
 		} else {
 			const int x = pixelsPerLogicalUnit * qmlX;
 			const int y = pixelsPerLogicalUnit * qmlY;
-			const int w = pixelsPerLogicalUnit * (int)width();
-			const int h = pixelsPerLogicalUnit * (int)height();
+			const int w = pixelsPerLogicalUnit * width();
+			const int h = pixelsPerLogicalUnit * height();
 			request->drawStretchPic( x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, color, m_material );
 		}
 
@@ -311,7 +311,7 @@ static inline void setByteColorFromQColor( uint8_t *byteColor, const QColor &col
 	byteColor[3] = (uint8_t)( color.alphaF() * 255.0 );
 }
 
-void NativelyDrawnModel::drawSelfNatively( RenderSystem *renderSystem, int64_t, int64_t timeDelta, int pixelsPerLogicalUnit ) {
+void NativelyDrawnModel::drawSelfNatively( RenderSystem *renderSystem, int64_t, int64_t timeDelta, qreal pixelsPerLogicalUnit ) {
 	reloadIfNeeded( renderSystem );
 
 	if( !m_model ) {

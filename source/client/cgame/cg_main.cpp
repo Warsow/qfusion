@@ -3232,8 +3232,10 @@ static void CG_UpdatePlayerState() {
 			allowedAspectRatio.push_back( primaryRatio );
 		}
 
-		const int horizontalSpacing = 24 * cgs.pixelRatio;
-		const int verticalSpacing   = 24 * cgs.pixelRatio;
+		// We use std::lround, rather uncommon in this codebase,
+		// so it can be easily replaced by our custom subroutine that should implement additional checks
+		const int horizontalSpacing = std::lround( 24.0f * cgs.vidScale );
+		const int verticalSpacing   = std::lround( 24.0f * cgs.vidScale );
 
 		const int topMargin      = cgs.vidHeight / 5;
 		const int bottomMargin   = cgs.vidHeight / 5;
@@ -6241,7 +6243,7 @@ void CG_InitPersistentState() {
 
 void CG_Init( RenderSystem *renderSystem, SoundSystem *soundSystem, wsw::ui::UISystem *uiSystem,
 			  const char *serverName, unsigned int playerNum,
-			  int vidWidth, int vidHeight, int pixelRatio,
+			  int vidWidth, int vidHeight, float vidScale,
 			  bool demoplaying, const char *demoName, bool pure,
 			  unsigned snapFrameTime, int protocol, const char *demoExtension,
 			  int sharedSeed, bool gameStart ) {
@@ -6274,7 +6276,7 @@ void CG_Init( RenderSystem *renderSystem, SoundSystem *soundSystem, wsw::ui::UIS
 	// save current width and height
 	cgs.vidWidth = vidWidth;
 	cgs.vidHeight = vidHeight;
-	cgs.pixelRatio = pixelRatio;
+	cgs.vidScale = vidScale;
 
 	// demo
 	cgs.demoPlaying = demoplaying == true;

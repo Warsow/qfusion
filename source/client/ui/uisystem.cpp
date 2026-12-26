@@ -650,7 +650,7 @@ private:
 
 	const int m_widthInPixels;
 	const int m_heightInPixels;
-	const int m_pixelsPerLogicalUnit { 0 };
+	const qreal m_pixelsPerLogicalUnit { 0 };
 
 	qreal m_mouseXY[2] { 0.0, 0.0 };
 
@@ -664,7 +664,7 @@ private:
 	bool m_hasPendingForceGCRequest { false };
 	int64_t m_lastGCTimestamp { 0 };
 
-	static void initPersistentPart( int logicalUnitsToPixelRatio );
+	static void initPersistentPart();
 	static void registerFonts();
 	static void registerFontFlavorsFromDirectory( const wsw::StringView &shortDirectoryName );
 	static void registerFont( const wsw::StringView &path );
@@ -744,7 +744,7 @@ private:
 	[[nodiscard]]
 	auto getDroppedConnectionMessage() const -> const QString & { return m_droppedConnectionMessage; }
 
-	explicit QtUISystem( int widthInPixels, int heightInPixels, int pixelsPerLogicalUnit );
+	explicit QtUISystem( int widthInPixels, int heightInPixels, float pixelsPerLogicalUnit );
 	~QtUISystem() override;
 
 	template <typename Value>
@@ -804,13 +804,9 @@ static bool isAPrintableChar( int ch ) {
 	return ch >= 0 &&  ch <= 127 && std::isprint( (unsigned char)ch );
 }
 
-void QtUISystem::initPersistentPart( int pixelsPerLogicalUnit ) {
+void QtUISystem::initPersistentPart() {
 	if( !s_application ) {
 		QCoreApplication::setAttribute( Qt::AA_EnableHighDpiScaling );
-
-		// TODO: Sanitize the entire environment
-		qputenv( "QT_SCALE_FACTOR", QByteArray::number( pixelsPerLogicalUnit ) );
-		qputenv( "QT_AUTO_SCREEN_SCALE_FACTOR", "1" );
 
 		s_application = new QGuiApplication( s_fakeArgc, s_fakeArgv );
 		// Fix the overwritten locale, if any
@@ -1035,6 +1031,22 @@ QmlSandbox::~QmlSandbox() {
 void QmlSandbox::onSceneGraphInitialized() {
 	const QSize bufferSize( m_uiSystem->m_widthInPixels, m_uiSystem->m_heightInPixels );
 	m_framebufferObject.reset( new QOpenGLFramebufferObject( bufferSize, QOpenGLFramebufferObject::CombinedDepthStencil ) );
+	// Not sure if this is really useful
+#if 0
+	// Force bilinear filtering of the framebuffer-attached default texture,
+	// so it does not look that dire during blending it to the main output.
+	// Note: This is only needed when the physical size is less than logical size
+	// (otherwise, the physical size matches the output (renderer window) size)
+	if( m_window->width() > m_uiSystem->m_widthInPixels || m_window->height() > m_uiSystem->m_heightInPixels ) {
+		QOpenGLFunctions *const functions = QOpenGLContext::currentContext()->functions();
+		GLint oldBinding = 0;
+		functions->glGetIntegerv( GL_TEXTURE_BINDING_2D, &oldBinding );
+		functions->glBindTexture( GL_TEXTURE_2D, m_framebufferObject->texture() );
+		functions->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		functions->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		functions->glBindTexture( GL_TEXTURE_2D, (GLuint)oldBinding );
+	}
+#endif
 	m_window->setRenderTarget( m_framebufferObject.get() );
 }
 
@@ -1078,7 +1090,7 @@ void QmlSandbox::onComponentStatusChanged( QQmlComponent::Status status ) {
 
 static SingletonHolder<QtUISystem> uiSystemInstanceHolder;
 
-void UISystem::init( int widthInPixels, int heightInPixels, int logicalUnitsToPixelsScale ) {
+void UISystem::init( int widthInPixels, int heightInPixels, float logicalUnitsToPixelsScale ) {
 	uiSystemInstanceHolder.init( widthInPixels, heightInPixels, logicalUnitsToPixelsScale );
 	VideoPlaybackSystem::init();
 }
@@ -1108,12 +1120,15 @@ void QtUISystem::renderInternally() {
 	}
 }
 
-QtUISystem::QtUISystem( int widthInPixels, int heightInPixels, int pixelsPerLogicalUnit )
+QtUISystem::QtUISystem( int widthInPixels, int heightInPixels, float pixelsPerLogicalUnit )
 	: m_hudCommonDataModel( pixelsPerLogicalUnit ), m_widthInPixels( widthInPixels )
 	, m_heightInPixels( heightInPixels ), m_pixelsPerLogicalUnit( pixelsPerLogicalUnit ) {
 	assert( widthInPixels > 0 && heightInPixels > 0 && pixelsPerLogicalUnit > 0 );
 
-	initPersistentPart( pixelsPerLogicalUnit );
+	qputenv( "QT_SCALE_FACTOR", QByteArray::number( pixelsPerLogicalUnit ) );
+	qputenv( "QT_AUTO_SCREEN_SCALE_FACTOR", "0" );
+
+	initPersistentPart();
 
 	m_externalContext.reset( new QOpenGLContext );
 	m_externalContext->setNativeHandle( VID_GetMainContextHandle() );
@@ -1122,8 +1137,8 @@ QtUISystem::QtUISystem( int widthInPixels, int heightInPixels, int pixelsPerLogi
 		return;
 	}
 
-	const int logicalWidth  = widthInPixels / pixelsPerLogicalUnit;
-	const int logicalHeight = heightInPixels / pixelsPerLogicalUnit;
+	const auto logicalWidth  = (int)std::lround( (float)widthInPixels / pixelsPerLogicalUnit );
+	const auto logicalHeight = (int)std::lround( (float)heightInPixels / pixelsPerLogicalUnit );
 	assert( logicalWidth > 0 && logicalHeight > 0 );
 
 	m_menuSandbox = createQmlSandbox( logicalWidth, logicalHeight, MenuSandbox );
@@ -1384,8 +1399,8 @@ void QtUISystem::drawHudPartInMainContext( RenderSystem *renderSystem ) {
 			// as items may ovelap and are alpha-blended.
 			// Instead, we mark non-overlapping grid regions that are (partially or fully) occupied by HUD items.
 
-			const unsigned cellWidth      = 64 * m_pixelsPerLogicalUnit;
-			const unsigned cellHeight     = 64 * m_pixelsPerLogicalUnit;
+			const unsigned cellWidth      = (unsigned)std::lround( 64.0 * m_pixelsPerLogicalUnit );
+			const unsigned cellHeight     = (unsigned)std::lround( 64.0 * m_pixelsPerLogicalUnit );
 			const unsigned numGridColumns = (unsigned)( std::ceil( windowWidth ) / cellWidth ) + 1;
 			const unsigned numGridRows    = (unsigned)( std::ceil( windowHeight ) / cellHeight ) + 1;
 
@@ -1515,9 +1530,9 @@ void QtUISystem::drawCursorInMainContext( RenderSystem *renderSystem ) {
 		// TODO: Handle precaching of resources properly
 		auto *cursorMaterial = renderSystem->registerPic( "gfx/ui/cursor.tga" );
 
-		const auto x   = (int)m_mouseXY[0] * m_pixelsPerLogicalUnit;
-		const auto y   = (int)m_mouseXY[1] * m_pixelsPerLogicalUnit;
-		const int side = 32 * m_pixelsPerLogicalUnit;
+		const auto x    = (int)std::lround( m_mouseXY[0] * m_pixelsPerLogicalUnit );
+		const auto y    = (int)std::lround( m_mouseXY[1] * m_pixelsPerLogicalUnit );
+		const auto side = (int)std::lround( 32.0 * m_pixelsPerLogicalUnit );
 
 		request->drawStretchPic( x, y, side, side, 0.0f, 0.0f, 1.0f, 1.0f, colorWhite, cursorMaterial );
 		renderSystem->commitDraw2DRequest( request.get() );
@@ -2950,17 +2965,15 @@ void QtUISystem::supplyHudMiniviewPane( int number ) {
 }
 
 void QtUISystem::supplyHudControlledMiniviewItemAndModelIndex( QQuickItem *item, int modelIndex ) {
-	const QRectF &fRect         = item->boundingRect();
-	const QPointF &fRealTopLeft = item->mapToGlobal( fRect.topLeft() );
+	const QRectF &itemRect       = item->boundingRect();
+	const QPointF &globalTopLeft = item->mapToGlobal( itemRect.topLeft() );
 
-	const QRect  iRect         = fRect.toRect();
-	const QPoint iRealTopLeft = fRealTopLeft.toPoint();
-
+	// Note: Favor larger rect side by using floor/ceil instead of just round so it gets properly covered by the border
 	m_miniviewItemPositions[m_numRetrievedMiniviews] = Rect {
-		.x      = m_pixelsPerLogicalUnit * iRealTopLeft.x(),
-		.y      = m_pixelsPerLogicalUnit * iRealTopLeft.y(),
-		.width  = m_pixelsPerLogicalUnit * iRect.width(),
-		.height = m_pixelsPerLogicalUnit * iRect.height(),
+		.x      = (int)std::floor( m_pixelsPerLogicalUnit * globalTopLeft.x() ),
+		.y      = (int)std::floor( m_pixelsPerLogicalUnit * globalTopLeft.y() ),
+		.width  = (int)std::ceil( m_pixelsPerLogicalUnit * itemRect.width() ),
+		.height = (int)std::ceil( m_pixelsPerLogicalUnit * itemRect.height() ),
 	};
 
 	const unsigned viewStateIndex = m_hudCommonDataModel.getViewStateIndexForMiniviewModelIndex( modelIndex );

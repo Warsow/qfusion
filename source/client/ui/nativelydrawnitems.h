@@ -36,7 +36,7 @@ public:
 
 	[[nodiscard]]
 	virtual bool isLoaded() const = 0;
-	virtual void drawSelfNatively( RenderSystem *renderSystem, int64_t time, int64_t timeDelta, int pixelsPerLogicalUnit ) = 0;
+	virtual void drawSelfNatively( RenderSystem *renderSystem, int64_t time, int64_t timeDelta, qreal pixelsPerLogicalUnit ) = 0;
 };
 
 class NativelyDrawnImage : public QQuickItem, public NativelyDrawn {
@@ -106,13 +106,13 @@ class NativelyDrawnImage : public QQuickItem, public NativelyDrawn {
 
 	void setBorderWidth( int borderWidth );
 
-	void reloadIfNeeded( RenderSystem *, int pixelsPerLogicalUnit );
+	void reloadIfNeeded( RenderSystem *, qreal pixelsPerLogicalUnit );
 	void updateSourceSize( int w, int h );
 public:
 	explicit NativelyDrawnImage( QQuickItem *parent = nullptr );
 	~NativelyDrawnImage() override;
 
-	void drawSelfNatively( RenderSystem *, int64_t, int64_t, int ) override;
+	void drawSelfNatively( RenderSystem *, int64_t, int64_t, qreal ) override;
 };
 
 class NativelyDrawnModel : public QQuickItem, public NativelyDrawn {
@@ -199,7 +199,7 @@ class NativelyDrawnModel : public QQuickItem, public NativelyDrawn {
 public:
 	explicit NativelyDrawnModel( QQuickItem *parent = nullptr );
 
-	void drawSelfNatively( RenderSystem *, int64_t, int64_t, int ) override;
+	void drawSelfNatively( RenderSystem *, int64_t, int64_t, qreal ) override;
 };
 
 }
