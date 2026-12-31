@@ -5,18 +5,42 @@
 void BunnyTestingMultipleLookDirsAction::beforePlanning() {
 	BunnyHopAction::beforePlanning();
 
-	// Ensure the suggested action has been set in subtype constructor
 	m_currDir = nullptr;
+}
+
+void BunnyTestingSavedLookDirsAction::beforePlanning()  {
+	BunnyTestingMultipleLookDirsAction::beforePlanning();
+	m_currSuggestedLookDirNum = 0;
+	m_suggestedLookDirs.clear();
+
+	// We may vary the number of suggested look dirs dynamically. Always recalculate the value.
+
+	// The absolute minimum for easy bots (sometimes they're allowed to use bunny-hopping)
+	constexpr unsigned minSuggestedLookDirs = 5;
+	static_assert( minSuggestedLookDirs < kMaxSuggestedLookDirs );
+	m_maxSuggestedLookDirs = minSuggestedLookDirs;
+
+	// TODO: Make numeric skill -> skill tier conversion more robust/straightforward
+	constexpr float easySkillThreshold = 0.33f;
+	if( const float skill = m_bot->Skill(); skill > easySkillThreshold ) {
+		constexpr float rcpNonEasyRange = 1.0f / ( 1.0f - easySkillThreshold );
+		const float frac = ( skill - easySkillThreshold ) * rcpNonEasyRange;
+		m_maxSuggestedLookDirs += (unsigned)( frac * (float)( kMaxSuggestedLookDirs - minSuggestedLookDirs ) );
+		assert( m_maxSuggestedLookDirs >= minSuggestedLookDirs && m_maxSuggestedLookDirs <= kMaxSuggestedLookDirs );
+	}
 }
 
 void BunnyTestingSavedLookDirsAction::onApplicationSequenceStarted( PredictionContext *context ) {
 	BunnyTestingMultipleLookDirsAction::onApplicationSequenceStarted( context );
 	if( !m_currSuggestedLookDirNum ) {
+		assert( m_maxSuggestedLookDirs > 0 );
 		m_suggestedLookDirs.clear();
 		saveSuggestedLookDirs( context );
+		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
 		// TODO: Could be better if this gets implemented individually by each descendant.
 		// The generic version is used now just to provide a generic solution quickly at cost of being suboptimal.
 		deriveMoreDirsFromSavedDirs();
+		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
 	}
 	if( m_currSuggestedLookDirNum >= m_suggestedLookDirs.size() ) {
 		return;
@@ -161,6 +185,7 @@ static inline bool areDirsSimilar( const Vec3 &__restrict a, const Vec3 &__restr
 void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
 	// TODO: See notes in the method javadoc about this very basic approach
 
+	assert( m_maxSuggestedLookDirs > 0 );
 	if( m_suggestedLookDirs.empty() ) {
 		return;
 	}
@@ -185,7 +210,7 @@ void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
 	}
 
 	// Ensure we can assume at least one free array cell in the loop below.
-	if( m_suggestedLookDirs.full() ) {
+	if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
 		return;
 	}
 
@@ -211,7 +236,7 @@ void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
 			if( !hasASimilarDir ) {
 				// Save the rotated dir as a suggested one
 				m_suggestedLookDirs.emplace_back( SuggestedDir( rotated, base.area, rotator.pathPenalty ) );
-				if( m_suggestedLookDirs.full() ) {
+				if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
 					return;
 				}
 			}
@@ -250,8 +275,7 @@ void BunnyTestingSavedLookDirsAction::saveCandidateAreaDirs( PredictionContext *
 
 	AreaAndScore *takenAreasBegin = candidateAreasBegin;
 	assert( m_maxSuggestedLookDirs <= m_suggestedLookDirs.capacity() );
-	const unsigned maxAreas = m_maxSuggestedLookDirs;
-	AreaAndScore *takenAreasEnd = takeBestCandidateAreas( candidateAreasBegin, candidateAreasEnd, maxAreas );
+	AreaAndScore *takenAreasEnd = takeBestCandidateAreas( candidateAreasBegin, candidateAreasEnd, m_maxSuggestedLookDirs );
 
 	m_suggestedLookDirs.clear();
 	for( auto iter = takenAreasBegin; iter < takenAreasEnd; ++iter ) {

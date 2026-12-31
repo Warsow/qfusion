@@ -4,50 +4,6 @@
 #include "../navigation/aasstaticroutetable.h"
 #include "../manager.h"
 
-BunnyTestingNextReachDirsAction::BunnyTestingNextReachDirsAction( MovementSubsystem *subsystem )
-	: BunnyTestingSavedLookDirsAction( subsystem, NAME, COLOR_RGB( 0, 192, 0 ) ) {
-	m_maxSuggestedLookDirs = kMaxSuggestedLookDirs;
-}
-
-void BunnyTestingNextReachDirsAction::beforePlanning() {
-	BunnyTestingSavedLookDirsAction::beforePlanning();
-	// We plan to allow varying bot skill dynamically.
-	// This value should be recomputed every planning frame.
-
-	const float skill = m_bot->Skill();
-	// Bunny-hopping is enabled for easy bots under certain conditions. Allow only up to 2 dirs in this case.
-	if( skill <= 0.33f ) {
-		m_maxSuggestedLookDirs = 2;
-		return;
-	}
-
-	m_maxSuggestedLookDirs = kMaxSuggestedLookDirs;
-	// Use the maximum possible number of suggested dirs for hard bots.
-	if( skill >= 0.66f ) {
-		return;
-	}
-
-	// TODO: All these decisions should not be made at movement m_subsystem level
-
-	// Check whether the bot is carrier. Use the maximal possible number of look dirs in this case.
-	const edict_t *self = game.edicts + m_bot->EntNum();
-	if( ( ( self->s.effects & EF_CARRIER ) || self->s.modelindex2 ) || m_bot->ShouldRushHeadless() ) {
-		return;
-	}
-
-	const auto *inventory = self->r.client->ps.inventory;
-	// Check whether the bot has a powerup. Ensure a best behaviour in this case.
-	if( ( inventory[POWERUP_QUAD] | inventory[POWERUP_SHELL] | inventory[POWERUP_REGEN] ) ) {
-		return;
-	}
-
-	// Grow quadratic starting from a weakest mid-skill bot
-	float skillFrac = ( skill - 0.33f ) / ( 0.66f - 0.33f );
-	Assert( skillFrac > 0.0f && skillFrac < 1.0f );
-	m_maxSuggestedLookDirs = (unsigned)( 2 + ( skillFrac * skillFrac ) * kMaxSuggestedLookDirs );
-	m_maxSuggestedLookDirs = wsw::min( m_maxSuggestedLookDirs, (unsigned)kMaxSuggestedLookDirs );
-}
-
 class NextReachDirsCollector final : public ReachChainWalker {
 	friend class BunnyTestingNextReachDirsAction;
 
@@ -131,15 +87,16 @@ void BunnyTestingNextReachDirsAction::saveSuggestedLookDirs( PredictionContext *
 
 	// If there is a trigger entity in the reach chain, try keep looking at it
 	Assert( m_maxSuggestedLookDirs > 0 );
-	// Evict the last dir, the trigger should have a priority over it
-	if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
-		m_suggestedLookDirs.pop_back();
-	}
 
 	Vec3 toTriggerDir( stoppedAtReach.start );
 	toTriggerDir -= context->movementState->entityPhysicsState.Origin();
 	if( !toTriggerDir.normalizeFast() ) {
 		return;
+	}
+
+	// Evict the last dir, the trigger should have a priority over it
+	if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
+		m_suggestedLookDirs.pop_back();
 	}
 
 	// The target area of reachStoppedAt is the area "behind" trigger.

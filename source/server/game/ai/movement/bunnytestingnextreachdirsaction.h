@@ -8,9 +8,8 @@ class BunnyTestingNextReachDirsAction final : public BunnyTestingSavedLookDirsAc
 
 	void saveSuggestedLookDirs( PredictionContext *context ) override;
 public:
-	explicit BunnyTestingNextReachDirsAction( MovementSubsystem *subsystem );
-
-	void beforePlanning() override;
+	explicit BunnyTestingNextReachDirsAction( MovementSubsystem *subsystem )
+		: BunnyTestingSavedLookDirsAction( subsystem, NAME, COLOR_RGB( 0, 192, 0 ) ) {}
 };
 
 #endif

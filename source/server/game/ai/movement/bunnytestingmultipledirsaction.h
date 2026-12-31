@@ -22,7 +22,7 @@ public:
 
 class BunnyTestingSavedLookDirsAction : public BunnyTestingMultipleLookDirsAction {
 protected:
-	static constexpr auto kMaxSuggestedLookDirs = 48;
+	static constexpr unsigned kMaxSuggestedLookDirs = 64;
 
 	struct SuggestedDir {
 		Vec3 dir;
@@ -38,14 +38,10 @@ protected:
 
 	wsw::StaticVector<SuggestedDir, kMaxSuggestedLookDirs> m_suggestedLookDirs;
 
-	unsigned m_maxSuggestedLookDirs { kMaxSuggestedLookDirs };
+	unsigned m_maxSuggestedLookDirs { 0 };
 	unsigned m_currSuggestedLookDirNum { 0 };
 
-	void beforePlanning() override {
-		BunnyTestingMultipleLookDirsAction::beforePlanning();
-		m_currSuggestedLookDirNum = 0;
-		m_suggestedLookDirs.clear();
-	}
+	void beforePlanning() override;
 
 	void onApplicationSequenceStarted( PredictionContext *context ) final;
 
