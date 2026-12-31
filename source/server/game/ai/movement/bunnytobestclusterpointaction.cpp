@@ -8,6 +8,8 @@ BunnyToBestFloorClusterPointAction::BunnyToBestFloorClusterPointAction( Movement
 void BunnyToBestFloorClusterPointAction::onApplicationSequenceStarted( PredictionContext *context ) {
 	Super::onApplicationSequenceStarted( context );
 
+	assert( m_currDir == nullptr );
+
 	FloorClusterAreasCache *const caches[2] = {
 		&m_subsystem->m_sameFloorClusterAreasCache,
 		&m_subsystem->m_nextFloorClusterAreasCache,
@@ -32,8 +34,6 @@ void BunnyToBestFloorClusterPointAction::onApplicationSequenceStarted( Predictio
 			return;
 		}
 	}
-
-    m_currDir = nullptr;
 }
 
 void BunnyToBestFloorClusterPointAction::onApplicationSequenceFailed( PredictionContext *context, unsigned ) {

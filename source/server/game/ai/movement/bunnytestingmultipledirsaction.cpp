@@ -8,10 +8,17 @@ void BunnyTestingMultipleLookDirsAction::beforePlanning() {
 	m_currDir = nullptr;
 }
 
+void BunnyTestingMultipleLookDirsAction::onApplicationSequenceStarted( PredictionContext *context ) {
+	BunnyHopAction::onApplicationSequenceStarted( context );
+
+	m_currDir = nullptr;
+}
+
 void BunnyTestingSavedLookDirsAction::beforePlanning()  {
 	BunnyTestingMultipleLookDirsAction::beforePlanning();
 	m_currSuggestedLookDirNum = 0;
 	m_suggestedLookDirs.clear();
+	m_hasTriedDerivingMoreDirs = false;
 
 	// We may vary the number of suggested look dirs dynamically. Always recalculate the value.
 
@@ -37,26 +44,40 @@ void BunnyTestingSavedLookDirsAction::onApplicationSequenceStarted( PredictionCo
 		m_suggestedLookDirs.clear();
 		saveSuggestedLookDirs( context );
 		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
-		// TODO: Could be better if this gets implemented individually by each descendant.
-		// The generic version is used now just to provide a generic solution quickly at cost of being suboptimal.
-		deriveMoreDirsFromSavedDirs();
+		// Handle similar saved dirs in a generic fashion (so descendants of this class don't have to care of this)
+		pruneSimularSavedDirs();
 		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
 	}
-	if( m_currSuggestedLookDirNum >= m_suggestedLookDirs.size() ) {
-		return;
-	}
 
-	const SuggestedDir &suggestedDir = m_suggestedLookDirs[m_currSuggestedLookDirNum];
-	m_currDir = suggestedDir.dir.data();
-	if( unsigned penalty = suggestedDir.pathPenalty ) {
-		ensurePathPenalty( penalty );
+	assert( m_currDir == nullptr );
+	if( m_currSuggestedLookDirNum < m_suggestedLookDirs.size() ) {
+		const SuggestedDir &suggestedDir = m_suggestedLookDirs[m_currSuggestedLookDirNum];
+		m_currDir = suggestedDir.dir.data();
+		if( const unsigned penalty = suggestedDir.pathPenalty ) {
+			ensurePathPenalty( penalty );
+		}
 	}
 }
 
 void BunnyTestingSavedLookDirsAction::onApplicationSequenceFailed( PredictionContext *context, unsigned ) {
 	// If another suggested look dir does not exist
 	if( m_currSuggestedLookDirNum + 1 >= m_suggestedLookDirs.size() ) {
-		return;
+		// Try deriving extra look dirs on demand (it is not that cheap)
+		if( m_hasTriedDerivingMoreDirs ) {
+			return;
+		}
+		m_hasTriedDerivingMoreDirs = true;
+		const auto oldSize = m_suggestedLookDirs.size();
+		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
+		// TODO: Could be better if this gets implemented individually by each descendant.
+		// The generic version is used now just to provide a generic solution quickly at cost of being suboptimal.
+		deriveMoreDirsFromSavedDirs();
+		assert( m_suggestedLookDirs.size() <= m_maxSuggestedLookDirs );
+		// If we are unable to derive more dirs
+		assert( oldSize <= m_suggestedLookDirs.size() );
+		if( oldSize == m_suggestedLookDirs.size() ) {
+			return;
+		}
 	}
 
 	m_currSuggestedLookDirNum++;
@@ -182,23 +203,14 @@ static inline bool areDirsSimilar( const Vec3 &__restrict a, const Vec3 &__restr
 	return a.dot( b ) > 0.998f;
 }
 
-void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
-	// TODO: See notes in the method javadoc about this very basic approach
-
+void BunnyTestingSavedLookDirsAction::pruneSimularSavedDirs() {
 	assert( m_maxSuggestedLookDirs > 0 );
-	if( m_suggestedLookDirs.empty() ) {
-		return;
-	}
-
-	// First prune similar suggested areas.
-	// (a caller code that supplies suggested areas may test similarity
-	// for its own optimization purposes but it is not mandatory).
-	for( size_t baseDirIndex = 0; baseDirIndex < m_suggestedLookDirs.size() - 1u; ++baseDirIndex ) {
+	for( size_t baseDirIndex = 0; baseDirIndex + 1 < m_suggestedLookDirs.size(); ++baseDirIndex ) {
 		const Vec3 &__restrict baseTestedDir = m_suggestedLookDirs[baseDirIndex].dir;
 		size_t nextDirIndex = baseDirIndex + 1;
 		while( nextDirIndex < m_suggestedLookDirs.size() ) {
 			const Vec3 &__restrict nextTestedDir = m_suggestedLookDirs[nextDirIndex].dir;
-			if( areDirsSimilar( baseTestedDir, nextTestedDir ) ) {
+			if( !areDirsSimilar( baseTestedDir, nextTestedDir ) ) {
 				// This base dir was OK, move to the next one
 				nextDirIndex++;
 			} else {
@@ -208,36 +220,34 @@ void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
 			}
 		}
 	}
+}
 
-	// Ensure we can assume at least one free array cell in the loop below.
-	if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
-		return;
-	}
-
-	// Actually, derive more dirs from saved dirs
-
-	assert( !m_suggestedLookDirs.empty() );
-	// Save this fixed value (as the dirs array is going to grow)
-	const size_t lastBaseDirIndex = m_suggestedLookDirs.size() - 1u;
-	// For every base dir from kept given ones
-	for( size_t baseDirIndex = 0; baseDirIndex <= lastBaseDirIndex; ++baseDirIndex ) {
-		const auto &__restrict base = m_suggestedLookDirs[baseDirIndex];
-		// Produce a rotated dir for every possible rotation
-		for( const auto &rotator: dirRotatorsCache ) {
-			const Vec3 rotated( rotator.rotate( base.dir ) );
-			// Check whether there is a similar dir
-			bool hasASimilarDir = false;
-			for( const auto &__restrict existing: m_suggestedLookDirs ) {
-				if( areDirsSimilar( rotated, existing.dir ) ) {
-					hasASimilarDir = true;
-					break;
+void BunnyTestingSavedLookDirsAction::deriveMoreDirsFromSavedDirs() {
+	assert( m_maxSuggestedLookDirs > 0 );
+	if( !m_suggestedLookDirs.empty() && m_suggestedLookDirs.size() < m_maxSuggestedLookDirs ) {
+		// TODO: See notes in the method javadoc about this very basic approach
+		// Save this fixed value (as the dirs array is going to grow)
+		const size_t lastBaseDirIndex = m_suggestedLookDirs.size() - 1u;
+		// For every base dir from kept given ones
+		for( size_t baseDirIndex = 0; baseDirIndex <= lastBaseDirIndex; ++baseDirIndex ) {
+			const auto &__restrict base = m_suggestedLookDirs[baseDirIndex];
+			// Produce a rotated dir for every possible rotation
+			for( const auto &rotator: dirRotatorsCache ) {
+				const Vec3 rotated( rotator.rotate( base.dir ) );
+				// Check whether there is a similar dir
+				bool hasASimilarDir = false;
+				for( const auto &__restrict existing: m_suggestedLookDirs ) {
+					if( areDirsSimilar( rotated, existing.dir ) ) {
+						hasASimilarDir = true;
+						break;
+					}
 				}
-			}
-			if( !hasASimilarDir ) {
-				// Save the rotated dir as a suggested one
-				m_suggestedLookDirs.emplace_back( SuggestedDir( rotated, base.area, rotator.pathPenalty ) );
-				if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
-					return;
+				if( !hasASimilarDir ) {
+					// Save the rotated dir as a suggested one
+					m_suggestedLookDirs.emplace_back( SuggestedDir( rotated, base.area, rotator.pathPenalty ) );
+					if( m_suggestedLookDirs.size() == m_maxSuggestedLookDirs ) {
+						return;
+					}
 				}
 			}
 		}

@@ -13,6 +13,7 @@ public:
 		: BunnyHopAction( subsystem, name, debugColor ) {}
 
 	void beforePlanning() override;
+	void onApplicationSequenceStarted( PredictionContext *context ) override;
 	void onApplicationSequenceStopped( PredictionContext *context,
 									   SequenceStopReason stopReason,
 									   unsigned stoppedAtFrameIndex ) override;
@@ -59,6 +60,8 @@ protected:
 	 */
 	void deriveMoreDirsFromSavedDirs();
 
+	void pruneSimularSavedDirs();
+
 	/**
 	 * A helper method to select best N areas that is optimized for small areas count.
 	 * Modifies the collection in-place putting best areas at its beginning.
@@ -74,6 +77,9 @@ protected:
 
 	BunnyTestingSavedLookDirsAction( MovementSubsystem *subsystem, const char *name_, int debugColor_ )
 		: BunnyTestingMultipleLookDirsAction( subsystem, name_, debugColor_ ) {}
+
+private:
+	bool m_hasTriedDerivingMoreDirs { false };
 };
 
 #endif
