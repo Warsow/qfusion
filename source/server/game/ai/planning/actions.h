@@ -24,7 +24,7 @@ protected:
 	Bot *Self() { return (Bot *)self; }
 	const Bot *Self() const { return (const Bot *)self; }
 public:
-	BotActionRecord( PoolBase *pool_, Bot *self_, const char *name_ );
+	BotActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const char *name_ );
 
 	void Activate() override;
 	void Deactivate() override;
@@ -50,8 +50,8 @@ class RunToNavEntityActionRecord : public BotActionRecord {
 	bool ShouldUseSneakyBehaviour( const WorldState &currWorldState ) const;
 	bool IsInPhsForEnemyTeam() const;
 public:
-	RunToNavEntityActionRecord( PoolBase *pool_, Bot *self_, const SelectedNavEntity &selectedNavEntity )
-		: BotActionRecord( pool_, self_, "RunToNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
+	RunToNavEntityActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const SelectedNavEntity &selectedNavEntity )
+		: BotActionRecord( allocator, self_, "RunToNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
 
 	void Activate() override;
 	void Deactivate() override;
@@ -60,21 +60,21 @@ public:
 
 #define DECLARE_ACTION( actionName, poolSize )                                    \
 	class actionName final : public BotAction {                                   \
-		Pool<actionName ## Record, poolSize> pool;                                \
+		AllocatorAdapter<actionName ## Record, poolSize> allocator;               \
 	public:                                                                       \
 		explicit actionName( BotPlanningModule * module_ )                        \
 			: BotAction( module_, #actionName )                                   \
-			, pool( "Pool<" #actionName "Record>" ) {}                            \
+			, allocator( "Allocator<" #actionName "Record>" ) {}                  \
 		PlannerNode *TryApply( const WorldState &worldState ) override;           \
 	}
 
 #define DECLARE_INHERITED_ACTION( actionName, baseActionName, poolSize )          \
 	class actionName : public baseActionName {                                    \
-		Pool<actionName ## Record, poolSize> pool;                                \
+		AllocatorAdapter<actionName ## Record, poolSize> allocator;               \
 public:                                                                           \
 		actionName( BotPlanningModule * module_ )                                 \
 			: baseActionName( module_, #actionName )                              \
-			, pool( "Pool<" #actionName "Record>" ) {}                            \
+			, allocator( "Allocator<" #actionName "Record>" ) {}                  \
 		PlannerNode *TryApply( const WorldState &worldState ) override;           \
 	}
 
@@ -83,8 +83,8 @@ DECLARE_ACTION( RunToNavEntityAction, 3 );
 class PickupNavEntityActionRecord : public BotActionRecord {
 	const SelectedNavEntity m_selectedNavEntity;
 public:
-	PickupNavEntityActionRecord( PoolBase *pool_, Bot *self_, const SelectedNavEntity &selectedNavEntity )
-		: BotActionRecord( pool_, self_, "PickupNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
+	PickupNavEntityActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const SelectedNavEntity &selectedNavEntity )
+		: BotActionRecord( allocator, self_, "PickupNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
 
 	void Activate() override;
 	void Deactivate() override;
@@ -96,8 +96,8 @@ DECLARE_ACTION( PickupNavEntityAction, 3 );
 class WaitForNavEntityActionRecord : public BotActionRecord {
 	const SelectedNavEntity m_selectedNavEntity;
 public:
-	WaitForNavEntityActionRecord( PoolBase *pool_, Bot *self_, const SelectedNavEntity &selectedNavEntity )
-		: BotActionRecord( pool_, self_, "WaitForNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
+	WaitForNavEntityActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const SelectedNavEntity &selectedNavEntity )
+		: BotActionRecord( allocator, self_, "WaitForNavEntityActionRecord" ), m_selectedNavEntity( selectedNavEntity ) {}
 
 	void Activate() override;
 	void Deactivate() override;
@@ -109,8 +109,8 @@ DECLARE_ACTION( WaitForNavEntityAction, 3 );
 class FleeToSpotActionRecord : public BotActionRecord {
 	NavSpot navSpot { NavSpot::Dummy() };
 public:
-	FleeToSpotActionRecord( PoolBase *pool_, Bot *self_, const Vec3 &destination )
-		: BotActionRecord( pool_, self_, "FleeToSpotActionRecord" ) {
+	FleeToSpotActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const Vec3 &destination )
+		: BotActionRecord( allocator, self_, "FleeToSpotActionRecord" ) {
 		navSpot.Set( destination, GOAL_PICKUP_ACTION_RADIUS, NavTargetFlags::REACH_ON_RADIUS );
 	}
 

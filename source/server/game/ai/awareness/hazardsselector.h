@@ -4,10 +4,11 @@
 #include "../planning/planner.h"
 #include "hazardsdetector.h"
 
-struct Hazard : public PoolItem {
+// TODO: Do we really need to make it an AllocatorChild?
+struct Hazard : public AllocatorChild {
 	static constexpr unsigned TIMEOUT = 750;
 
-	explicit Hazard( PoolBase *pool_ ) : PoolItem( pool_ ) {}
+	explicit Hazard( wsw::FreelistAllocator *allocator ) : AllocatorChild( allocator ) {}
 
 	// Sorting by this operator is fast but should be used only
 	// to prepare most dangerous entities of the same type.
@@ -43,13 +44,12 @@ class HazardsSelector {
 	Bot *const bot;
 
 	static constexpr auto MAX_CLASS_HAZARDS = 1;
-	typedef Pool<Hazard, MAX_CLASS_HAZARDS> HazardsPool;
 
 	// Currently there is no more than a single active hazard. It might be changed in future.
 	Hazard *primaryHazard { nullptr };
 
 	// We need a bit more space for intermediate results
-	Pool<Hazard, 3> hazardsPool { "hazardsPool" };
+	AllocatorAdapter<Hazard, 3> hazardsAllocator { "HazardsAllocator" };
 
 	void FindProjectileHazards( const EntNumsVector &entNums );
 	void FindWaveHazards( const EntNumsVector &entNums );

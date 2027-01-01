@@ -29,7 +29,7 @@ bool HazardsSelector::TryAddHazard( float damageScore,
 		}
 	}
 
-	if( Hazard *hazard = hazardsPool.New() ) {
+	if( Hazard *hazard = hazardsAllocator.New() ) {
 		hazard->damage = damageScore;
 		hazard->hitPoint.set( hitPoint );
 		hazard->direction.set( direction );

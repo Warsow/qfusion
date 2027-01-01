@@ -61,7 +61,7 @@ PlannerNode *FleeToSpotAction::TryApply( const WorldState &worldState ) {
 		travelTimeMillis = 10 * std::numeric_limits<short>::max();
 	}
 
-	FleeToSpotActionRecord *record = pool.New( Self(), *navTargetOrigin );
+	FleeToSpotActionRecord *record = allocator.New( Self(), *navTargetOrigin );
 	PlannerNode *const plannerNode = newNodeForRecord( record, worldState, (float)travelTimeMillis );
 	if( !plannerNode ) {
 		return nullptr;

@@ -1,13 +1,43 @@
 #ifndef WSW_bf007929_030f_4a9e_aa7c_4cec0536f531_H
 #define WSW_bf007929_030f_4a9e_aa7c_4cec0536f531_H
 
+#include <common/helpers/freelistallocator.h>
+
 #include "../ailocal.h"
 #include "goalentities.h"
-#include "pool.h"
 #include "../component.h"
 #include <common/types/staticvector.h>
 #include "../navigation/aasroutecache.h"
 #include "worldstate.h"
+
+class AllocatorChild {
+	wsw::FreelistAllocator *m_allocator { nullptr };
+public:
+	explicit AllocatorChild( wsw::FreelistAllocator *allocator ) : m_allocator( allocator ) {}
+	virtual ~AllocatorChild() = default;
+
+	void DeleteSelf() {
+		void *mem = this;
+		this->~AllocatorChild();
+		m_allocator->free( mem );
+	}
+};
+
+template<class Item, unsigned N>
+class AllocatorAdapter {
+	wsw::MemberBasedFreelistAllocator<sizeof( Item ), N> m_allocator;
+public:
+	explicit AllocatorAdapter( const char */*tag*/ ) {}
+
+	template<typename... Args>
+	Item *New( Args... args ) {
+		if( void *mem = m_allocator.allocOrNull() ) {
+			// TODO: Assumes that Item( ... ) doesn't throw
+			return new( mem )Item( &m_allocator, args... );
+		}
+		return nullptr;
+	}
+};
 
 class AiGoal {
 	friend class Ai;
@@ -45,7 +75,7 @@ public:
 	unsigned UpdatePeriod() const { return updatePeriod; }
 };
 
-class AiActionRecord : public PoolItem {
+class AiActionRecord : public AllocatorChild {
 	friend class AiBaseAction;
 protected:
 	Bot *const self;
@@ -66,8 +96,8 @@ protected:
 public:
 	AiActionRecord *nextInPlan { nullptr };
 
-	AiActionRecord( PoolBase *pool_, Bot *self_, const char *name_ )
-		: PoolItem( pool_ ), self( self_ ), name( name_ ) {}
+	AiActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const char *name_ )
+		: AllocatorChild( allocator ), self( self_ ), name( name_ ) {}
 
 	virtual void Activate() {
 		Debug( "About to activate\n" );
@@ -88,7 +118,7 @@ public:
 	virtual Status UpdateStatus( const WorldState &currWorldState ) = 0;
 };
 
-struct PlannerNode : PoolItem {
+struct PlannerNode : AllocatorChild {
 	// World state after applying an action
 	WorldState worldState;
 	// An action record to apply
@@ -101,6 +131,12 @@ struct PlannerNode : PoolItem {
 	// Utilities for storing the node in a hash set
 	PlannerNode *prevInHashBin { nullptr };
 	PlannerNode *nextInHashBin { nullptr };
+
+	// link()/unlink() expect these names
+	// TODO: Allow link()/unlink() to specify field pointers or, better,
+	// let FreelistAllocator allow iterating over allocated blocks.
+	PlannerNode *prev { nullptr };
+	PlannerNode *next { nullptr };
 
 	const char *producedByAction { nullptr };
 
@@ -116,7 +152,7 @@ struct PlannerNode : PoolItem {
 	// A hash of the associated world state (put here for optimal members alignment)
 	uint32_t worldStateHash { 0 };
 
-	inline PlannerNode( PoolBase *pool, Bot *self );
+	inline PlannerNode( wsw::FreelistAllocator *pool, Bot *self );
 
 	~PlannerNode() override {
 		if( actionRecord ) {
@@ -187,7 +223,11 @@ protected:
 	wsw::StaticVector<AiAction *, MAX_ACTIONS> actions;
 
 	static constexpr unsigned MAX_PLANNER_NODES = 384;
-	Pool<PlannerNode, MAX_PLANNER_NODES> plannerNodesPool { "PlannerNodesPool" };
+	AllocatorAdapter<PlannerNode, MAX_PLANNER_NODES> plannerNodesPool { "PlannerNodesAllocator" };
+
+	// Currently, Pool and the underlying FreelistAllocator does not support bookkeeping of used items w/o overhead,
+	// hence we track used nodes manually (tracking is needed only here).
+	PlannerNode *m_usedPlannerNodes { nullptr };
 
 	explicit AiPlanner( Bot *ai_ ): ai( ai_ ) {}
 
@@ -201,6 +241,8 @@ protected:
 
 	// Allowed to be overridden in a subclass for class-specific optimization purposes
 	virtual AiActionRecord *BuildPlan( AiGoal *goal, const WorldState &startWorldState );
+
+	PlannerNode *NewPlannerNode( Bot *bot );
 
 	AiActionRecord *ReconstructPlan( PlannerNode *lastNode ) const;
 

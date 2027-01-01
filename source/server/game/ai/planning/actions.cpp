@@ -4,8 +4,8 @@
 #include "../groundtracecache.h"
 #include "../combat/tacticalspotsregistry.h"
 
-BotActionRecord::BotActionRecord( PoolBase *pool_, Bot *self_, const char *name_ )
-	: AiActionRecord( pool_, self_, name_ ) {}
+BotActionRecord::BotActionRecord( wsw::FreelistAllocator *allocator, Bot *self_, const char *name_ )
+	: AiActionRecord( allocator, self_, name_ ) {}
 
 BotAction::BotAction( BotPlanningModule *module_, const char *name_ )
 	: AiAction( module_->bot, name_ ), module( module_ ) {}

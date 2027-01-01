@@ -77,7 +77,7 @@ PlannerNode *WaitForNavEntityAction::TryApply( const WorldState &worldState ) {
 
 	const std::optional<SelectedNavEntity> &maybeSelectedNavEntity = Self()->GetSelectedNavEntity();
 	const SelectedNavEntity &selectedNavEntity = maybeSelectedNavEntity.value();
-	WaitForNavEntityActionRecord *record = pool.New( Self(), selectedNavEntity );
+	WaitForNavEntityActionRecord *record = allocator.New( Self(), selectedNavEntity );
 
 	PlannerNode *plannerNode = newNodeForRecord( record, worldState, (float)*waitTime );
 	if( !plannerNode ) {

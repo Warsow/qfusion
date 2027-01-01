@@ -200,7 +200,7 @@ PlannerNode *RunToNavEntityAction::TryApply( const WorldState &worldState ) {
 
 	const std::optional<SelectedNavEntity> maybeSelectedNavEntity = Self()->GetSelectedNavEntity();
 	const SelectedNavEntity &selectedNavEntity = maybeSelectedNavEntity.value();
-	RunToNavEntityActionRecord *record = pool.New( Self(), selectedNavEntity );
+	RunToNavEntityActionRecord *record = allocator.New( Self(), selectedNavEntity );
 
 	// TODO: The cost is totally wrong, supply travel time millis !!!!!!!!!!!!!!!!
 	PlannerNode *plannerNode = newNodeForRecord( record, worldState, selectedNavEntity.cost );

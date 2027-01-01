@@ -66,7 +66,7 @@ PlannerNode *PickupNavEntityAction::TryApply( const WorldState &worldState ) {
 
 	const std::optional<SelectedNavEntity> &maybeSelectedNavEntity = Self()->GetSelectedNavEntity();
 	const SelectedNavEntity &selectedNavEntity = maybeSelectedNavEntity.value();
-	PickupNavEntityActionRecord *record = pool.New( Self(), selectedNavEntity );
+	PickupNavEntityActionRecord *record = allocator.New( Self(), selectedNavEntity );
 
 	PlannerNode *plannerNode = newNodeForRecord( record, worldState, 1.0f );
 	if( !plannerNode ) {
