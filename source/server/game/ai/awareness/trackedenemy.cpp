@@ -1,33 +1,165 @@
-#include "selectedenemy.h"
 #include "entitiespvscache.h"
+#include "trackedenemy.h"
 #include "../bot.h"
 
-Vec3 SelectedEnemy::LookDir() const {
-	CheckValid( "LookDir" );
-
-	if( const auto *bot = m_enemy->m_ent->bot ) {
-		return bot->EntityPhysicsState()->ForwardDir();
+void TrackedEnemy::OnViewed( const float *overrideEntityOrigin ) {
+	if( m_lastSeenSnapshots.size() == MAX_TRACKED_SNAPSHOTS ) {
+		m_lastSeenSnapshots.pop_front();
 	}
 
-	vec3_t lookDir;
-	AngleVectors( m_enemy->m_ent->s.angles, lookDir, nullptr, nullptr );
-	return Vec3( lookDir );
+	// Put the likely case first
+	const float *origin = !overrideEntityOrigin ? m_ent->s.origin : overrideEntityOrigin;
+	// Set members for faster access
+	VectorCopy( origin, m_lastSeenOrigin.data() );
+	VectorCopy( m_ent->velocity, m_lastSeenVelocity.data() );
+	m_lastSeenAt = level.time;
+	// Store in a queue then for history
+	m_lastSeenSnapshots.emplace_back( Snapshot( m_ent->s.origin, m_ent->velocity, m_ent->s.angles, level.time ) );
 }
 
-float SelectedEnemy::DamageToKill() const {
-	CheckValid( "DamageToKill" );
+Vec3 TrackedEnemy::LookDir() const {
+	const auto levelTime = level.time;
+	if( m_lookDirComputedAt != levelTime ) {
+		m_lookDirComputedAt = levelTime;
+		if ( const Bot *bot = m_ent->bot ) {
+			bot->EntityPhysicsState()->ForwardDir().copyTo( m_lookDir );
+		} else {
+			AngleVectors( m_ent->s.angles, m_lookDir, nullptr, nullptr );
+		}
+	}
+	return Vec3( m_lookDir );
+}
 
-	float damageToKill = ::DamageToKill( m_enemy->m_ent, g_armor_protection->value, g_armor_degradation->value );
-	if( m_enemy->HasShell() ) {
+static inline bool HasAmmoForWeapon( const Client *client, int weapon ) {
+	assert( weapon >= WEAP_NONE && weapon < WEAP_TOTAL );
+	const auto *inventory = client->ps.inventory;
+	constexpr int shifts[2] = { (int)AMMO_GUNBLADE - (int)WEAP_GUNBLADE, (int)AMMO_WEAK_GUNBLADE - (int)WEAP_GUNBLADE };
+	static_assert( shifts[0] > 0 && shifts[1] > 0, "" );
+	return ( inventory[weapon + shifts[0]] | inventory[weapon + shifts[1]] ) != 0;
+}
+
+bool TrackedEnemy::IsShootableCurrWeapon( int weapon ) const {
+	const auto *client = m_ent->r.client;
+	if( !client ) {
+		return false;
+	}
+
+	const auto *playerStats = client->ps.stats;
+	if( playerStats[STAT_WEAPON] != weapon ) {
+		return false;
+	}
+
+	return HasAmmoForWeapon( client, weapon );
+}
+
+bool TrackedEnemy::IsShootableCurrOrPendingWeapon( int weapon ) const {
+	const auto *client = m_ent->r.client;
+	if( !client ) {
+		return false;
+	}
+
+	const auto *playerStats = client->ps.stats;
+	const bool isCurrentWeapon = playerStats[STAT_WEAPON] == weapon;
+	const bool isPendingWeapon = playerStats[STAT_PENDING_WEAPON] == weapon;
+	if( !( isCurrentWeapon | isPendingWeapon ) ) {
+		return false;
+	}
+
+	return HasAmmoForWeapon( client, weapon );
+}
+
+bool TrackedEnemy::TriesToKeepUnderXhair( const float *origin ) const {
+	float lastDot = -1.0f - 0.01f;
+	float bestDot = -1.0f - 0.01f;
+	float prevDot = -1.0f - 0.01f;
+	const auto levelTime = level.time;
+	bool isMonotonicallyIncreasing = true;
+	for( const auto &snapshot: m_lastSeenSnapshots ) {
+		if( levelTime - snapshot.Timestamp() > 500 ) {
+			continue;
+		}
+
+		prevDot = lastDot;
+
+		Vec3 toOriginDir( snapshot.Origin() );
+		toOriginDir.z() += playerbox_stand_viewheight;
+		toOriginDir -= origin;
+		float squareDistance = toOriginDir.squareLength();
+		if( squareDistance < 1 ) {
+			lastDot = bestDot = 1.0f;
+			continue;
+		}
+
+		toOriginDir *= -1.0f * Q_RSqrt( squareDistance );
+		vec3_t lookDir;
+		AngleVectors( snapshot.Angles().data(), lookDir, nullptr, nullptr );
+
+		const float dot = toOriginDir.dot( lookDir );
+		if( dot > bestDot ) {
+			// Return immediately in this case
+			if( dot > 0.995f ) {
+				return true;
+			}
+			bestDot = dot;
+		}
+		if( isMonotonicallyIncreasing ) {
+			if( dot <= lastDot ) {
+				isMonotonicallyIncreasing = false;
+			}
+		}
+		lastDot = dot;
+	}
+
+	if( lastDot > prevDot && lastDot > 0.99f ) {
+		return true;
+	}
+
+	if( isMonotonicallyIncreasing && bestDot > 0.95f ) {
+		return true;
+	}
+
+	return false;
+}
+
+TrackedEnemy::HitFlags TrackedEnemy::ComputeCheckForWeaponHitFlags( float damageToKillTarget ) const {
+	if( !m_ent->r.client ) {
+		return HitFlags::NONE;
+	}
+
+	int flags = 0;
+	if( damageToKillTarget < 150 ) {
+		if( RocketsReadyToFireCount() || WavesReadyToFireCount()) {
+			flags |= (int)HitFlags::ROCKET;
+		}
+	}
+
+	if( InstasReadyToFireCount() ) {
+		flags |= (int)HitFlags::RAIL;
+	} else if( ( HasQuad() || damageToKillTarget < 140 ) && BoltsReadyToFireCount() ) {
+		flags |= (int)HitFlags::RAIL;
+	}
+
+	if( LasersReadyToFireCount() && damageToKillTarget < 80 ) {
+		flags |= (int)HitFlags::SHAFT;
+	} else if( BulletsReadyToFireCount() && ( ( HasQuad() || damageToKillTarget < 30 ) ) ) {
+		flags |= (int)HitFlags::SHAFT;
+	}
+
+	return (HitFlags)flags;
+}
+
+float TrackedEnemy::DamageToKill() const {
+	float damageToKill = ::DamageToKill( m_ent, g_armor_protection->value, g_armor_degradation->value );
+	if( HasShell() ) {
 		damageToKill *= QUAD_DAMAGE_SCALE;
 	}
 
 	return damageToKill;
 }
 
-int SelectedEnemy::PendingWeapon() const {
-	if( const auto *ent = m_enemy->m_ent ) {
-		if( const auto *client = ent->r.client ) {
+int TrackedEnemy::PendingWeapon() const {
+	if( m_ent ) {
+		if( const auto *client = m_ent->r.client ) {
 			return client->ps.stats[STAT_PENDING_WEAPON];
 		}
 	}
@@ -35,20 +167,20 @@ int SelectedEnemy::PendingWeapon() const {
 	return -1;
 }
 
-float SelectedEnemy::MaxThreatFactor() const {
+float TrackedEnemy::MaxThreatFactor() const {
 	const auto levelTime = level.time;
 	if( m_maxThreatFactor.computedAt != levelTime ) {
 		m_maxThreatFactor.computedAt = levelTime;
 
-		m_maxThreatFactor.value = ComputeThreatFactor( m_bot, m_enemy->m_ent, this );
-		if( level.time - m_enemy->LastAttackedByTime() < 1000 ) {
+		m_maxThreatFactor.value = ComputeThreatFactor( m_parent->m_bot, m_ent, this );
+		if( level.time - LastAttackedByTime() < 1000 ) {
 			m_maxThreatFactor.value = Q_Sqrt( m_maxThreatFactor.value );
 		}
 	}
 	return m_maxThreatFactor.value;
 }
 
-float SelectedEnemy::ComputeThreatFactor( const Bot *bot, const edict_t *ent, const SelectedEnemy *useForCacheLookup ) {
+float TrackedEnemy::ComputeThreatFactor( const Bot *bot, const edict_t *ent, const TrackedEnemy *useForCacheLookup ) {
 	if( !ent ) {
 		return 0.0f;
 	}
@@ -122,9 +254,7 @@ float SelectedEnemy::ComputeThreatFactor( const Bot *bot, const edict_t *ent, co
 	return Q_Sqrt( result );
 }
 
-bool SelectedEnemy::IsPotentiallyHittable() const {
-	CheckValid( "IsPotentiallyHittable" );
-
+bool TrackedEnemy::IsPotentiallyHittable() const {
 	const auto levelTime = level.time;
 	if( m_arePotentiallyHittable.computedAt != levelTime ) {
 		m_arePotentiallyHittable.computedAt = levelTime;
@@ -135,38 +265,36 @@ bool SelectedEnemy::IsPotentiallyHittable() const {
 	return m_arePotentiallyHittable.value;
 }
 
-bool SelectedEnemy::TestIsPotentiallyHittable() const {
-	const auto *__restrict self = game.edicts + m_bot->EntNum();
+bool TrackedEnemy::TestIsPotentiallyHittable() const {
+	const auto *__restrict self = game.edicts + m_parent->m_bot->EntNum();
 
 	if( GetBotViewDirDotToEnemyDir() > 0.7f ) {
 		return false;
 	}
 
-	if( !EntitiesPvsCache::Instance()->AreInPvs( self, m_enemy->m_ent ) ) {
+	if( !EntitiesPvsCache::Instance()->AreInPvs( self, m_ent ) ) {
 		return false;
 	}
 
 	trace_t trace;
 	Vec3 viewPoint( self->s.origin );
 	viewPoint.z() += self->viewheight;
-	SolidWorldTrace( &trace, viewPoint.data(), m_enemy->m_ent->s.origin );
+	SolidWorldTrace( &trace, viewPoint.data(), m_ent->s.origin );
 	return trace.fraction == 1.0f;
 }
 
-bool SelectedEnemy::EnemyCanHit() const {
-	CheckValid( "EnemyCanHit" );
-
+bool TrackedEnemy::EnemyCanHit() const {
 	const auto levelTime = level.time;
 	if( m_canEnemiesHit.computedAt != levelTime ) {
 		m_canEnemiesHit.computedAt = levelTime;
 
-		m_canEnemiesHit.value = TestCanHit( m_enemy->m_ent, game.edicts + m_bot->EntNum(), GetEnemyViewDirDotToBotDir() );
+		m_canEnemiesHit.value = TestCanHit( m_ent, game.edicts + m_parent->m_bot->EntNum(), GetEnemyViewDirDotToBotDir() );
 	}
 
 	return m_canEnemiesHit.value;
 }
 
-bool SelectedEnemy::TestCanHit( const edict_t *attacker, const edict_t *victim, float viewDot ) {
+bool TrackedEnemy::TestCanHit( const edict_t *attacker, const edict_t *victim, float viewDot ) {
 	if( !( attacker && victim ) ) {
 		return false;
 	}
@@ -206,34 +334,33 @@ bool SelectedEnemy::TestCanHit( const edict_t *attacker, const edict_t *victim, 
 	return false;
 }
 
-bool SelectedEnemy::CouldBeHitIfBotTurns() const {
-	CheckValid( "CouldBeHitIfBotTurns" );
-
+bool TrackedEnemy::CouldBeHitIfBotTurns() const {
 	const auto levelTime = level.time;
 	if( m_couldHitIfTurns.computedAt != levelTime ) {
 		m_couldHitIfTurns.computedAt = levelTime;
 
-		m_couldHitIfTurns.value = TestCanHit( game.edicts + m_bot->EntNum(), m_enemy->m_ent, 1.0f );
+		m_couldHitIfTurns.value = TestCanHit( game.edicts + m_parent->m_bot->EntNum(), m_ent, 1.0f );
 	}
 
 	return m_couldHitIfTurns.value;
 }
 
-bool SelectedEnemy::EnemyCanBeHit() const {
+bool TrackedEnemy::EnemyCanBeHit() const {
 	// Check whether it could be possibly hit from bot origin and the bot is looking at it
-	return CouldBeHitIfBotTurns() && GetBotViewDirDotToEnemyDir() > m_bot->FovDotFactor();
+	return CouldBeHitIfBotTurns() && GetBotViewDirDotToEnemyDir() > m_parent->m_bot->FovDotFactor();
 }
 
-float SelectedEnemy::GetBotViewDirDotToEnemyDir() const {
+float TrackedEnemy::GetBotViewDirDotToEnemyDir() const {
 	const auto levelTime = level.time;
 	if( m_botViewDirDotToEnemyDir.computedAt != levelTime ) {
 		m_botViewDirDotToEnemyDir.computedAt = levelTime;
 
 		const float viewHeight = playerbox_stand_viewheight;
-		Vec3 botViewDir( m_bot->EntityPhysicsState()->ForwardDir() );
-		Vec3 botToEnemyDir( m_enemy->LastSeenOrigin());
+		const Bot *const bot   = m_parent->m_bot;
+		Vec3 botViewDir( bot->EntityPhysicsState()->ForwardDir() );
+		Vec3 botToEnemyDir( LastSeenOrigin());
 		botToEnemyDir.z() -= viewHeight;
-		botToEnemyDir -= m_bot->Origin();
+		botToEnemyDir -= bot->Origin();
 		if( botToEnemyDir.normalizeFast() ) {
 			m_botViewDirDotToEnemyDir.value = botViewDir.dot( botToEnemyDir );
 		} else {
@@ -244,17 +371,17 @@ float SelectedEnemy::GetBotViewDirDotToEnemyDir() const {
 	return m_botViewDirDotToEnemyDir.value;
 }
 
-float SelectedEnemy::GetEnemyViewDirDotToBotDir() const {
+float TrackedEnemy::GetEnemyViewDirDotToBotDir() const {
 	const auto levelTime = level.time;
 	if( m_enemyViewDirDotToBotDir.computedAt != levelTime ) {
 		m_enemyViewDirDotToBotDir.computedAt = levelTime;
 
 		const float viewHeight = playerbox_stand_viewheight;
-		Vec3 enemyToBotDir( m_bot->Origin() );
+		Vec3 enemyToBotDir( m_parent->m_bot->Origin() );
 		enemyToBotDir.z() -= viewHeight;
-		enemyToBotDir -= m_enemy->LastSeenOrigin();
+		enemyToBotDir -= LastSeenOrigin();
 		if( enemyToBotDir.normalizeFast() ) {
-			m_enemyViewDirDotToBotDir.value = m_enemy->LookDir().dot( enemyToBotDir );
+			m_enemyViewDirDotToBotDir.value = LookDir().dot( enemyToBotDir );
 		} else {
 			m_enemyViewDirDotToBotDir.value = 1.0f;
 		}
@@ -263,7 +390,7 @@ float SelectedEnemy::GetEnemyViewDirDotToBotDir() const {
 	return m_enemyViewDirDotToBotDir.value;
 }
 
-bool SelectedEnemy::IsAboutToHit( FrameCachedBool *cached, bool ( SelectedEnemy::*testHit )( int64_t ) const ) const {
+bool TrackedEnemy::IsAboutToHit( FrameCachedBool *cached, bool ( TrackedEnemy::*testHit )( int64_t ) const ) const {
 	const auto levelTime = level.time;
 	if( cached->computedAt != levelTime ) {
 		cached->computedAt = levelTime;
@@ -272,24 +399,25 @@ bool SelectedEnemy::IsAboutToHit( FrameCachedBool *cached, bool ( SelectedEnemy:
 	return cached->value;
 }
 
-bool SelectedEnemy::TestAboutToHitEBorIG( int64_t levelTime ) const {
-	if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_ELECTROBOLT ) ) {
-		if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_INSTAGUN ) ) {
+bool TrackedEnemy::TestAboutToHitEBorIG( int64_t levelTime ) const {
+	if( !IsShootableCurrOrPendingWeapon( WEAP_ELECTROBOLT ) ) {
+		if( !IsShootableCurrOrPendingWeapon( WEAP_INSTAGUN ) ) {
 			return false;
 		}
 	}
 
 	// We can dodge at the last movement, so wait until there is 1/3 of a second to make a shot
-	if( m_enemy->FireDelay() > 333 ) {
+	if( FireDelay() > 333 ) {
 		return false;
 	}
 
-	const Vec3 enemyOrigin( m_enemy->LastSeenOrigin() );
-	const float distance = Q_Sqrt( enemyOrigin.squareDistanceTo( m_bot->Origin() ) );
+	const Vec3 enemyOrigin( LastSeenOrigin() );
+	const Bot *const bot = m_parent->m_bot;
+	const float distance = Q_Sqrt( enemyOrigin.squareDistanceTo( bot->Origin() ) );
 
 	float dotThreshold = 0.95f;
 	// Check whether the enemy is really holding the weapon (so its not the mere pending one)
-	if( m_enemy->IsShootableCurrWeapon( WEAP_ELECTROBOLT ) || m_enemy->IsShootableCurrWeapon( WEAP_INSTAGUN ) ) {
+	if( IsShootableCurrWeapon( WEAP_ELECTROBOLT ) || IsShootableCurrWeapon( WEAP_INSTAGUN ) ) {
 		// Apply a lower dot threshold if the enemy is really holding the weapon
 		dotThreshold = 0.90f;
 	}
@@ -301,13 +429,13 @@ bool SelectedEnemy::TestAboutToHitEBorIG( int64_t levelTime ) const {
 		return false;
 	}
 
-	const float squareSpeed = m_enemy->LastSeenVelocity().squareLength();
+	const float squareSpeed = LastSeenVelocity().squareLength();
 	// Hitting at this speed is unlikely
 	if( squareSpeed > wsw::square( 650.0f ) ) {
 		return false;
 	}
 
-	if( const auto *const client = m_enemy->m_ent->r.client ) {
+	if( const auto *const client = m_ent->r.client ) {
 		// If not zooming
 		if( !client->ps.stats[PM_STAT_ZOOMTIME] ) {
 			// It's unlikely to hit at this distance
@@ -324,14 +452,14 @@ bool SelectedEnemy::TestAboutToHitEBorIG( int64_t levelTime ) const {
 
 	// Expensive tests go last
 
-	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + m_bot->EntNum(), m_enemy->m_ent ) ) {
+	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + bot->EntNum(), m_ent ) ) {
 		return false;
 	}
 
 	trace_t trace;
 	Vec3 traceStart( enemyOrigin );
 	traceStart.z() += playerbox_stand_viewheight;
-	SolidWorldTrace( &trace, traceStart.data(), m_bot->Origin() );
+	SolidWorldTrace( &trace, traceStart.data(), bot->Origin() );
 	if( trace.fraction != 1.0f ) {
 		return false;
 	}
@@ -339,9 +467,10 @@ bool SelectedEnemy::TestAboutToHitEBorIG( int64_t levelTime ) const {
 	return true;
 }
 
-bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
-	const float *const __restrict botOrigin = m_bot->Origin();
-	const Vec3 enemyOrigin( m_enemy->LastSeenOrigin() );
+bool TrackedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
+	const Bot *const __restrict bot         = m_parent->m_bot;
+	const float *const __restrict botOrigin = bot->Origin();
+	const Vec3 enemyOrigin( LastSeenOrigin() );
 
 	// Skip enemies that are out of LG range. (Consider PG to be inefficient outside of this range too)
 	const float squareDistance = enemyOrigin.squareDistanceTo( botOrigin );
@@ -349,14 +478,14 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 		return false;
 	}
 
-	if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_LASERGUN ) ) {
-		if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_PLASMAGUN ) ) {
+	if( !IsShootableCurrOrPendingWeapon( WEAP_LASERGUN ) ) {
+		if( !IsShootableCurrOrPendingWeapon( WEAP_PLASMAGUN ) ) {
 			return false;
 		}
 	}
 
 	// Check whether this PG can be matched against LG
-	const auto *ent = m_enemy->m_ent;
+	const auto *ent = m_ent;
 	if( const Bot *thatBot = ent->bot ) {
 		// Raise the skip distance threshold for hard bots
 		if( Q_Sqrt( squareDistance ) > 384.0f + 512.0f * thatBot->Skill() ) {
@@ -380,13 +509,13 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 	}
 
 	// We can start dodging at the last moment, are not going to be hit hard
-	if( m_enemy->FireDelay() > 333 ) {
+	if( FireDelay() > 333 ) {
 		return false;
 	}
 
 	float viewDotThreshold = 0.97f;
 	// Check whether the enemy is really holding the weapon
-	if( m_enemy->IsShootableCurrWeapon( WEAP_LASERGUN ) || m_enemy->IsShootableCurrWeapon( WEAP_PLASMAGUN ) ) {
+	if( IsShootableCurrWeapon( WEAP_LASERGUN ) || IsShootableCurrWeapon( WEAP_PLASMAGUN ) ) {
 		// Apply a lower dot threshold if the enemy is really holding the weapon
 		viewDotThreshold = 0.90f;
 	}
@@ -400,12 +529,12 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 	// if the bot is in a "nofall" area and is running away from an enemy
 	// TODO: The decision shouldn't be made here, move it to the planning module
 	bool skipIfKnockBackWontMakeWorse = false;
-	const auto &physicsState = m_bot->EntityPhysicsState();
+	const auto &physicsState = bot->EntityPhysicsState();
 	const float botSpeed2D = physicsState->Speed2D();
 	float speedFactor = 0.0f;
-	Vec3 botVelocity2DDir( m_bot->EntityPhysicsState()->Velocity() );
+	Vec3 botVelocity2DDir( physicsState->Velocity() );
 	// Hack! We assume WillRetreat() flag really produces retreating.
-	if( botSpeed2D > 300.0f || ( m_bot->WillRetreat() && botSpeed2D > 1 ) ) {
+	if( botSpeed2D > 300.0f || ( bot->WillRetreat() && botSpeed2D > 1 ) ) {
 		int botAreaNums[2] { 0, 0 };
 		const auto *const aasWorld = AiAasWorld::instance();
 		const auto aasAreaSettings = aasWorld->getAreaSettings();
@@ -427,7 +556,7 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 			// Check whether we're going to hit an obstacle on knockback
 			speedFactor = Q_Sqrt( wsw::min( botSpeed2D, 1000.0f ) * 1e-3f );
 			Vec3 testedPoint( Vec3( botOrigin ) + ( ( 64.0f + 96.0f * speedFactor ) * botVelocity2DDir ) );
-			edict_t *self = game.edicts + m_bot->EntNum();
+			edict_t *self = game.edicts + bot->EntNum();
 			trace_t trace;
 			// Let's check against other players as well to prevent blocking of teammates
 			G_Trace( &trace, self->s.origin, nullptr, nullptr, testedPoint.data(), self, MASK_PLAYERSOLID );
@@ -436,14 +565,14 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 			}
 
 			// Check whether we're not going to have worse travel time to target
-			const int targetAreaNum = m_bot->NavTargetAasAreaNum();
+			const int targetAreaNum = bot->NavTargetAasAreaNum();
 			const int testedAreaNum = aasWorld->findAreaNum( testedPoint );
-			int currTravelTime = m_bot->RouteCache()->FindRoute( botAreaNums, numBotAreas, targetAreaNum, m_bot->TravelFlags() );
+			int currTravelTime = bot->RouteCache()->FindRoute( botAreaNums, numBotAreas, targetAreaNum, bot->TravelFlags() );
 			// Can't say much in this case
 			if( !currTravelTime ) {
 				break;
 			}
-			int testedTravelTime = m_bot->RouteCache()->FindRoute( testedAreaNum, targetAreaNum, m_bot->TravelFlags() );
+			int testedTravelTime = bot->RouteCache()->FindRoute( testedAreaNum, targetAreaNum, bot->TravelFlags() );
 			// If the nav target is going to become unreachable or the travel time is worse
 			if( !testedTravelTime || testedTravelTime > currTravelTime ) {
 				break;
@@ -464,18 +593,18 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 			// Besides it this is a quite rarely executed code path
 
 			// If the knockback is going to assist a leap back
-			if( m_enemy->LookDir().dot( botVelocity2DDir ) > 0.90f - 0.20f * speedFactor ) {
+			if( LookDir().dot( botVelocity2DDir ) > 0.90f - 0.20f * speedFactor ) {
 				return false;
 			}
 		}
 	}
 
-	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + m_bot->EntNum(), m_enemy->m_ent ) ) {
+	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + bot->EntNum(), m_ent ) ) {
 		return false;
 	}
 
 	// Check whether the enemy really tries to track the bot
-	if( !m_enemy->TriesToKeepUnderXhair( botOrigin ) ) {
+	if( !TriesToKeepUnderXhair( botOrigin ) ) {
 		return false;
 	}
 
@@ -496,25 +625,26 @@ bool SelectedEnemy::TestAboutToHitLGorPG( int64_t levelTime ) const {
 	return false;
 }
 
-bool SelectedEnemy::TestAboutToHitRLorSW( int64_t levelTime ) const {
-	if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_ROCKETLAUNCHER ) ) {
-		if( !m_enemy->IsShootableCurrOrPendingWeapon( WEAP_SHOCKWAVE ) ) {
+bool TrackedEnemy::TestAboutToHitRLorSW( int64_t levelTime ) const {
+	if( !IsShootableCurrOrPendingWeapon( WEAP_ROCKETLAUNCHER ) ) {
+		if( !IsShootableCurrOrPendingWeapon( WEAP_SHOCKWAVE ) ) {
 			return false;
 		}
 	}
 
-	const float *const __restrict botOrigin = m_bot->Origin();
+	const Bot *const __restrict bot         = m_parent->m_bot;
+	const float *const __restrict botOrigin = bot->Origin();
 
 	float distanceThreshold = 512.0f;
 	// Ideally should check the bot environment too
-	const float deltaZ = m_enemy->LastSeenOrigin().z() - botOrigin[2];
+	const float deltaZ = LastSeenOrigin().z() - botOrigin[2];
 	if( deltaZ > 16.0f ) {
 		distanceThreshold += 2.0f * BoundedFraction( deltaZ, 128.0f );
 	} else if( deltaZ < -16.0f ) {
 		distanceThreshold -= BoundedFraction( deltaZ, 128.0f );
 	}
 
-	const float squareDistance = m_enemy->LastSeenOrigin().squareDistanceTo( botOrigin );
+	const float squareDistance = LastSeenOrigin().squareDistanceTo( botOrigin );
 	if( squareDistance > distanceThreshold * distanceThreshold ) {
 		return false;
 	}
@@ -524,13 +654,13 @@ bool SelectedEnemy::TestAboutToHitRLorSW( int64_t levelTime ) const {
 	// Do not wait for an actual shot on a short distance.
 	// Its impossible to dodge on a short distance due to damage splash.
 	// If the distance is close to zero 750 millis of reloading left must be used for making a dodge.
-	if( m_enemy->FireDelay() > (unsigned)( 750 - ( ( 750 - 333 ) * distanceFraction ) ) ) {
+	if( FireDelay() > (unsigned)( 750 - ( ( 750 - 333 ) * distanceFraction ) ) ) {
 		return false;
 	}
 
 	float dotThreshold = 0.5f;
 	// Check whether an enemy is really holding the weapon
-	if( m_enemy->IsShootableCurrWeapon( WEAP_ROCKETLAUNCHER ) || m_enemy->IsShootableCurrWeapon( WEAP_SHOCKWAVE ) ) {
+	if( IsShootableCurrWeapon( WEAP_ROCKETLAUNCHER ) || IsShootableCurrWeapon( WEAP_SHOCKWAVE ) ) {
 		// Apply a lower dot threshold if the enemy is really holding the weapon
 		dotThreshold = 0.25f;
 	}
@@ -540,13 +670,13 @@ bool SelectedEnemy::TestAboutToHitRLorSW( int64_t levelTime ) const {
 		return false;
 	}
 
-	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + m_bot->EntNum(), m_enemy->m_ent ) ) {
+	if( !EntitiesPvsCache::Instance()->AreInPvs( game.edicts + bot->EntNum(), m_ent ) ) {
 		return false;
 	}
 
 	trace_t trace;
 	// TODO: Check view dot and derive direction?
-	Vec3 enemyViewOrigin( m_enemy->LastSeenOrigin() );
+	Vec3 enemyViewOrigin( LastSeenOrigin() );
 	enemyViewOrigin.z() += playerbox_stand_viewheight;
 	SolidWorldTrace( &trace, enemyViewOrigin.data(), botOrigin );
 	if( trace.fraction == 1.0f ) {

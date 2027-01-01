@@ -7,32 +7,9 @@ class SelectedEnemy {
 	friend class Bot;
 	friend class BotAwarenessModule;
 
-	const Bot *m_bot;
 	const TrackedEnemy *m_enemy;
 	int64_t m_timeoutAt { 0 };
 	unsigned m_instanceId { 0 };
-
-	// TODO: Just use pragmas?
-
-	struct alignas( 4 ) FrameCachedFloat {
-		mutable Int64Align4 computedAt { -1 };
-		mutable float value { std::numeric_limits<float>::infinity() };
-	};
-
-	struct alignas( 4 ) FrameCachedBool {
-		mutable Int64Align4 computedAt { -1 };
-		mutable bool value { false };
-	};
-
-	mutable FrameCachedFloat m_maxThreatFactor;
-	mutable FrameCachedBool m_canEnemiesHit;
-	mutable FrameCachedBool m_couldHitIfTurns;
-	mutable FrameCachedFloat m_botViewDirDotToEnemyDir;
-	mutable FrameCachedFloat m_enemyViewDirDotToBotDir;
-	mutable FrameCachedBool m_aboutToHitEBorIG;
-	mutable FrameCachedBool m_aboutToHitLGorPG;
-	mutable FrameCachedBool m_aboutToHitRLorSW;
-	mutable FrameCachedBool m_arePotentiallyHittable;
 
 	bool IsValid() const { return m_enemy->IsValid() && m_timeoutAt > level.time; }
 
@@ -40,29 +17,17 @@ class SelectedEnemy {
 
 	void CheckValid( const char *function ) const {
 #ifdef _DEBUG
-		if( IsValid() ) {
-			return;
+		if( !IsValid() ) {
+			char tag[64];
+			AI_FailWith( va_r( tag, sizeof( tag ), "SelectedEnemy::%s()", tag ), "Selected enemies are invalid\n" );
 		}
-
-		char tag[64];
-		AI_FailWith( va_r( tag, sizeof( tag ), "SelectedEnemy::%s()", tag ), "Selected enemies are invalid\n" );
 #endif
 	}
 
-	explicit SelectedEnemy( const Bot *bot, const TrackedEnemy *enemy, int64_t timeoutAt, unsigned instanceId )
-		: m_bot( bot ), m_enemy( enemy ), m_timeoutAt( timeoutAt ), m_instanceId( instanceId ) {}
+	SelectedEnemy( const TrackedEnemy *enemy, int64_t timeoutAt, unsigned instanceId )
+		: m_enemy( enemy ), m_timeoutAt( timeoutAt ), m_instanceId( instanceId ) {}
 
-	bool TestAboutToHitEBorIG( int64_t levelTime ) const;
-	bool TestAboutToHitLGorPG( int64_t levelTime ) const;
-	bool TestAboutToHitRLorSW( int64_t levelTime ) const;
-
-	bool IsAboutToHit( FrameCachedBool *cached, bool ( SelectedEnemy::*testHit )( int64_t ) const ) const;
-
-	bool TestIsPotentiallyHittable() const;
 public:
-	float GetBotViewDirDotToEnemyDir() const;
-	float GetEnemyViewDirDotToBotDir() const;
-
 	unsigned InstanceId() const { return m_instanceId; }
 
 	bool IsBasedOn( const edict_t *ent ) const {
@@ -74,6 +39,7 @@ public:
 	}
 
 	Vec3 LastSeenOrigin() const {
+		CheckValid( "LastSeenOrigin" );
 		return m_enemy->LastSeenOrigin();
 	}
 
@@ -97,11 +63,20 @@ public:
 		return Vec3( m_enemy->m_ent->velocity );
 	}
 
-	Vec3 LookDir() const;
+	Vec3 LookDir() const {
+		CheckValid( "LookDir" );
+		return m_enemy->LookDir();
+	}
 
-	float DamageToKill() const;
+	float DamageToKill() const {
+		CheckValid( "DamageToKill" );
+		return m_enemy->DamageToKill();
+	}
 
-	int PendingWeapon() const;
+	int PendingWeapon() const {
+		CheckValid( "PendingWeapon" );
+		return m_enemy->PendingWeapon();
+	}
 
 	unsigned FireDelay() const {
 		CheckValid( "FireDelay" );
@@ -147,28 +122,42 @@ public:
 		return m_enemy->TotalInflictedDamage();
 	}
 
-	// Checks whether a bot can potentially hit enemies from its origin if it adjusts view angles properly
-	bool IsPotentiallyHittable() const;
+	bool IsPotentiallyHittable() const {
+		CheckValid( "IsPotentiallyHittable" );
+		return m_enemy->IsPotentiallyHittable();
+	}
 
-	bool EnemyCanHit() const;
-	static bool TestCanHit( const edict_t *attacker, const edict_t *victim, float viewDot );
+	bool EnemyCanHit() const {
+		CheckValid( "EnemyCanHit" );
+		return m_enemy->EnemyCanHit();
+	}
 
-	bool EnemyCanBeHit() const;
-	bool CouldBeHitIfBotTurns() const;
+	bool EnemyCanBeHit() const {
+		CheckValid( "EnemyCanBeHit" );
+		return m_enemy->EnemyCanBeHit();
+	}
+
+	bool CouldBeHitIfBotTurns() const {
+		CheckValid( "CouldBeHitIfBotTurns" );
+		return m_enemy->CouldBeHitIfBotTurns();
+	}
 
 	[[nodiscard]]
 	bool IsAboutToHitEBorIG() const {
-		return IsAboutToHit( &m_aboutToHitEBorIG, &SelectedEnemy::TestAboutToHitEBorIG );
+		CheckValid( "IsAboutToHitEBorIG" );
+		return m_enemy->IsAboutToHitEBorIG();
 	}
 
 	[[nodiscard]]
 	bool IsAboutToHitRLorSW() const {
-		return IsAboutToHit( &m_aboutToHitRLorSW, &SelectedEnemy::TestAboutToHitRLorSW );
+		CheckValid( "IsAboutToHitRLorSW" );
+		return m_enemy->IsAboutToHitRLorSW();
 	}
 
 	[[nodiscard]]
 	bool IsAboutToHitLGorPG() const {
-		return IsAboutToHit( &m_aboutToHitLGorPG, &SelectedEnemy::TestAboutToHitLGorPG );
+		CheckValid( "IsAboutToHitLGorPG" );
+		return m_enemy->IsAboutToHitLGorPG();
 	}
 
 	bool IsThreatening() const {
@@ -176,9 +165,19 @@ public:
 		return MaxThreatFactor() > 0.9f;
 	}
 
-	float MaxThreatFactor() const;
-	static float ComputeThreatFactor( const Bot *bot, const edict_t *ent,
-									  const SelectedEnemy *useForCacheLookup = nullptr );
+	float MaxThreatFactor() const {
+		CheckValid( "MaxThreatFactor" );
+		return m_enemy->MaxThreatFactor();
+	}
+
+	float GetBotViewDirDotToEnemyDir() const {
+		CheckValid( "GetBotViewDirDotToEnemyDir" );
+		return m_enemy->GetBotViewDirDotToEnemyDir();
+	}
+	float GetEnemyViewDirDotToBotDir() const {
+		CheckValid( "GetEnemyViewDitDotToEnemyDir" );
+		return m_enemy->GetEnemyViewDirDotToBotDir();
+	}
 };
 
 #endif

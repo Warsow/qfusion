@@ -119,7 +119,7 @@ auto KeptInFovPointTracker::selectPointBasedOnLostOrHiddenEnemy( const TrackedEn
 			// Compute a threat factor this "lost or hidden" enemy could have had
 			// if this enemy was included in "selected enemies"
 			// TODO: The "false" literal is misleading, extract separate methods
-			distanceThreshold += 1024.0f * SelectedEnemy::ComputeThreatFactor( m_bot, enemy->m_ent );
+			distanceThreshold += 1024.0f * TrackedEnemy::ComputeThreatFactor( m_bot, enemy->m_ent );
 		}
 		distanceThreshold *= 0.5f + 0.5f * m_bot->GetEffectiveOffensiveness();
 	}

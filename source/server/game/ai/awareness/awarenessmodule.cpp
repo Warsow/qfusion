@@ -100,7 +100,7 @@ void BotAwarenessModule::UpdateSelectedEnemy() {
 	[[maybe_unused]] const unsigned instanceId = selectedEnemyInstanceId++;
 	[[maybe_unused]] const int64_t timeoutAt   = level.time + targetChoicePeriod;
 	if( const TrackedEnemy *visibleEnemy = enemiesTracker.ChooseVisibleEnemy() ) {
-		bot->m_selectedEnemy = SelectedEnemy( bot, visibleEnemy, timeoutAt, instanceId );
+		bot->m_selectedEnemy = SelectedEnemy( visibleEnemy, timeoutAt, instanceId );
 		visibleEnemyWeight = 0.5f * ( visibleEnemy->AvgWeight() + visibleEnemy->MaxWeight() );
 	}
 
@@ -109,7 +109,7 @@ void BotAwarenessModule::UpdateSelectedEnemy() {
 		// If there is a lost or hidden enemy of greater weight, store it
 		if( lostEnemyWeight > visibleEnemyWeight ) {
 			// Share the instance id with the visible enemy
-			bot->m_lostEnemy = SelectedEnemy( bot, lostEnemy, timeoutAt, instanceId );
+			bot->m_lostEnemy = SelectedEnemy( lostEnemy, timeoutAt, instanceId );
 		}
 	}
 }
