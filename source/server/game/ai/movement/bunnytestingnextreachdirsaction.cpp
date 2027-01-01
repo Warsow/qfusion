@@ -24,7 +24,7 @@ class NextReachDirsCollector final : public ReachChainWalker {
 	unsigned numCandidates { 0 };
 	const unsigned maxCandidates;
 
-	inline bool CheckForStairsCluster( int areaNum );
+	bool CheckForStairsCluster( int areaNum );
 public:
 	NextReachDirsCollector( const Bot *bot_, PredictionContext *context_, AreaAndScore *candidates_, unsigned maxCandidates_ )
 		: ReachChainWalker( context_->RouteCache(), context_->TravelFlags() )
@@ -38,6 +38,8 @@ public:
 		, candidatesBegin( candidates_ )
 		, traceStartPoint( context->movementState->entityPhysicsState.Origin() )
 		, maxCandidates( maxCandidates_ ) {
+		assert( maxCandidates_ > 0 );
+
 		const auto &physicsState = context->movementState->entityPhysicsState;
 		SetAreaNums( physicsState, context->NavTargetAasAreaNum() );
 		traceStartPoint.z() += playerbox_stand_viewheight;
@@ -59,13 +61,14 @@ public:
 
 void BunnyTestingNextReachDirsAction::saveSuggestedLookDirs( PredictionContext *context ) {
 	Assert( m_suggestedLookDirs.empty() );
+	Assert( m_maxSuggestedLookDirs > 0 );
 
 	if( context->IsInNavTargetArea() ) {
 		return;
 	}
 
 	AreaAndScore candidates[kMaxSuggestedLookDirs];
-	NextReachDirsCollector collector( m_bot, context, candidates, kMaxSuggestedLookDirs );
+	NextReachDirsCollector collector( m_bot, context, candidates, m_maxSuggestedLookDirs );
 	if( !collector.Exec() ) {
 		Debug( "Can't find areas for straightening a look dir\n" );
 	}
@@ -105,7 +108,7 @@ void BunnyTestingNextReachDirsAction::saveSuggestedLookDirs( PredictionContext *
 	m_suggestedLookDirs.emplace_back( SuggestedDir( toTriggerDir, 0 ) );
 }
 
-inline bool NextReachDirsCollector::CheckForStairsCluster( int areaNum ) {
+bool NextReachDirsCollector::CheckForStairsCluster( int areaNum ) {
 	// Skip if a stairs cluster has been already met
 	// (limiting to a single handled stairs cluster is satisfactory)
 	if( metStairsClusterNum ) {
@@ -133,16 +136,12 @@ inline bool NextReachDirsCollector::CheckForStairsCluster( int areaNum ) {
 
 bool NextReachDirsCollector::Accept( int, const aas_reachability_t &reach, int ) {
 	const auto travelType = ( reach.traveltype & TRAVELTYPE_MASK );
-	const int areaNum = reach.areanum;
+	const auto areaNum     = reach.areanum;
 	const auto &__restrict areaSettings = aasAreaSettings[areaNum];
 
 	if( travelType != TRAVEL_WALK ) {
 		if( travelType == TRAVEL_WALKOFFLEDGE ) {
 			if( !( areaSettings.areaflags & AREA_NOFALL ) ) {
-				return false;
-			}
-		} else if( travelType == TRAVEL_BARRIERJUMP ) {
-			if( reach.end[2] - reach.start[2] > 40.0f ) {
 				return false;
 			}
 		} else {
@@ -163,32 +162,30 @@ bool NextReachDirsCollector::Accept( int, const aas_reachability_t &reach, int )
 		return true;
 	}
 
-	const auto &__restrict area = aasAreas[areaNum];
-	Vec3 areaPoint( area.center[0], area.center[1], area.mins[2] - playerbox_stand_mins[2] );
-
-	const float squareDistanceToArea = areaPoint.squareDistanceTo( traceStartPoint );
-	// Skip way too close areas (otherwise the bot might fall into endless looping)
-	if( squareDistanceToArea < wsw::square( 96 ) ) {
+	const float squareDistanceToReachStart = traceStartPoint.squareDistance2DTo( reach.start );
+	// Skip way too close reach-es (otherwise the bot might fall into endless looping)
+	// Note: the value was intentionally this (48.0f) low for testing purposes and it turned out to be fine.
+	if( squareDistanceToReachStart < wsw::square( 48.0f ) ) {
 		return true;
 	}
 
-	// Skip way too far areas (this is mainly an optimization for the following SolidWorldTrace() call)
-	if( squareDistanceToArea > wsw::square( 1024 ) ) {
-		return true;
+	// Interrup at this
+	if( squareDistanceToReachStart > wsw::square( 768.0f ) ) {
+		return false;
 	}
 
 	// Skip "junk" areas if they are far.
 	// Avoid wasting CPU cycles for these areas.
 	// They might still be useful being close to a bot, e.g. if a bot is trapped at unrecognized stairs cluster.
-	if( squareDistanceToArea > wsw::square( 256 + 64 ) && ( areaSettings.areaflags & AREA_JUNK ) ) {
+	if( squareDistanceToReachStart > wsw::square( 128.0f ) && ( areaSettings.areaflags & AREA_JUNK ) ) {
 		return true;
 	}
 
-	if( hazardToEvade && hazardToEvade->HasImpactOnPoint( areaPoint ) ) {
+	// Don't check impact for far points (we assume that it might change once we arrive)
+	// TODO: Are these hazard checks useful at all?
+	if( hazardToEvade && squareDistanceToReachStart < wsw::square( 256.0f ) && hazardToEvade->HasImpactOnPoint( reach.start ) ) {
 		return true;
 	}
-
-	bool dropDirPriority = false;
 
 	// Make sure the bot can see the ground
 	// On failure, restore minScore (it might have been set to the value of the rejected area score on this loop step)
@@ -197,12 +194,12 @@ bool NextReachDirsCollector::Accept( int, const aas_reachability_t &reach, int )
 			return true;
 		}
 	} else {
-		// TraceArcInSolidWorld() is very coarse and should not be 100% trusted.
-		// Take the dir but make sure it gets tested last.
-		if( !TraceArcInSolidWorld( traceStartPoint.data(), areaPoint.data() ) ) {
-			dropDirPriority = true;
+		trace_t trace;
+		// TODO: Include entities? But well, we are going to run the prediction context anyway
+		SolidWorldTrace( &trace, traceStartPoint.data(), reach.start );
+		if( trace.fraction != 1.0f ) {
+			return true;
 		}
-
 		// This is very likely to indicate a significant elevation of the area over the bot area.
 		// TODO: This test leads to a failure if the target area is direct-reachable via falling
 		if( !AasStaticRouteTable::instance()->getTravelTimeWalkingOrFallingShort( areaNum, groundedStartAreaNum ) ) {
@@ -210,24 +207,13 @@ bool NextReachDirsCollector::Accept( int, const aas_reachability_t &reach, int )
 		}
 	}
 
-	if( numCandidates == maxCandidates ) {
-		// Interrupt walking at this
-		return false;
-	}
+	// Give closer areas a priority
+	const auto score = (float)( maxCandidates + 1 - numCandidates );
 
 	assert( numCandidates < maxCandidates );
-
-	float score;
-	if( dropDirPriority ) {
-		// Closer areas get a greater (less-modulo negative) score in the same priority class
-		// but these areas should get tested after all areas with a positive score.
-		score = -( (float)( numCandidates + 1 ) );
-	} else {
-		// Give closer areas a priority
-		score = (float)( maxCandidates + 1 - numCandidates );
-	}
-
 	new( candidatesBegin + numCandidates )AreaAndScore( areaNum, score );
 	numCandidates++;
-	return true;
+
+	// Interrupt once we have a sufficient number of candidates
+	return numCandidates < maxCandidates;
 }

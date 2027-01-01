@@ -83,7 +83,7 @@ bool Walker::PerformRaycast( const aas_reachability_t &reach, float playerZOffse
 	}
 
 	trace_t trace;
-	// Calling TraceArcInSolidWorld() seems to be way too expensive.
+	// Calling SolidWorldTrace seems to be way too expensive.
 	// The reach chain gets straightened every prediction frame.
 	Vec3 traceStart( botOrigin );
 	traceStart.z() += playerZOffset;

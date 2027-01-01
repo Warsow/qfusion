@@ -350,13 +350,6 @@ public:
 	virtual bool Exec();
 };
 
-/**
- * Serves for candidate spots selection.
- * Tracing a straight line between two points fails in stairs-like environment way too often.
- * This routine uses extremely coarse arc approximation which still should be sufficient
- * to avoid the mentioned failure in some environment kinds.
- */
-bool TraceArcInSolidWorld( const vec3_t from, const vec3_t to );
 
 [[nodiscard]]
 bool findBestStairsExitProps( const AiEntityPhysicsState &entityPhysicsState, int stairsClusterNum, const Bot *bot,
