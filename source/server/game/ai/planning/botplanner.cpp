@@ -90,6 +90,4 @@ bool BotPlanner::ShouldSkipPlanning() const {
 
 void BotPlanner::BeforePlanning() {
 	AiPlanner::BeforePlanning();
-
-	module->tacticalSpotsCache.clear();
 }

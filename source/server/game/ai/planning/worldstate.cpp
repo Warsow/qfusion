@@ -58,45 +58,11 @@ void WorldState::DebugPrint( const char *tag ) const {
 	// since vars instances do not (and should not) exist in optimized by a compiler code
 	// (WorldState members are accessed directly instead)
 
-	PRINT_VAR( GoalItemWaitTime );
-	PRINT_VAR( SimilarWorldStateInstanceId );
-
-	PRINT_VAR( BotOrigin );
-	PRINT_VAR( EnemyOrigin );
-	PRINT_VAR( NavTargetOrigin );
-	PRINT_VAR( PendingOrigin );
-
-	PRINT_VAR( HasThreateningEnemy );
-	PRINT_VAR( HasPickedGoalItem );
-
-	PRINT_VAR( HasPositionalAdvantage );
-	PRINT_VAR( CanHitEnemy );
-	PRINT_VAR( EnemyCanHit );
-	PRINT_VAR( HasJustKilledEnemy );
-
-	PRINT_VAR( IsRunningAway );
-	PRINT_VAR( HasRunAway );
+	// TODO
 }
 
 #define PRINT_DIFF( varName ) do {} while( 0 ) // TODO
 
 void WorldState::DebugPrintDiff( const WorldState &that, const char *oldTag, const char *newTag ) const {
-	PRINT_DIFF( GoalItemWaitTime );
-	PRINT_DIFF( SimilarWorldStateInstanceId );
-
-	PRINT_DIFF( BotOrigin );
-	PRINT_DIFF( EnemyOrigin );
-	PRINT_DIFF( NavTargetOrigin );
-	PRINT_DIFF( PendingOrigin );
-
-	PRINT_DIFF( HasThreateningEnemy );
-	PRINT_DIFF( HasPickedGoalItem );
-
-	PRINT_DIFF( HasPositionalAdvantage );
-	PRINT_DIFF( CanHitEnemy );
-	PRINT_DIFF( EnemyCanHit );
-	PRINT_DIFF( HasJustKilledEnemy );
-
-	PRINT_DIFF( IsRunningAway );
-	PRINT_DIFF( HasRunAway );
+	// TODO
 }

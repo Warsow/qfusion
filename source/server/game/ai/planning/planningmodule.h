@@ -6,7 +6,6 @@
 #include "goals.h"
 #include "itemsselector.h"
 #include "roamingmanager.h"
-#include "tacticalspotscache.h"
 
 class BotPlanningModule {
 	friend class Bot;
@@ -14,34 +13,14 @@ class BotPlanningModule {
 	friend class BotAction;
 	friend class BotGoal;
 	friend class GrabItemGoal;
-	friend class KillEnemyGoal;
-	friend class RunAwayGoal;
-	friend class ReactToHazardGoal;
-	friend class ReactToThreatGoal;
-	friend class ReactToEnemyLostGoal;
-	friend class AttackOutOfDespairGoal;
 	friend class RoamGoal;
-	friend class BotTacticalSpotsCache;
 	friend class WorldState;
-
-	friend class StartGotoRunAwayElevatorAction;
-	friend class StartGotoRunAwayTeleportAction;
-	friend class StartGotoRunAwayJumppadAction;
-
-	friend class StartGotoCoverAction;
-	friend class DodgeToSpotAction;
 
 	Bot *const bot;
 
 	BotPlanner planner;
 
 	GrabItemGoal grabItemGoal;
-	KillEnemyGoal killEnemyGoal;
-	RunAwayGoal runAwayGoal;
-	ReactToHazardGoal reactToHazardGoal;
-	ReactToThreatGoal reactToThreatGoal;
-	ReactToEnemyLostGoal reactToEnemyLostGoal;
-	AttackOutOfDespairGoal attackOutOfDespairGoal;
 	RoamGoal roamGoal;
 
 	RunToNavEntityAction runToNavEntityAction;
@@ -49,26 +28,7 @@ class BotPlanningModule {
 	WaitForNavEntityAction waitForNavEntityAction;
 
 	FleeToSpotAction fleeToSpotAction;
-	StartGotoCoverAction startGotoCoverAction;
-	TakeCoverAction takeCoverAction;
 
-	StartGotoRunAwayTeleportAction startGotoRunAwayTeleportAction;
-	DoRunAwayViaTeleportAction doRunAwayViaTeleportAction;
-	StartGotoRunAwayJumppadAction startGotoRunAwayJumppadAction;
-	DoRunAwayViaJumppadAction doRunAwayViaJumppadAction;
-	StartGotoRunAwayElevatorAction startGotoRunAwayElevatorAction;
-	DoRunAwayViaElevatorAction doRunAwayViaElevatorAction;
-	StopRunningAwayAction stopRunningAwayAction;
-
-	DodgeToSpotAction dodgeToSpotAction;
-
-	TurnToThreatOriginAction turnToThreatOriginAction;
-
-	TurnToLostEnemyAction turnToLostEnemyAction;
-	StartLostEnemyPursuitAction startLostEnemyPursuitAction;
-	StopLostEnemyPursuitAction stopLostEnemyPursuitAction;
-
-	BotTacticalSpotsCache tacticalSpotsCache;
 	BotItemsSelector itemsSelector;
 	BotRoamingManager roamingManager;
 
@@ -85,12 +45,13 @@ public:
 	void RegisterBuiltinGoalsAndActions();
 
 	bool ShouldAimPrecisely() const {
-		// Try shooting immediately if "attacking out of despair"
-		return planner.activeGoal != &attackOutOfDespairGoal;
+		// TODO: Try shooting immediately if "attacking out of despair"
+		return true;
 	}
 
 	bool IsReactingToHazard() const {
-		return planner.activeGoal == &reactToHazardGoal;
+		// TODO: Check if it's out current goal
+		return false;
 	}
 
 	void ClearGoalAndPlan() { planner.ClearGoalAndPlan(); }

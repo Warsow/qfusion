@@ -95,17 +95,8 @@ public:
 		HasThreateningEnemy,
 		HasPickedGoalItem,
 
-		IsRunningAway,
-		HasRunAway,
-
-		HasReactedToHazard,
-		HasReactedToThreat,
-
-		IsReactingToEnemyLost,
-		HasReactedToEnemyLost,
 		MightSeeLostEnemyAfterTurn,
 
-		HasPositionalAdvantage,
 		CanHitEnemy,
 		EnemyCanHit,
 		HasJustKilledEnemy,
@@ -132,11 +123,6 @@ public:
 		BotOrigin,
 		EnemyOrigin,
 		NavTargetOrigin,
-
-		PendingCoverSpot,
-		PendingElevatorDest,
-		PendingJumppadDest,
-		PendingTeleportDest,
 
 		ThreatPossibleOrigin,
 		LostEnemyLastSeenOrigin,

@@ -30,10 +30,6 @@ float BotAction::DamageToKill() const {
 	return selectedEnemy ? selectedEnemy->DamageToKill() : 0.0f;
 }
 
-float BotAction::KillToBeKilledDamageRatio() const {
-	return DamageToKill() / DamageToBeKilled();
-}
-
 float BotGoal::DamageToBeKilled() const {
 	const edict_t *botEnt = game.edicts + Self()->EntNum();
 	const float health    = HEALTH_TO_INT( botEnt->health );

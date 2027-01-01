@@ -9,7 +9,6 @@
 
 #include "movement/movementsubsystem.h"
 #include "combat/weaponsusagemodule.h"
-#include "planning/tacticalspotscache.h"
 #include "awareness/awarenessmodule.h"
 #include "planning/roamingmanager.h"
 #include "botweightconfig.h"
